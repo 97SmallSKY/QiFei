@@ -402,21 +402,24 @@ class Wave3ContractsAndPetTest {
         runComposeUiTest {
             setContent { Contracts(profile = profile, habits = listOf(habit), ledger = points) }
             onNodeWithTag("moling_pet_card").assertExists()
-            onNodeWithText("平稳伴读").assertExists()
-            onNodeWithText("升级顿悟 2 / 3").assertExists()
-            onNodeWithText("添灯安抚").performClick()
+            onNodeWithText("墨灵 · 陪你学习").assertExists()
+            onNodeWithText("升级进度 2 / 3").assertExists()
+            onNodeWithText("安抚").performClick()
             onNodeWithText("灯芯亮了一点", substring = true).assertExists()
-            onNodeWithText("添灯安抚").performClick()
+            onNodeWithText("安抚").performClick()
             onNodeWithText("先歇一小会儿", substring = true).assertExists()
             val list = onNodeWithTag("contracts_list")
             list.performScrollToKey("waterline")
-            onNodeWithText("规则分安全水位走势").assertExists()
+            onNodeWithText("自律分 87").assertExists()
             onNodeWithTag("rule_score_waterline_chart").assertExists()
             onNodeWithText("高于安全线 +17 分").assertExists()
             onNodeWithText("虚线 · 安全线 70 分").assertExists()
             list.performScrollToKey("habit_${habit.id}")
-            onNodeWithText("坦白违约 (-5)").assertIsEnabled()
-            onNodeWithText("今日守约 (+5)").performClick()
+            onNodeWithTag("habit_menu_${habit.id}").performClick()
+            onNodeWithText("今天没做到 (-5)").assertIsEnabled()
+            onNodeWithText("编辑").performClick()
+            onNodeWithText("取消").performClick()
+            onNodeWithText("完成打卡 (+5)").performClick()
         }
         vm.awaitBanner()
         val saved = repository.loadSnapshotForMigration()
@@ -430,16 +433,16 @@ class Wave3ContractsAndPetTest {
             ruleScore = 56, punishmentThreshold = 65, themeState = ThemeState.DAMP_DARK.name, petHealth = 56
         ))
         setContent { Contracts(profile = profile) }
-        onNodeWithText("潮气侵袭").assertExists()
-        onNodeWithText("距驱散霉斑还差 +9 分").assertExists()
+        onNodeWithText("墨灵 · 状态低迷").assertExists()
+        onNodeWithText("恢复还差 +9 分").assertExists()
         profile = profile.copy(petRunaway = true, petRecoveryStreak = 1, petNote = "给我留一盏灯")
-        onNodeWithText("离家出走").assertExists()
-        onNodeWithText("出走信笺").assertExists()
+        onNodeWithText("墨灵 · 离家出走").assertExists()
+        onNodeWithText("安抚").assertDoesNotExist()
         onNodeWithText("给我留一盏灯").assertExists()
         onNodeWithText("寻回进度 1 / 2").assertExists()
         profile = UserProfile(ruleScore = 95, petHealth = 95, punishmentThreshold = 95)
-        onNodeWithText("出走信笺").assertDoesNotExist()
-        onNodeWithText("烛火明旺").assertExists()
+        onNodeWithText("墨灵 · 离家出走").assertDoesNotExist()
+        onNodeWithText("墨灵 · 精神饱满").assertExists()
         onNodeWithText("正好达到安全线").assertExists()
     }
 
@@ -453,14 +456,16 @@ class Wave3ContractsAndPetTest {
         list.performScrollToKey("habit_small")
         onNodeWithTag("calibrate_habit_small").performClick()
         onNodeWithText("目标减压诊断：练习").assertExists()
-        onNodeWithText("砍规模 → 8 次").assertExists()
+        onNodeWithText("降低目标 → 8 次").assertExists()
         onNodeWithText("暂不调整").performClick()
         list.performScrollToKey("habit_steady")
         onNodeWithText("近期完成率 93%").assertExists()
         onNodeWithTag("calibrate_habit_steady").performClick()
-        onNodeWithText("棘轮爬坡建议：听力").assertExists()
-        onNodeWithText("采纳棘轮爬坡 → 12 次").assertExists()
+        onNodeWithText("提高目标建议：听力").assertExists()
+        onNodeWithText("提高目标 → 12 次").assertExists()
         onNodeWithText("暂不调整").performClick()
+        list.performScrollToKey("inactive")
+        onNodeWithTag("inactive_habits").performClick()
         list.performScrollToKey("habit_later")
         onNodeWithText("候补练习").assertExists()
         onNodeWithTag("habit_success_button_later").assertDoesNotExist()
@@ -474,12 +479,14 @@ class Wave3ContractsAndPetTest {
         runComposeUiTest {
             setContent { Contracts(habits = listOf(habit)) }
             onNodeWithTag("contracts_list").performScrollToKey("habit_${habit.id}")
+            onNodeWithTag("habit_menu_${habit.id}").performClick()
             onNodeWithTag("edit_habit_${habit.id}").performClick()
             onNodeWithTag("habit_title_input").performTextReplacement("关灯休息")
             onNodeWithTag("habit_penalty_input").performTextReplacement("51")
             onNodeWithText("保存修改").assertIsNotEnabled()
             onNodeWithTag("habit_penalty_input").performTextReplacement("8")
             onNodeWithText("保存修改").performClick()
+            onNodeWithTag("habit_menu_${habit.id}").performClick()
             onNodeWithTag("delete_habit_${habit.id}").performClick()
             onNodeWithText("取消").performClick()
         }
@@ -490,6 +497,7 @@ class Wave3ContractsAndPetTest {
         runComposeUiTest {
             setContent { Contracts(habits = listOf(edited)) }
             onNodeWithTag("contracts_list").performScrollToKey("habit_${habit.id}")
+            onNodeWithTag("habit_menu_${habit.id}").performClick()
             onNodeWithTag("delete_habit_${habit.id}").performClick()
             onNodeWithText("确认删除").performClick()
         }
@@ -503,7 +511,8 @@ class Wave3ContractsAndPetTest {
         val start = System.currentTimeMillis()
         runComposeUiTest {
             setContent { Contracts() }
-            onNodeWithTag("contracts_list").performScrollToKey("review_queue")
+            onNodeWithTag("contracts_list").performScrollToKey("tools")
+            onNodeWithTag("tool_REVIEW").performClick()
             onNodeWithTag("add_delayed_review_button").performClick()
             onNodeWithText("立即自测").assertIsSelected()
             onNodeWithText("2 小时后").assertExists()
@@ -528,7 +537,8 @@ class Wave3ContractsAndPetTest {
         ))
         val submissions = mutableListOf<Boolean>()
         setContent { Contracts(reviews = listOf(item), onSubmit = { _, _, timedOut -> submissions.add(timedOut) }) }
-        onNodeWithTag("contracts_list").performScrollToKey("review_queue")
+        onNodeWithTag("contracts_list").performScrollToKey("tools")
+        onNodeWithTag("tool_REVIEW").performClick()
         onNodeWithText("记忆巩固中 · 距解锁 1 小时 58 分").assertExists()
         onNodeWithText("提前自测").performClick()
         onNodeWithTag("review_answer_input").performTextReplacement("我先回忆一下传播路径")
@@ -538,10 +548,10 @@ class Wave3ContractsAndPetTest {
         item = item.copy(unlockEpochMs = System.currentTimeMillis() + 1_000L)
         onNodeWithText("提前自测").assertExists()
         waitUntil(timeoutMillis = 5_000) {
-            onAllNodesWithText("30s 抽查").fetchSemanticsNodes().isNotEmpty()
+            onAllNodesWithText("30 秒抽查").fetchSemanticsNodes().isNotEmpty()
         }
         assertTrue(System.currentTimeMillis() >= item.unlockEpochMs)
-        onNodeWithTag("start_review_timed").assertTextContains("30s 抽查").performClick()
+        onNodeWithTag("start_review_timed").assertTextContains("30 秒抽查").performClick()
         onNodeWithText("30 秒微抽查 · 剩余", substring = true).assertExists()
         ShadowSystemClock.advanceBy(Duration.ofSeconds(31))
         mainClock.advanceTimeBy(1100)
@@ -559,7 +569,9 @@ class Wave3ContractsAndPetTest {
         val plank = repository.observeDebts().first().single()
         runComposeUiTest {
             setContent { Contracts(debts = listOf(plank)) }
-            onNodeWithTag("contracts_list").performScrollToKey("debt_${plank.id}")
+            onNodeWithTag("contracts_list").performScrollToKey("tools")
+            onNodeWithTag("tool_EXERCISE").performClick()
+            onNodeWithTag("tool_list").performScrollToKey("debt_${plank.id}")
             onNodeWithText("48 小时免息 · 剩余", substring = true).assertExists()
             onNodeWithText("开始计时").performClick()
             onNodeWithText("暂停计时").assertExists()
@@ -590,16 +602,18 @@ class Wave3ContractsAndPetTest {
         runComposeUiTest {
             setContent { Contracts(debts = listOf(overdue)) }
             val list = onNodeWithTag("contracts_list")
-            list.performScrollToKey("debt_late")
+            list.performScrollToKey("tools")
+            onNodeWithTag("tool_EXERCISE").performClick()
+            onNodeWithTag("tool_list").performScrollToKey("debt_late")
             onNodeWithText("已逾期 3 天").assertExists()
             onNodeWithText("原债 21 次 · 有效复利 +30% · 追加 7 次").assertExists()
             onNodeWithText("5 / 28 次").assertExists()
-            list.performScrollToKey("debt_pool")
-            onNodeWithText("主动记一笔体能债").performClick()
+            onNodeWithTag("tool_list").performScrollToKey("debt_pool")
+            onNodeWithText("新增运动补打卡").performClick()
             onNodeWithText("深蹲").assertIsSelected()
             onNodeWithText("平板支撑").performScrollTo().performClick().assertIsSelected()
             onNodeWithTag("debt_amount_input").performTextReplacement("45")
-            onNodeWithText("确认记债").performClick()
+            onNodeWithText("确认添加").performClick()
         }
         vm.awaitBanner()
         val created = repository.observeDebts().first().single()

@@ -127,7 +127,7 @@ interface QiFeiDataSource {
 
     fun observeProfile(): Flow<UserProfile?>
     fun observeHabits(): Flow<List<HabitRule>>
-    fun observeLedger(): Flow<List<ScoreLedgerEntry>>
+    fun observeLedger(limit: Int? = 40): Flow<List<ScoreLedgerEntry>>
     fun observeSessions(): Flow<List<SocraticSession>>
     fun observeCards(): Flow<List<CrystallizationCard>>
     fun observeClues(): Flow<List<MultimodalClue>>

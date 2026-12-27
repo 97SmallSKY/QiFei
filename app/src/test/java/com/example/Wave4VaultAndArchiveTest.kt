@@ -13,7 +13,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.domain.*
 import com.example.ui.screens.CrystalArchiveScreen
 import com.example.ui.screens.MultimodalVaultScreen
-import com.example.ui.screens.SocraticStudioScreen
+import com.example.ui.screens.TodayDashboardScreen
 import com.example.ui.theme.QiFeiTheme
 import com.google.firebase.Timestamp
 import org.junit.Assert.*
@@ -99,11 +99,11 @@ class Wave4VaultAndArchiveTest {
             }
         }
         onNodeWithTag("multimodal_raw_input").assertTextContains("https://example.org")
-        onNodeWithText("网站 URL").assertIsSelected()
+        onNodeWithText("网页链接").assertIsSelected()
         assertNull(shared)
         clipboard.setPrimaryClip(ClipData.newPlainText("笔记", "手写笔记"))
         onNodeWithTag("vault_clipboard").performScrollTo().performClick()
-        onNodeWithText("文字/剪贴板").assertIsSelected()
+        onNodeWithText("文字").assertIsSelected()
         onNodeWithTag("vault_pick_image").assertIsEnabled()
         assertEquals(0, submissions)
         onNodeWithTag("multimodal_ingest_button").performScrollTo().performClick()
@@ -125,13 +125,16 @@ class Wave4VaultAndArchiveTest {
         }
         find("archive_activity").assertExists()
         find("archive_search").performTextReplacement("proof")
-        onNodeWithText("数学").performClick()
-        find("archive_unripe").performClick().assertIsOn()
-        find("copy_markdown_all").performClick()
+        onNode(hasText("数学") and isNotSelected()).performClick()
+        find("archive_unripe").performClick().assertIsSelected()
+        find("archive_export").performClick()
+        onNodeWithTag("copy_markdown_all").performClick()
         val clipboard = app.getSystemService(ClipboardManager::class.java)
         waitUntil(timeoutMillis = 5000) { clipboard.primaryClip?.getItemAt(0)?.text?.contains("丝绸之路") == true }
+        onNodeWithText("关闭").performClick()
         find("reforge_card_fruit").performClick()
         assertEquals("fruit", opened)
+        find("note_fruit").performClick()
         find("share_markdown_fruit").performClick()
         waitUntil(timeoutMillis = 5000) { shadowOf(app).peekNextStartedActivity() != null }
         val chooser = shadowOf(app).nextStartedActivity
@@ -148,13 +151,13 @@ class Wave4VaultAndArchiveTest {
         var action = ""
         setContent {
             QiFeiTheme {
-                SocraticStudioScreen(null, emptyList(), emptyList(), cards, false, "", null,
-                    {}, { _, _, _, _ -> }, { _, _, _ -> }, { _, _ -> }, { _, _, _, _, _ -> }, {}, {},
-                    { _, _, _ -> }, { _, _, _ -> }, reviews = reviews,
-                    onLaunchReforge = { action = it.id }, onOpenReview = { action = it.id })
+                TodayDashboardScreen(null, emptyList(), emptyList(), cards, reviews, emptyList(),
+                    emptySet(), System.currentTimeMillis(), true, {}, {}, {}, {}, {}, {},
+                    onLaunchReforge = { action = it.id }, onOpenReview = { action = it.id }, onExercise = {})
             }
         }
-        onNodeWithText("抽查 1 题").performClick()
+        onNodeWithText("30 秒抽查 · 1 道").assertExists()
+        onNodeWithText("去抽查").performClick()
         assertEquals("due", action)
         onNodeWithTag("radar_reforge").performClick()
         assertEquals("fruit", action)
@@ -224,8 +227,8 @@ class Wave4VaultAndArchiveTest {
         setContent {
             QiFeiTheme { CrystalArchiveScreen(null, many, null, true, {}, {}, { _, _ -> }, {}) }
         }
-        onNodeWithTag("archive_list").performScrollToKey("filters")
-        onNodeWithTag("share_markdown_all").performScrollTo().performClick()
+        onNodeWithTag("archive_export").performClick()
+        onNodeWithTag("share_markdown_all").performClick()
         waitUntil(timeoutMillis = 5000) { shadowOf(app).peekNextStartedActivity() != null }
         val chooser = shadowOf(app).nextStartedActivity
         val send = requireNotNull(chooser.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java))

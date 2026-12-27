@@ -8,12 +8,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.example.R
 
-val ScholarSerifFamily = FontFamily(
-    Font(R.font.noto_serif, FontWeight.Normal),
-    Font(R.font.noto_serif, FontWeight.SemiBold),
-    Font(R.font.noto_serif, FontWeight.Bold)
-)
-
 val ScholarSansFamily = FontFamily(
     Font(R.font.plus_jakarta_sans, FontWeight.Normal),
     Font(R.font.plus_jakarta_sans, FontWeight.Medium),
@@ -29,26 +23,26 @@ val ScholarMonoFamily = FontFamily(
 
 val Typography = Typography(
     displayLarge = TextStyle(
-        fontFamily = ScholarSerifFamily,
+        fontFamily = ScholarSansFamily,
         fontWeight = FontWeight.Bold,
         fontSize = 40.sp,
         lineHeight = 48.sp,
         letterSpacing = (-0.5).sp
     ),
     headlineLarge = TextStyle(
-        fontFamily = ScholarSerifFamily,
+        fontFamily = ScholarSansFamily,
         fontWeight = FontWeight.Bold,
-        fontSize = 28.sp,
-        lineHeight = 36.sp
+        fontSize = 32.sp,
+        lineHeight = 40.sp
     ),
     headlineMedium = TextStyle(
-        fontFamily = ScholarSerifFamily,
+        fontFamily = ScholarSansFamily,
         fontWeight = FontWeight.SemiBold,
         fontSize = 22.sp,
         lineHeight = 30.sp
     ),
     titleLarge = TextStyle(
-        fontFamily = ScholarSerifFamily,
+        fontFamily = ScholarSansFamily,
         fontWeight = FontWeight.SemiBold,
         fontSize = 19.sp,
         lineHeight = 26.sp
@@ -68,7 +62,7 @@ val Typography = Typography(
     bodyLarge = TextStyle(
         fontFamily = ScholarSansFamily,
         fontWeight = FontWeight.Normal,
-        fontSize = 15.sp,
+        fontSize = 16.sp,
         lineHeight = 24.sp
     ),
     bodyMedium = TextStyle(

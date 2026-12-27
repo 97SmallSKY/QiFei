@@ -48,6 +48,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.CameraFront
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.WaterDrop
@@ -67,6 +69,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -96,6 +99,7 @@ import com.example.data.LocalPrivacySandbox
 import com.example.domain.BackgroundPolicy
 import com.example.domain.DanmakuLevel
 import com.example.domain.RuleScoreEngine
+import com.example.ui.screens.displayText
 import com.example.ui.theme.LocalQiFeiColors
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
@@ -137,7 +141,7 @@ fun DampDarkBackgroundLayer(
             FrontCameraPreview(
                 modifier = Modifier
                     .fillMaxSize()
-                    .alpha(0.30f)
+                    .alpha(0.16f)
             )
         } else {
             val bitmap = produceState<Bitmap?>(null, privacySandbox, snapVersion) {
@@ -146,12 +150,12 @@ fun DampDarkBackgroundLayer(
             if (bitmap != null) {
                 Image(
                     bitmap = bitmap.asImageBitmap(),
-                    contentDescription = "阴暗潮湿态本地前置定格",
+                    contentDescription = "低迷状态本地前置定格",
                     contentScale = ContentScale.Crop,
                     colorFilter = coldFilter,
                     modifier = Modifier
                         .fillMaxSize()
-                        .alpha(0.28f)
+                        .alpha(0.16f)
                 )
             }
         }
@@ -177,7 +181,7 @@ fun DampDarkBackgroundLayer(
             stains.forEach { (center, radius, alpha) ->
                 drawCircle(
                     brush = Brush.radialGradient(
-                        colors = listOf(moldTint.copy(alpha = alpha), Color.Transparent),
+                        colors = listOf(moldTint.copy(alpha = alpha * 0.45f), Color.Transparent),
                         center = center,
                         radius = radius
                     ),
@@ -255,7 +259,7 @@ fun MockeryDanmakuOverlay(
     level: DanmakuLevel,
     modifier: Modifier = Modifier
 ) {
-    val messages = remember(level) { RuleScoreEngine.danmakuMessagesFor(level) }
+    val messages = remember(level) { RuleScoreEngine.danmakuMessagesFor(level).map { it.displayText() } }
     if (messages.isEmpty()) return
 
     val transition = rememberInfiniteTransition(label = "danmaku_scroll")
@@ -297,6 +301,7 @@ fun DampCleansingValveBanner(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    var expanded by rememberSaveable { mutableStateOf(false) }
     val deficit = (threshold - ruleScore).coerceAtLeast(1)
     val progress = (ruleScore.toFloat() / threshold.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
     val qiFeiColors = LocalQiFeiColors.current
@@ -315,7 +320,7 @@ fun DampCleansingValveBanner(
     if (showCamDeniedDialog) {
         PermissionRationaleAndSettingsDialog(
             title = "需要前置相机权限以启用动态滤镜",
-            purposeExplanation = "阴暗潮湿态的前置动态滤镜仅在本地屏幕叠加低帧冷色调画面，绝不录制或上传任何视频/图像，规则分恢复即立刻关闭。",
+            purposeExplanation = "低迷状态的前置动态滤镜仅在本地屏幕叠加低帧冷色调画面，绝不录制或上传任何视频/图像，自律分恢复即立刻关闭。",
             settingsHint = "若系统未弹出授权窗，请前往系统「应用权限」中开启「相机」权限，返回后即可开启。",
             showRetryRequest = true,
             onRetryRequest = { liveCamPermLauncher.launch(Manifest.permission.CAMERA) },
@@ -328,21 +333,21 @@ fun DampCleansingValveBanner(
         modifier = modifier.fillMaxWidth().testTag("damp_cleansing_banner")
             .semantics { liveRegion = LiveRegionMode.Polite },
         shape = MaterialTheme.shapes.medium,
-        color = qiFeiColors.sealContainer.copy(alpha = 0.92f),
-        border = BorderStroke(1.dp, qiFeiColors.sealAccent.copy(alpha = 0.7f))
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(0.5.dp, qiFeiColors.borderSubtle)
     ) {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
                     imageVector = Icons.Filled.WaterDrop,
-                    contentDescription = "阴暗潮湿态警示",
+                    contentDescription = "低迷状态警示",
                     tint = qiFeiColors.sealAccent,
                     modifier = Modifier.size(20.dp)
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "距驱散霉斑还差 +$deficit 分",
+                    text = "状态低迷 · 还差 +$deficit 分恢复正常",
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface,
                     fontWeight = FontWeight.Bold,
@@ -359,17 +364,22 @@ fun DampCleansingValveBanner(
                         modifier = Modifier.size(20.dp)
                     )
                 }
+                IconButton(onClick = { expanded = !expanded }, modifier = Modifier.testTag("damp_expand")) {
+                    Icon(if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                        if (expanded) "收起背景设置" else "展开背景设置")
+                }
             }
 
             LinearProgressIndicator(
                 progress = { progress },
-                modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(4.dp)),
                 color = MaterialTheme.colorScheme.primary,
                 trackColor = MaterialTheme.colorScheme.surfaceVariant
             )
 
+            if (!expanded) return@Column
             Text(
-                text = "完成一次闭关或还清一笔体能债，每次 +5 分。",
+                text = "完成一次思考或运动补打卡，+5 分。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -386,7 +396,7 @@ fun DampCleansingValveBanner(
                 ) {
                     Icon(Icons.Filled.CameraFront, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(if (hasSnap) "重拍定格" else "前置定格", style = MaterialTheme.typography.labelLarge)
+                    Text(if (hasSnap) "重拍定格" else "前置定格背景", style = MaterialTheme.typography.labelLarge)
                 }
                 OutlinedButton(
                     onClick = {
@@ -404,7 +414,7 @@ fun DampCleansingValveBanner(
                     Icon(Icons.Filled.Videocam, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        if (backgroundPolicy == BackgroundPolicy.FRONT_CAMERA_LIVE) "切定格态" else "动态滤镜",
+                        if (backgroundPolicy == BackgroundPolicy.FRONT_CAMERA_LIVE) "切换定格" else "动态滤镜",
                         style = MaterialTheme.typography.labelLarge
                     )
                 }
@@ -474,7 +484,7 @@ fun FrontCameraSnapCaptureDialog(
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "照片仅保存至本机应用私有沙盒并叠加暗绿冷滤镜，绝不上传云端，规则分达标后立即物理销毁。",
+                    text = "照片仅保存至本机应用私有沙盒并叠加暗绿冷滤镜，绝不上传云端，自律分达标后立即物理销毁。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

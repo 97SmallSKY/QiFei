@@ -367,6 +367,11 @@ class LocalPrivacySandbox(private val context: Context, ownerId: String? = null)
 
     private fun habitSuccessKey(habitId: String) = stringPreferencesKey("${prefix}habit_success_date_$habitId")
 
+    fun completedHabitIds(ids: List<String>, day: String): Flow<Set<String>> =
+        context.qifeiPrefs.data.map { prefs ->
+            ids.filterTo(mutableSetOf()) { prefs[habitSuccessKey(it)] == day }
+        }
+
     suspend fun getHabitSuccessDate(habitId: String): String? =
         context.qifeiPrefs.data.first()[habitSuccessKey(habitId)]
 

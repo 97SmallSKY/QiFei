@@ -193,7 +193,7 @@ class QiFeiRepository(
     }
 
     override fun observeHabits(): Flow<List<HabitRule>> = observeSubcollection("habits", HabitRule::class.java)
-    override fun observeLedger(): Flow<List<ScoreLedgerEntry>> = observeSubcollection("scoreLedger", ScoreLedgerEntry::class.java, limit = 40)
+    override fun observeLedger(limit: Int?): Flow<List<ScoreLedgerEntry>> = observeSubcollection("scoreLedger", ScoreLedgerEntry::class.java, limit = limit?.toLong())
     override fun observeSessions(): Flow<List<SocraticSession>> = observeSubcollection("sessions", SocraticSession::class.java)
     override fun observeCards(): Flow<List<CrystallizationCard>> = observeSubcollection("cards", CrystallizationCard::class.java)
     override fun observeClues(): Flow<List<MultimodalClue>> = observeSubcollection("clues", MultimodalClue::class.java)

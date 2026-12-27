@@ -49,15 +49,15 @@ private val DampSemantic = QiFeiSemanticColors(
     jadeContainer = DampMossContainer,
     borderSubtle = MoldStainBorder,
     moldOverlayTint = DampWaterStain,
-    danmakuText = DampMistText
+    danmakuText = DampMistText.copy(alpha = 0.55f)
 )
 
 val LocalQiFeiColors = compositionLocalOf { ScholarSemantic }
 
 private val ScholarPaperColorScheme = lightColorScheme(
-    primary = WarmCandleAmber,
+    primary = CeladonJade,
     onPrimary = SilkCardSurface,
-    primaryContainer = DeepAmberContainer,
+    primaryContainer = CeladonSoftBg,
     onPrimaryContainer = PineInkPrimary,
     secondary = CeladonJade,
     onSecondary = SilkCardSurface,
@@ -75,7 +75,7 @@ private val ScholarPaperColorScheme = lightColorScheme(
     surfaceContainer = XuanPaperBg,
     surfaceContainerHigh = XuanPaperBg,
     surfaceContainerHighest = WarmParchmentVariant,
-    surfaceTint = WarmCandleAmber,
+    surfaceTint = CeladonJade,
     outlineVariant = SilkBorder,
     onSurface = PineInkPrimary,
     surfaceVariant = WarmParchmentVariant,
@@ -117,10 +117,10 @@ private val DampDarkColorScheme = darkColorScheme(
 )
 
 val QiFeiShapes = Shapes(
-    small = RoundedCornerShape(8.dp),
+    small = RoundedCornerShape(12.dp),
     medium = RoundedCornerShape(14.dp),
-    large = RoundedCornerShape(20.dp),
-    extraLarge = RoundedCornerShape(26.dp)
+    large = RoundedCornerShape(18.dp),
+    extraLarge = RoundedCornerShape(20.dp)
 )
 
 @Composable

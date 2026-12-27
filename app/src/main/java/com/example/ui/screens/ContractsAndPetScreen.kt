@@ -10,6 +10,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,16 +36,18 @@ import androidx.compose.material.icons.automirrored.filled.ReceiptLong
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bedtime
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.FitnessCenter
-import androidx.compose.material.icons.filled.LocalFireDepartment
+import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Quiz
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -67,7 +70,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -81,14 +83,12 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.EarlySleepAuditReport
 import com.example.data.EarlySleepBacktrackVerifier
@@ -111,10 +111,16 @@ import com.example.domain.UserProfile
 import com.example.ui.components.UsageAccessGuideDialog
 import com.example.ui.components.openUsageAccessSettings
 import com.example.ui.components.rememberLifecyclePermissionState
-import com.example.ui.theme.EmberGlow
 import com.example.ui.theme.LocalQiFeiColors
+import com.example.viewmodel.DataState
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+
+enum class HabitTool(val label: String) {
+    SLEEP("早睡自动核验"), RECEIPT("账单与转账截屏核验"), REVIEW("30 秒记忆抽查"),
+    EXERCISE("运动补打卡"), LEDGER("自律分记录")
+}
 
 @Composable
 fun ContractsAndPetScreen(
@@ -145,7 +151,11 @@ fun ContractsAndPetScreen(
     onDismissCalibration: () -> Unit,
     requestedReviewId: String? = null,
     onReviewOpened: () -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    requestedTool: HabitTool? = null,
+    onToolOpened: () -> Unit = {},
+    completedIds: Set<String> = emptySet(),
+    fullLedger: StateFlow<DataState<List<ScoreLedgerEntry>>>? = null
 ) {
     val context = LocalContext.current
     val qiFeiColors = LocalQiFeiColors.current
@@ -192,33 +202,41 @@ fun ContractsAndPetScreen(
         }
     }
 
+    var tool by rememberSaveable { mutableStateOf<HabitTool?>(null) }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(requestedTool) {
+        if (requestedTool != null) {
+            tool = requestedTool
+            onToolOpened()
+        }
+    }
     if (calibrationDialog != null) {
         val (habit, diag) = calibrationDialog
         AlertDialog(
             onDismissRequest = onDismissCalibration,
-            title = { Text(diag.title) },
-            text = { Text(diag.message) },
+            title = { Text(diag.title.displayText()) },
+            text = { Text(diag.message.displayText()) },
             confirmButton = {
                 if (diag.action == CalibrationAction.TRIGGER_DOWNGRADE_DIAGNOSIS) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         diag.cutScaleTarget?.let { reduced ->
                             Button(onClick = { onApplyCutScale(habit, reduced) }) {
-                                Text("砍规模 → $reduced ${habit.unit}")
+                                Text("降低目标 → $reduced ${habit.unit}")
                             }
                         }
                         if (habit.resolvedModuleType() == HabitModuleType.EARLY_SLEEP && diag.shiftedSleepHour != null && diag.shiftedSleepMinute != null) {
                             OutlinedButton(onClick = { onApplyShiftBaseline(habit, diag.shiftedSleepHour, diag.shiftedSleepMinute) }) {
-                                Text("挪基线 → %02d:%02d".format(diag.shiftedSleepHour, diag.shiftedSleepMinute))
+                                Text("调整时间 → %02d:%02d".format(diag.shiftedSleepHour, diag.shiftedSleepMinute))
                             }
                         }
                         TextButton(onClick = { onSetHabitStatus(habit, HabitStatus.DORMANT) }) {
-                            Text("移入休眠态（集中保主习惯）")
+                            Text("暂时休眠")
                         }
                     }
                 } else {
                     diag.cutScaleTarget?.let { up ->
                         Button(onClick = { onApplyCutScale(habit, up) }) {
-                            Text("采纳棘轮爬坡 → $up ${habit.unit}")
+                            Text("提高目标 → $up ${habit.unit}")
                         }
                     }
                 }
@@ -260,8 +278,8 @@ fun ContractsAndPetScreen(
     habitToDelete?.let { habit ->
         AlertDialog(
             onDismissRequest = { habitToDelete = null },
-            title = { Text("删除契约「${habit.title}」？") },
-            text = { Text("删除后无法恢复习惯记录。历史账本和已经结算的规则分会保留。") },
+            title = { Text("删除习惯「${habit.title}」？") },
+            text = { Text("删除后无法恢复习惯记录。历史账本和已经结算的自律分会保留。") },
             confirmButton = {
                 TextButton(onClick = {
                     habitToDelete = null
@@ -313,388 +331,388 @@ fun ContractsAndPetScreen(
 
     LazyColumn(
         modifier = modifier.fillMaxSize().testTag("contracts_list"),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        item(key = "moling") { MoLingPetCard(profile) }
-        item(key = "waterline") { RuleScoreWaterlineCard(profile, ledger) }
-
+        item(key = "waterline") { MoLingPetCard(profile, ledger) }
         item(key = "contracts") {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Text("自签契约 · 活跃 $activeCount/3", style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onBackground, modifier = Modifier.weight(1f))
-                Button(
-                    onClick = { habitDraftId = "" },
-                    modifier = Modifier.testTag("create_habit_button")
-                ) {
-                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("签下契约")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("每日习惯（$activeCount/3）", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                TextButton(onClick = { habitDraftId = "" }, modifier = Modifier.testTag("create_habit_button")) {
+                    Text("+ 新建习惯")
                 }
             }
         }
-
-        items(habits.sortedBy { it.resolvedStatus() }, key = { "habit_${it.id}" }) { habit ->
-            val status = habit.resolvedStatus()
-            val active = status == HabitStatus.ACTIVE
-            val rate = (GoalCalibrationEngine.completionRate(habit) * 100).roundToInt()
-            val diagnosis = GoalCalibrationEngine.evaluateHabit(habit)
-            Surface(
-                shape = MaterialTheme.shapes.medium,
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, qiFeiColors.borderSubtle),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            habit.title, style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f)
-                        )
-                        IconButton(onClick = { habitDraftId = habit.id }, modifier = Modifier.testTag("edit_habit_${habit.id}")) {
-                            Icon(Icons.Filled.Edit, contentDescription = "编辑契约「${habit.title}」")
-                        }
-                        IconButton(onClick = { habitToDelete = habit }, modifier = Modifier.testTag("delete_habit_${habit.id}")) {
-                            Icon(Icons.Filled.DeleteOutline, contentDescription = "删除契约「${habit.title}」", tint = qiFeiColors.sealAccent)
-                        }
+        val groups = habits.partition { it.resolvedStatus() == HabitStatus.ACTIVE }
+        for ((index, group) in listOf(groups.first, groups.second).withIndex()) {
+            if (index == 1 && group.isNotEmpty()) {
+                item(key = "inactive") {
+                    TextButton(onClick = { expanded = !expanded }, modifier = Modifier.testTag("inactive_habits")) {
+                        Text("备选列表与休眠习惯（${group.size}）" + if (expanded) " ▴" else " ▾")
                     }
-                    val target = "每日目标 ${habit.targetValue} ${habit.unit}"
-                    if (habit.targetDesc != target) {
-                        Text(habit.targetDesc, style = MaterialTheme.typography.bodyMedium)
-                    }
-                    val cutoff = if (habit.resolvedModuleType() == HabitModuleType.EARLY_SLEEP) {
-                        " · %02d:%02d 收心".format(habit.sleepCutoffHour, habit.sleepCutoffMinute)
-                    } else ""
-                    Text(
-                        "$target$cutoff",
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Surface(
-                            color = if (diagnosis.action == CalibrationAction.TRIGGER_DOWNGRADE_DIAGNOSIS) {
-                                qiFeiColors.sealContainer
-                            } else qiFeiColors.jadeContainer,
-                            shape = MaterialTheme.shapes.small
-                        ) {
-                            Text("近期完成率 $rate%", style = MaterialTheme.typography.labelMedium,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
-                        }
-                        Text(
-                            "守约 ${habit.recentSuccesses} 次 · 违约 ${habit.recentFailures} 次",
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(vertical = 4.dp)
-                        )
-                    }
-                    if (active) {
-                        if (diagnosis.action != CalibrationAction.NONE) {
-                            val downgrade = diagnosis.action == CalibrationAction.TRIGGER_DOWNGRADE_DIAGNOSIS
-                            Surface(
-                                onClick = { onCheckHabitCalibration(habit) },
-                                color = if (downgrade) qiFeiColors.sealContainer else MaterialTheme.colorScheme.primaryContainer,
-                                shape = MaterialTheme.shapes.small,
-                                modifier = Modifier.fillMaxWidth().testTag("calibrate_habit_${habit.id}")
-                            ) {
-                                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        if (downgrade) "目标减压诊断" else "棘轮爬坡建议",
-                                        fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Text("查看建议 →", style = MaterialTheme.typography.labelMedium)
+                }
+                if (!expanded) continue
+            }
+            items(group, key = { "habit_${it.id}" }) { habit ->
+                val active = habit.resolvedStatus() == HabitStatus.ACTIVE
+                val complete = habit.id in completedIds
+                val rate = (GoalCalibrationEngine.completionRate(habit) * 100).roundToInt()
+                val diagnosis = GoalCalibrationEngine.evaluateHabit(habit)
+                var menu by remember { mutableStateOf(false) }
+                Surface(shape = MaterialTheme.shapes.medium) {
+                    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(habit.displayTitle, style = MaterialTheme.typography.titleMedium)
+                                Text(habit.targetDesc.replace("完成独立草稿推演与费曼复述结晶", "写下思路，用自己的话复述").ifBlank { "每日目标 ${habit.targetValue} ${habit.unit}" },
+                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Box {
+                                IconButton(onClick = { menu = true }, modifier = Modifier.testTag("habit_menu_${habit.id}")) {
+                                    Icon(Icons.Filled.MoreHoriz, "习惯操作")
+                                }
+                                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                    if (active && !complete) DropdownMenuItem(
+                                        text = { Text("今天没做到 (-${habit.penaltyPoints})") },
+                                        onClick = { menu = false; onRecordHonestSlip(habit) },
+                                        modifier = Modifier.testTag("honest_slip_button_${habit.id}"))
+                                    DropdownMenuItem(text = { Text("编辑") }, onClick = { menu = false; habitDraftId = habit.id },
+                                        modifier = Modifier.testTag("edit_habit_${habit.id}"))
+                                    DropdownMenuItem(text = { Text(if (active) "休眠" else "启用") }, onClick = {
+                                        menu = false
+                                        onSetHabitStatus(habit, if (active) HabitStatus.DORMANT else HabitStatus.ACTIVE)
+                                    })
+                                    DropdownMenuItem(text = { Text("删除", color = MaterialTheme.colorScheme.error) },
+                                        onClick = { menu = false; habitToDelete = habit },
+                                        modifier = Modifier.testTag("delete_habit_${habit.id}"))
                                 }
                             }
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            val padding = PaddingValues(horizontal = 6.dp, vertical = 10.dp)
-                            Button(
-                                onClick = { onRecordHabitSuccess(habit) },
-                                contentPadding = padding,
-                                modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("habit_success_button_${habit.id}")
-                            ) { Text("今日守约 (+${habit.rewardPoints})") }
-                            OutlinedButton(
-                                onClick = { onRecordHonestSlip(habit) },
-                                contentPadding = padding,
-                                modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("honest_slip_button_${habit.id}")
-                            ) { Text("坦白违约 (-${habit.penaltyPoints})") }
-                        }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            when (status) {
-                                HabitStatus.ACTIVE -> "活跃"
-                                HabitStatus.BENCH_POOL -> "候补池"
-                                HabitStatus.DORMANT -> "休眠"
-                            },
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f)
-                        )
-                        TextButton(onClick = {
-                            onSetHabitStatus(habit, if (active) HabitStatus.DORMANT else HabitStatus.ACTIVE)
-                        }) { Text(if (active) "移入休眠" else "启用") }
-                    }
-                }
-            }
-        }
-
-        item(key = "sleep_audit") {
-            val sleepHabit = habits.firstOrNull {
-                it.resolvedStatus() == HabitStatus.ACTIVE && it.resolvedModuleType() == HabitModuleType.EARLY_SLEEP
-            }
-
-            Surface(
-                shape = MaterialTheme.shapes.large,
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, qiFeiColors.borderSubtle),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Filled.Bedtime, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Text("早睡习惯 · 次日系统日志回溯取证", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                        Surface(
-                            color = if (hasUsagePerm) qiFeiColors.jadeContainer else qiFeiColors.sealContainer,
-                            shape = RoundedCornerShape(6.dp)
-                        ) {
-                            Text(
-                                text = if (hasUsagePerm) "已授权" else "待授权",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (hasUsagePerm) qiFeiColors.jadePositive else qiFeiColors.sealAccent,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
-                        }
-                    }
-                    Text(
-                        text = if (sleepHabit != null) {
-                            val cutoff = "%02d:%02d".format(sleepHabit.sleepCutoffHour, sleepHabit.sleepCutoffMinute)
-                            "核对「${sleepHabit.title}」从 $cutoff 到清晨 06:30 的使用记录。忽略不足 30 秒的使用，累计超过 ${sleepHabit.targetValue.coerceIn(1, 30)} 分钟算违约。"
-                        } else "启用早睡契约后，可以在清晨核对昨晚的手机使用记录。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    if (lastSleepAudit != null) {
-                        Surface(
-                            color = if (lastSleepAudit.violated) qiFeiColors.sealContainer else qiFeiColors.jadeContainer,
-                            shape = MaterialTheme.shapes.small,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = lastSleepAudit.summary,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (lastSleepAudit.violated) qiFeiColors.sealAccent else qiFeiColors.jadePositive,
-                                modifier = Modifier.padding(10.dp)
-                            )
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        if (!hasUsagePerm) {
-                            OutlinedButton(
-                                onClick = { showUsageGuideDialog = true },
-                                modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("open_usage_settings_button")
-                            ) {
-                                Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("授权使用记录")
-                            }
-                        }
-                        Button(
-                            onClick = {
-                                if (!hasUsagePerm) {
-                                    showUsageGuideDialog = true
-                                } else {
-                                    sleepHabit?.let(onRunEarlySleepAudit)
+                        if (active) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("近期完成率 $rate%", style = MaterialTheme.typography.bodySmall)
+                                    if (diagnosis.action != CalibrationAction.NONE) {
+                                        TextButton(onClick = { onCheckHabitCalibration(habit) },
+                                            modifier = Modifier.testTag("calibrate_habit_${habit.id}")) { Text("调整建议") }
+                                    }
                                 }
-                            },
-                            enabled = sleepHabit != null,
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("run_sleep_audit_button")
-                        ) {
-                            Text(if (sleepHabit == null) "请先启用早睡契约" else "立即回溯昨晚记录")
-                        }
+                                Button(onClick = { onRecordHabitSuccess(habit) }, enabled = !complete,
+                                    shape = MaterialTheme.shapes.small,
+                                    modifier = Modifier.heightIn(min = 48.dp).testTag("habit_success_button_${habit.id}")) {
+                                    Text(if (complete) "已完成" else "完成打卡 (+${habit.rewardPoints})")
+                                }
+                            }
+                        } else Text(if (habit.resolvedStatus() == HabitStatus.DORMANT) "休眠" else "备选列表")
                     }
                 }
             }
         }
-
-        item(key = "receipt_check") {
-            Surface(
-                shape = MaterialTheme.shapes.large,
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, qiFeiColors.borderSubtle),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Filled.AccountBalanceWallet, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Text("消费预算 & 冷账户转账截屏核验", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        item(key = "tools") {
+            Text("核验与工具", style = MaterialTheme.typography.titleLarge)
+            Spacer(Modifier.height(12.dp))
+            Surface(shape = MaterialTheme.shapes.large) {
+                Column {
+                    HabitTool.entries.forEach { entry ->
+                        val count = when (entry) {
+                            HabitTool.REVIEW -> pendingReviews.count { it.unlockEpochMs <= now }
+                            HabitTool.EXERCISE -> pendingDebts.size
+                            else -> 0
+                        }
+                        Row(Modifier.fillMaxWidth().testTag("tool_${entry.name}").clickable { tool = entry }
+                            .padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(entry.label)
+                                if (entry == HabitTool.SLEEP && lastSleepAudit != null) {
+                                    Text(lastSleepAudit.summary.displayText(), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                            if (count > 0) Text("$count", color = MaterialTheme.colorScheme.primary)
+                            Icon(Icons.Filled.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        if (entry != HabitTool.LEDGER) HorizontalDivider(Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp)
                     }
-                    Text(
-                        text = "选图后，应用会把截图发送至云端 AI 核验账单或转账回执。请先遮住姓名、账号等隐私信息。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    OutlinedTextField(
-                        value = budgetLimitInput,
-                        onValueChange = { budgetLimitInput = it.filter(Char::isDigit) },
-                        label = { Text("本周/单笔预算红线（元）") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        isError = budget == null,
-                        supportingText = { Text("消费预算需在 10 至 100000 元之间。") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth().testTag("receipt_budget_input")
-                    )
-                    if (lastReceiptAudit != null) {
+                }
+            }
+        }
+    }
+
+    val selected = tool ?: return
+    Dialog(onDismissRequest = { tool = null }) {
+        Surface(shape = MaterialTheme.shapes.large) {
+            Column(Modifier.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(selected.label, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    TextButton(onClick = { tool = null }, modifier = Modifier.testTag("close_tool")) { Text("关闭") }
+                }
+                val history = if (selected == HabitTool.LEDGER) fullLedger?.collectAsStateWithLifecycle()?.value else null
+                LazyColumn(Modifier.fillMaxWidth().testTag("tool_list"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (selected == HabitTool.SLEEP) item(key = "sleep_audit") {
+                        val sleepHabit = habits.firstOrNull {
+                            it.resolvedStatus() == HabitStatus.ACTIVE && it.resolvedModuleType() == HabitModuleType.EARLY_SLEEP
+                        }
+
                         Surface(
-                            color = if (lastReceiptAudit.withinBudget) qiFeiColors.jadeContainer else qiFeiColors.sealContainer,
-                            shape = MaterialTheme.shapes.small,
+                            shape = MaterialTheme.shapes.large,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(0.5.dp, qiFeiColors.borderSubtle),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(
-                                text = "核验结果（¥${lastReceiptAudit.extractedAmountYuan} · ${lastReceiptAudit.categorySummary}）：${lastReceiptAudit.verdictMessage}",
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.padding(10.dp)
-                            )
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        OutlinedButton(
-                            onClick = {
-                                requestedBudget = budget
-                                receiptPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                            },
-                            enabled = !aiBusy && budget != null,
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("pick_budget_receipt_button")
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.ReceiptLong, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("核验消费截屏")
-                        }
-                        Button(
-                            onClick = {
-                                requestedBudget = null
-                                receiptPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                            },
-                            enabled = !aiBusy,
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("pick_transfer_receipt_button")
-                        ) {
-                            Text("转账回执销账")
-                        }
-                    }
-                }
-            }
-        }
-
-        item(key = "review_queue") {
-            Surface(
-                shape = MaterialTheme.shapes.large,
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, qiFeiColors.borderSubtle),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.Quiz, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Spacer(Modifier.width(8.dp))
-                        Text("延迟复查 · 30 秒", style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                        TextButton(
-                            onClick = { showCreateReviewDialog = true },
-                            modifier = Modifier.testTag("add_delayed_review_button")
-                        ) {
-                            Text("+ 记 50% 暂定分")
-                        }
-                    }
-                    if (pendingReviews.isEmpty()) {
-                        Text(
-                            text = "暂无待抽查项目。背诵英语或学习新概念时先记 50% 暂定分，间隔后通过 30 秒微抽查转正剩余分数。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    } else {
-                        pendingReviews.forEach { rev ->
-                            val remaining = rev.unlockEpochMs - now
-                            Surface(
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                                shape = MaterialTheme.shapes.small,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(rev.topic, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                                        Text("待转正 +${rev.provisionalPoints} 分", style = MaterialTheme.typography.bodySmall)
-                                        if (remaining > 0) {
-                                            Text(
-                                                "记忆巩固中 · 距解锁 ${remainingTime(remaining)}",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        } else {
-                                            Text(rev.promptQuestion, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Icon(Icons.Filled.Bedtime, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                    Text("昨晚的手机使用情况", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                    Surface(
+                                        color = if (hasUsagePerm) qiFeiColors.jadeContainer else qiFeiColors.sealContainer,
+                                        shape = RoundedCornerShape(6.dp)
+                                    ) {
+                                        Text(
+                                            text = if (hasUsagePerm) "已授权" else "待授权",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (hasUsagePerm) qiFeiColors.jadePositive else qiFeiColors.sealAccent,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = if (sleepHabit != null) {
+                                        val cutoff = "%02d:%02d".format(sleepHabit.sleepCutoffHour, sleepHabit.sleepCutoffMinute)
+                                        "核对「${sleepHabit.displayTitle}」从 $cutoff 到清晨 06:30 的使用记录。忽略不足 30 秒的使用，累计超过 ${sleepHabit.targetValue.coerceIn(1, 30)} 分钟算未达标。"
+                                    } else "启用早睡习惯后，可以在清晨核对昨晚的手机使用记录。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (lastSleepAudit != null) {
+                                    Surface(
+                                        color = if (lastSleepAudit.violated) qiFeiColors.sealContainer else qiFeiColors.jadeContainer,
+                                        shape = MaterialTheme.shapes.small,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = lastSleepAudit.summary.displayText(),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (lastSleepAudit.violated) qiFeiColors.sealAccent else qiFeiColors.jadePositive,
+                                            modifier = Modifier.padding(10.dp)
+                                        )
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                    if (!hasUsagePerm) {
+                                        OutlinedButton(
+                                            onClick = { showUsageGuideDialog = true },
+                                            modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("open_usage_settings_button")
+                                        ) {
+                                            Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("授权使用记录")
                                         }
                                     }
-                                    Spacer(Modifier.width(8.dp))
                                     Button(
-                                        onClick = { quizId = rev.id },
-                                        enabled = !aiBusy,
-                                        contentPadding = PaddingValues(horizontal = 12.dp),
-                                        modifier = Modifier.heightIn(min = 48.dp).testTag("start_review_${rev.id}")
+                                        onClick = {
+                                            if (!hasUsagePerm) {
+                                                showUsageGuideDialog = true
+                                            } else {
+                                                sleepHabit?.let(onRunEarlySleepAudit)
+                                            }
+                                        },
+                                        enabled = sleepHabit != null,
+                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("run_sleep_audit_button")
                                     ) {
-                                        Text(if (remaining > 0) "提前自测" else "30s 抽查")
+                                        Text(if (sleepHabit == null) "请先启用早睡习惯" else "立即回溯昨晚记录")
                                     }
                                 }
                             }
                         }
                     }
-                }
-            }
-        }
 
-        item(key = "debt_pool") {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("体能还债池", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onBackground)
-                Text(
-                    "48 小时免息。逾期每天加 10 个百分点，最高 200%。每还清一笔，规则分 +5。",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                OutlinedButton(
-                    onClick = { showCreateDebtDialog = true },
-                    modifier = Modifier.fillMaxWidth().testTag("create_debt_button")
-                ) {
-                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("主动记一笔体能债")
-                }
-            }
-        }
-        items(pendingDebts, key = { "debt_${it.id}" }) { debt ->
-            PhysicalDebtCard(debt, now, onLogDebtProgress)
-        }
-
-        if (ledger.isNotEmpty()) {
-            item {
-                Text("规则分账本", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onBackground)
-            }
-            items(ledger.take(10), key = { "ledger_${it.id}" }) { entry ->
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, qiFeiColors.borderSubtle),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(entry.reason, style = MaterialTheme.typography.titleSmall)
-                            Text(entry.evidenceSummary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (selected == HabitTool.RECEIPT) item(key = "receipt_check") {
+                        Surface(
+                            shape = MaterialTheme.shapes.large,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(0.5.dp, qiFeiColors.borderSubtle),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Icon(Icons.Filled.AccountBalanceWallet, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                    Text("选取一张截屏", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                }
+                                Text(
+                                    text = "选图后，应用会把截图发送至云端 AI 核验账单或转账回执。请先遮住姓名、账号等隐私信息。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                OutlinedTextField(
+                                    value = budgetLimitInput,
+                                    onValueChange = { budgetLimitInput = it.filter(Char::isDigit) },
+                                    label = { Text("本周/单笔预算红线（元）") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    isError = budget == null,
+                                    supportingText = { Text("消费预算需在 10 至 100000 元之间。") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth().testTag("receipt_budget_input")
+                                )
+                                if (lastReceiptAudit != null) {
+                                    Surface(
+                                        color = if (lastReceiptAudit.withinBudget) qiFeiColors.jadeContainer else qiFeiColors.sealContainer,
+                                        shape = MaterialTheme.shapes.small,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = "核验结果（¥${lastReceiptAudit.extractedAmountYuan} · ${lastReceiptAudit.categorySummary}）：${lastReceiptAudit.verdictMessage}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            modifier = Modifier.padding(10.dp)
+                                        )
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            requestedBudget = budget
+                                            receiptPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                        },
+                                        enabled = !aiBusy && budget != null,
+                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("pick_budget_receipt_button")
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Filled.ReceiptLong, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("核验消费截屏")
+                                    }
+                                    Button(
+                                        onClick = {
+                                            requestedBudget = null
+                                            receiptPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                        },
+                                        enabled = !aiBusy,
+                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("pick_transfer_receipt_button")
+                                    ) {
+                                        Text("转账回执销账")
+                                    }
+                                }
+                            }
                         }
-                        Spacer(Modifier.width(8.dp))
-                        val deltaStr = if (entry.delta >= 0) "+${entry.delta}" else "${entry.delta}"
-                        Text(
-                            text = deltaStr,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = if (entry.delta >= 0) qiFeiColors.jadePositive else qiFeiColors.sealAccent
-                        )
+                    }
+
+                    if (selected == HabitTool.REVIEW) item(key = "review_queue") {
+                        Surface(
+                            shape = MaterialTheme.shapes.large,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(0.5.dp, qiFeiColors.borderSubtle),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Filled.Quiz, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("延迟复查 · 30 秒", style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                    TextButton(
+                                        onClick = { showCreateReviewDialog = true },
+                                        modifier = Modifier.testTag("add_delayed_review_button")
+                                    ) {
+                                        Text("+ 记 50% 暂定分")
+                                    }
+                                }
+                                if (pendingReviews.isEmpty()) {
+                                    Text(
+                                        text = "暂无待抽查项目。背诵英语或学习新概念时先记 50% 暂定分，间隔后通过 30 秒微抽查转正剩余分数。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    pendingReviews.forEach { rev ->
+                                        val remaining = rev.unlockEpochMs - now
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                                            shape = MaterialTheme.shapes.small,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(rev.topic, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                                    Text("待转正 +${rev.provisionalPoints} 分", style = MaterialTheme.typography.bodySmall)
+                                                    if (remaining > 0) {
+                                                        Text(
+                                                            "记忆巩固中 · 距解锁 ${remainingTime(remaining)}",
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                    } else {
+                                                        Text(rev.promptQuestion, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                    }
+                                                }
+                                                Spacer(Modifier.width(8.dp))
+                                                Button(
+                                                    onClick = { quizId = rev.id },
+                                                    enabled = !aiBusy,
+                                                    contentPadding = PaddingValues(horizontal = 12.dp),
+                                                    modifier = Modifier.heightIn(min = 48.dp).testTag("start_review_${rev.id}")
+                                                ) {
+                                                    Text(if (remaining > 0) "提前自测" else "30 秒抽查")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (selected == HabitTool.EXERCISE) item(key = "debt_pool") {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                "48 小时免息。逾期每天加 10 个百分点，最高 200%。每还清一笔，自律分 +5。",
+                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            OutlinedButton(
+                                onClick = { showCreateDebtDialog = true },
+                                modifier = Modifier.fillMaxWidth().testTag("create_debt_button")
+                            ) {
+                                Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("新增运动补打卡")
+                            }
+                        }
+                    }
+                    if (selected == HabitTool.EXERCISE) items(pendingDebts, key = { "debt_${it.id}" }) { debt ->
+                        PhysicalDebtCard(debt, now, onLogDebtProgress)
+                    }
+
+                    if (selected == HabitTool.LEDGER) {
+                        val entries = (history as? DataState.Success)?.data ?: ledger
+                        when (history) {
+                            is DataState.Error -> item { Text(history.message, color = MaterialTheme.colorScheme.error) }
+                            DataState.Loading -> item { Text("正在加载全部记录…") }
+                            else -> if (entries.isEmpty()) item { Text("暂无自律分记录") }
+                        }
+                        items(entries, key = { "ledger_${it.id}" }) { entry ->
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(0.5.dp, qiFeiColors.borderSubtle),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("${entry.scoreBefore} → ${entry.scoreAfter} 分", style = MaterialTheme.typography.labelMedium)
+                                        Text(entry.reason.displayText(), style = MaterialTheme.typography.titleSmall)
+                                        Text(entry.evidenceSummary.displayText(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                    val deltaStr = if (entry.delta >= 0) "+${entry.delta}" else "${entry.delta}"
+                                    Text(
+                                        text = deltaStr,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (entry.delta >= 0) qiFeiColors.jadePositive else qiFeiColors.sealAccent
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -703,7 +721,7 @@ fun ContractsAndPetScreen(
 }
 
 @Composable
-private fun MoLingPetCard(profile: UserProfile?) {
+private fun MoLingPetCard(profile: UserProfile?, ledger: List<ScoreLedgerEntry>) {
     val colors = LocalQiFeiColors.current
     val runaway = profile?.petRunaway == true
     val health = profile?.petHealth ?: 85
@@ -712,9 +730,9 @@ private fun MoLingPetCard(profile: UserProfile?) {
         (profile != null && profile.ruleScore < profile.punishmentThreshold)
     val mood = when {
         runaway -> "离家出走"
-        damp -> "潮气侵袭"
-        health >= RuleScoreEngine.LEVEL_UP_SCORE -> "烛火明旺"
-        else -> "平稳伴读"
+        damp -> "状态低迷"
+        health >= RuleScoreEngine.LEVEL_UP_SCORE -> "精神饱满"
+        else -> "陪你学习"
     }
     val icon = if (runaway || damp) R.drawable.img_pet_moling_moldy_1797652144536
         else R.drawable.img_pet_moling_happy_1797652145493
@@ -741,181 +759,82 @@ private fun MoLingPetCard(profile: UserProfile?) {
     Surface(
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, colors.borderSubtle),
+        border = BorderStroke(0.5.dp, colors.borderSubtle),
         modifier = Modifier.fillMaxWidth().testTag("moling_pet_card")
     ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Box(
-                    modifier = Modifier.size(100.dp).drawBehind {
-                        if (warmth.value > 0f) {
-                            drawCircle(
-                                brush = Brush.radialGradient(
-                                    listOf(EmberGlow.copy(alpha = warmth.value), Color.Transparent),
-                                    radius = size.width * 0.64f
-                                ),
-                                radius = size.width * 0.64f
-                            )
-                        }
-                    },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Image(
-                        painter = painterResource(id = icon),
-                        contentDescription = "书院灵兽墨灵",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.size(84.dp).graphicsLayer {
-                            scaleX = 1f + 0.055f * warmth.value
-                            scaleY = scaleX
-                        }.clip(RoundedCornerShape(16.dp))
+        Row(Modifier.padding(16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Image(painterResource(icon), "墨灵", contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(56.dp).graphicsLayer {
+                        scaleX = 1f + 0.08f * warmth.value
+                        scaleY = scaleX
+                    }.clip(RoundedCornerShape(14.dp)))
+                Text("墨灵 · $mood", style = MaterialTheme.typography.titleSmall, color = accent)
+                if (runaway) {
+                    Text(profile.petNote.displayText(), style = MaterialTheme.typography.bodySmall)
+                    Text("寻回进度 ${profile.petRecoveryStreak} / 2")
+                } else {
+                    Text("升级进度 $progress / $perLevel", style = MaterialTheme.typography.bodySmall)
+                    TextButton(onClick = { messageIndex = (messageIndex + 1) % encouragements.size }) { Text("安抚") }
+                    if (messageIndex >= 0) Text(encouragements[messageIndex], style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            if (profile != null) Column(Modifier.weight(1f)) {
+                val surface = MaterialTheme.colorScheme.surface
+                val score = profile.ruleScore
+                val threshold = profile.punishmentThreshold
+                val margin = RuleScoreEngine.safetyMargin(score, threshold)
+                val points = remember(ledger, score) { RuleScoreEngine.buildScoreTimeline(ledger, score) }
+                val ink = colors.jadePositive
+                Column {
+                    Text("自律分 $score", color = if (margin < 0 && !colors.isDampDark) colors.sealAccent else ink,
+                        style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                    Text(
+                        when {
+                            margin > 0 -> "高于安全线 +$margin 分"
+                            margin < 0 -> "恢复还差 +${-margin} 分"
+                            else -> "正好达到安全线"
+                        },
+                        style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface
                     )
                 }
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("书院灵兽 · 墨灵 Lv.$level", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Surface(
-                            color = if (damp || runaway) colors.sealContainer else colors.jadeContainer,
-                            shape = MaterialTheme.shapes.small
-                        ) {
-                            Text(mood, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(6.dp, 3.dp))
+                Canvas(
+                    modifier = Modifier.fillMaxWidth().height(56.dp).testTag("rule_score_waterline_chart"),
+                    contentDescription = "安全线 $threshold 分，自律分从早到晚为 ${points.joinToString("、")}"
+                ) {
+                    val pad = 9.dp.toPx()
+                    val low = minOf(points.min(), threshold) - 4
+                    val high = maxOf(points.max(), threshold) + 4
+                    fun ordinate(value: Int) = pad + (size.height - 2 * pad) * (high - value) / (high - low)
+                    val lastX = size.width - pad
+                    if (points.size > 1) {
+                        val step = (size.width - 2 * pad) / points.lastIndex
+                        val line = Path().apply {
+                            moveTo(pad, ordinate(points.first()))
+                            for (i in 1..points.lastIndex) lineTo(pad + step * i, ordinate(points[i]))
                         }
-                        Text("健康 $health%", style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(vertical = 3.dp))
+                        val area = Path().apply {
+                            addPath(line)
+                            lineTo(lastX, size.height)
+                            lineTo(pad, size.height)
+                            close()
+                        }
+                        drawPath(area, Brush.verticalGradient(listOf(ink.copy(alpha = 0.26f), Color.Transparent)))
+                        drawPath(line, ink, style = Stroke(2.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
                     }
-                    LinearProgressIndicator(
-                        progress = { health / 100f }, color = accent,
-                        modifier = Modifier.fillMaxWidth().height(6.dp)
+                    val waterline = ordinate(threshold)
+                    drawLine(
+                        colors.sealAccent, Offset(0f, waterline), Offset(size.width, waterline),
+                        strokeWidth = 1.5.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 5.dp.toPx()))
                     )
-                    if (!runaway) {
-                        Text(profile?.petNote ?: "墨灵正守在书案旁。", style = MaterialTheme.typography.bodySmall)
-                    }
+                    val latest = Offset(lastX, ordinate(score))
+                    drawCircle(ink.copy(alpha = 0.22f), 9.dp.toPx(), latest)
+                    drawCircle(surface, 6.dp.toPx(), latest)
+                    drawCircle(ink, 4.dp.toPx(), latest)
                 }
-            }
-            if (runaway) {
-                val recovered = profile.petRecoveryStreak
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = MaterialTheme.shapes.medium,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("出走信笺", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
-                        Text(profile.petNote, style = MaterialTheme.typography.bodySmall)
-                        Text("寻回进度 $recovered / 2", style = MaterialTheme.typography.labelMedium)
-                        LinearProgressIndicator(
-                            progress = { recovered / 2f }, color = colors.jadePositive,
-                            modifier = Modifier.fillMaxWidth().testTag("moling_recovery_progress")
-                        )
-                    }
-                }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (level < 999) {
-                        Text("升级顿悟 $progress / $perLevel", style = MaterialTheme.typography.labelLarge)
-                        LinearProgressIndicator(
-                            progress = { progress.toFloat() / perLevel }, color = colors.emberGold,
-                            modifier = Modifier.fillMaxWidth().testTag("moling_level_progress")
-                        )
-                        Text("升级时规则分需达 ${RuleScoreEngine.LEVEL_UP_SCORE} 分", style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    } else {
-                        Text("墨灵已满级", style = MaterialTheme.typography.labelLarge)
-                    }
-                }
-                OutlinedButton(
-                    onClick = { messageIndex = (messageIndex + 1) % encouragements.size },
-                    contentPadding = PaddingValues(horizontal = 12.dp),
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("comfort_moling_button")
-                ) {
-                    Icon(Icons.Filled.LocalFireDepartment, contentDescription = null, tint = EmberGlow, modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("添灯安抚", color = MaterialTheme.colorScheme.onSurface)
-                }
-            }
-            if (messageIndex >= 0) {
-                Text(encouragements[messageIndex], style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.testTag("moling_encouragement").semantics { liveRegion = LiveRegionMode.Polite })
-            }
-        }
-    }
-}
-
-@Composable
-private fun RuleScoreWaterlineCard(profile: UserProfile?, ledger: List<ScoreLedgerEntry>) {
-    val colors = LocalQiFeiColors.current
-    val surface = MaterialTheme.colorScheme.surface
-    Surface(
-        shape = MaterialTheme.shapes.large,
-        color = surface,
-        border = BorderStroke(1.dp, colors.borderSubtle),
-        modifier = Modifier.fillMaxWidth().testTag("rule_score_waterline_card")
-    ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("规则分安全水位走势", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
-                modifier = Modifier.semantics { heading() })
-            if (profile == null) {
-                Text("正在读取规则分…", style = MaterialTheme.typography.bodySmall)
-                return@Column
-            }
-            val score = profile.ruleScore
-            val threshold = profile.punishmentThreshold
-            val margin = RuleScoreEngine.safetyMargin(score, threshold)
-            val points = remember(ledger, score) { RuleScoreEngine.buildScoreTimeline(ledger, score) }
-            val ink = if (margin < 0) EmberGlow else colors.jadePositive
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("$score 分", color = if (margin < 0 && !colors.isDampDark) colors.sealAccent else ink,
-                    style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-                Text(
-                    when {
-                        margin > 0 -> "高于安全线 +$margin 分"
-                        margin < 0 -> "距驱散霉斑还差 +${-margin} 分"
-                        else -> "正好达到安全线"
-                    },
-                    style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            Canvas(
-                modifier = Modifier.fillMaxWidth().height(110.dp).testTag("rule_score_waterline_chart"),
-                contentDescription = "安全线 $threshold 分，规则分从早到晚为 ${points.joinToString("、")}"
-            ) {
-                val pad = 9.dp.toPx()
-                val low = minOf(points.min(), threshold) - 4
-                val high = maxOf(points.max(), threshold) + 4
-                fun ordinate(value: Int) = pad + (size.height - 2 * pad) * (high - value) / (high - low)
-                val lastX = size.width - pad
-                if (points.size > 1) {
-                    val step = (size.width - 2 * pad) / points.lastIndex
-                    val line = Path().apply {
-                        moveTo(pad, ordinate(points.first()))
-                        for (i in 1..points.lastIndex) lineTo(pad + step * i, ordinate(points[i]))
-                    }
-                    val area = Path().apply {
-                        addPath(line)
-                        lineTo(lastX, size.height)
-                        lineTo(pad, size.height)
-                        close()
-                    }
-                    drawPath(area, Brush.verticalGradient(listOf(ink.copy(alpha = 0.26f), Color.Transparent)))
-                    drawPath(line, ink, style = Stroke(2.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
-                }
-                val waterline = ordinate(threshold)
-                drawLine(
-                    colors.sealAccent, Offset(0f, waterline), Offset(size.width, waterline),
-                    strokeWidth = 1.5.dp.toPx(),
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 5.dp.toPx()))
-                )
-                val latest = Offset(lastX, ordinate(score))
-                drawCircle(ink.copy(alpha = 0.22f), 9.dp.toPx(), latest)
-                drawCircle(surface, 6.dp.toPx(), latest)
-                drawCircle(ink, 4.dp.toPx(), latest)
-            }
-            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(
-                    if (points.size == 1) "当前分数" else "最近 ${points.size} 次 · ${points.first()} → $score 分",
-                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text("虚线 · 安全线 $threshold 分", style = MaterialTheme.typography.labelMedium, color = colors.sealAccent)
+                Text("虚线 · 安全线 $threshold 分", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }
@@ -951,17 +870,17 @@ private fun HabitContractDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (editing) "编辑契约" else "签下新契约") },
+        title = { Text(if (editing) "编辑习惯" else "新建习惯") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (bench) {
                     Surface(color = LocalQiFeiColors.current.sealContainer, shape = MaterialTheme.shapes.small) {
-                        Text(cap.message, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(8.dp))
+                        Text("最多同时 3 个习惯，新习惯会放入备选列表。", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(8.dp))
                     }
                 }
                 OutlinedTextField(
                     value = title, onValueChange = { title = it.take(80) },
-                    label = { Text("契约名称") }, singleLine = true,
+                    label = { Text("习惯名称") }, singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("habit_title_input")
                 )
                 if (!editing) {
@@ -1001,7 +920,7 @@ private fun HabitContractDialog(
                 }
                 OutlinedTextField(
                     value = penalty, onValueChange = { penalty = it.filter(Char::isDigit) },
-                    label = { Text("违约扣分（1 到 $maxPenalty）") }, keyboardOptions = numberKeys, singleLine = true,
+                    label = { Text("未达标扣分（1 到 $maxPenalty）") }, keyboardOptions = numberKeys, singleLine = true,
                     isError = penaltyPoints !in 1..maxPenalty,
                     modifier = Modifier.fillMaxWidth().testTag("habit_penalty_input")
                 )
@@ -1041,8 +960,8 @@ private fun HabitContractDialog(
             ) {
                 Text(when {
                     editing -> "保存修改"
-                    bench -> "放入候补池"
-                    else -> "签下契约"
+                    bench -> "放入备选列表"
+                    else -> "新建习惯"
                 })
             }
         },
@@ -1202,7 +1121,7 @@ private fun CreatePhysicalDebtDialog(
     val unit = if (type == ExerciseType.PLANK_SECONDS) "秒" else "次"
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("主动记一笔体能债") },
+        title = { Text("新增运动补打卡") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1225,7 +1144,7 @@ private fun CreatePhysicalDebtDialog(
         },
         confirmButton = {
             Button(onClick = { onCreate(type, amount.toInt()) }, enabled = amount.toIntOrNull() in 1..500) {
-                Text("确认记债")
+                Text("确认添加")
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
@@ -1249,7 +1168,7 @@ private fun PhysicalDebtCard(debt: PhysicalDebt, now: Long, onLog: (PhysicalDebt
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, if (days > 0) colors.sealAccent else colors.borderSubtle),
+        border = BorderStroke(0.5.dp, if (days > 0) colors.sealAccent else colors.borderSubtle),
         modifier = Modifier.fillMaxWidth().testTag("debt_card_${debt.id}")
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1268,7 +1187,7 @@ private fun PhysicalDebtCard(debt: PhysicalDebt, now: Long, onLog: (PhysicalDebt
                 "原债 ${debt.baseAmount} $unit · 有效复利 +${debt.effectiveInterestPercent(now)}% · 追加 ${required - debt.baseAmount} $unit",
                 style = MaterialTheme.typography.bodySmall
             )
-            Text(debt.reason, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(debt.reason.displayText(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (plank) {
                 var accumulatedMs by rememberSaveable { mutableLongStateOf(0L) }
                 var startedAt by rememberSaveable { mutableStateOf<Long?>(null) }

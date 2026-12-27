@@ -148,13 +148,14 @@ class Wave5PolishAndAuditTest {
             onNodeWithTag("mentor_style_toggle").assertHasClickAction()
             onNodeWithText("直接看答案", substring = true).assertDoesNotExist()
             page = 1
+            onNodeWithTag("import_material").performClick()
             onNodeWithTag("vault_pick_image").assertHasClickAction().assertHeightIsAtLeast(48.dp)
             page = 2
             onNodeWithTag("contracts_list").performScrollToKey("waterline")
             onNodeWithContentDescription("安全线 60 分", substring = true).assertExists()
             page = 3
             onNodeWithTag("archive_list").performScrollToKey("activity")
-            onNodeWithContentDescription("近 14 日顿悟张数", substring = true).assertExists()
+            onNodeWithContentDescription("近 14 日笔记数量", substring = true).assertExists()
         }
         requestedReview = review.id
         page = 2
@@ -164,7 +165,9 @@ class Wave5PolishAndAuditTest {
         waitForIdle()
         assertNull(requestedReview)
         page = 4
-        onNodeWithContentDescription("阴暗潮湿态警示").assertExists()
+        onNodeWithContentDescription("低迷状态警示").assertExists()
+        onNodeWithTag("capture_damp_selfie_button").assertDoesNotExist()
+        onNodeWithTag("damp_expand").performClick()
         onNodeWithTag("capture_damp_selfie_button").assertHeightIsAtLeast(48.dp)
         onNodeWithTag("toggle_damp_bg_mode_button").assertHasClickAction().assertHeightIsAtLeast(48.dp)
     }

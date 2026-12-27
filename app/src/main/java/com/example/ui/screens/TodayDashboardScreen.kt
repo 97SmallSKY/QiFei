@@ -1,0 +1,203 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.RadioButtonUnchecked
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.domain.*
+import java.text.SimpleDateFormat
+import java.util.*
+
+internal val stepNames = listOf("独立思考", "轻提示", "举个例子", "补全思路", "复述整理")
+
+internal val SocraticSession.stepIndex: Int
+    get() = when (resolvedState()) {
+        SocraticState.LOCKED -> 0
+        SocraticState.ASSESSING_EFFORT -> when {
+            hintL2.isNotBlank() -> 2
+            hintL1.isNotBlank() -> 1
+            else -> 0
+        }
+        SocraticState.HINT_L1 -> 1
+        SocraticState.HINT_L2 -> 2
+        SocraticState.HINT_L3 -> 3
+        SocraticState.FEYNMAN_POLISH, SocraticState.COMPLETED -> 4
+    }
+
+@Composable
+internal fun TodayDashboardScreen(
+    profile: UserProfile?, sessions: List<SocraticSession>, habits: List<HabitRule>,
+    cards: List<CrystallizationCard>, reviews: List<DelayedReviewItem>, debts: List<PhysicalDebt>,
+    completedIds: Set<String>, now: Long, isGuest: Boolean,
+    onSync: () -> Unit, onThink: (String?) -> Unit, onSuccess: (HabitRule) -> Unit,
+    onSleep: (HabitRule) -> Unit, onSlip: (HabitRule) -> Unit, onCalibrate: (HabitRule) -> Unit,
+    onLaunchReforge: (CrystallizationCard) -> Unit, onOpenReview: (DelayedReviewItem) -> Unit,
+    onExercise: () -> Unit, lastSessionId: String? = null, focusSeconds: Int = 0
+) {
+    val midnight = Calendar.getInstance().apply {
+        timeInMillis = now
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }
+    val start = midnight.timeInMillis
+    midnight.add(Calendar.DAY_OF_MONTH, -1)
+    val yesterday = cards.firstOrNull { (it.createdAt?.toDate()?.time ?: 0) in midnight.timeInMillis until start }
+    val ongoing = sessions.filter { it.resolvedState() != SocraticState.COMPLETED }
+    val current = ongoing.firstOrNull { it.id == lastSessionId } ?: ongoing.firstOrNull()
+    // 只有通过复述后才生成笔记。放弃练习也会结束会话，不能算作完成。
+    val thought = cards.any { (it.createdAt?.toDate()?.time ?: 0) in start..now }
+    val active = habits.filter { it.resolvedStatus() == HabitStatus.ACTIVE }.take(3)
+    val reforge = cards.filter { it.unripeFruit && it.nextReforgeEpochMs <= now }.sortedBy { it.nextReforgeEpochMs }
+    val quizzes = reviews.filter {
+        it.unlockEpochMs <= now && it.resolvedStatus() in listOf(ReviewStatus.READY, ReviewStatus.WAITING)
+    }.sortedBy { it.unlockEpochMs }
+    val exercises = debts.count { it.resolvedStatus() == DebtStatus.PENDING }
+    // 复习和运动完成后隐藏任务行，进度条仍保留今天已完成的数量。
+    val finishedExtras = debts.count {
+        it.resolvedStatus() == DebtStatus.REDEEMED && (it.updatedAt?.toDate()?.time ?: 0L) in start..now
+    } + reviews.count {
+        it.resolvedStatus() == ReviewStatus.PASSED && (it.updatedAt?.toDate()?.time ?: 0L) in start..now
+    } + cards.count {
+        it.reforgedCount > 0 && !it.unripeFruit && (it.updatedAt?.toDate()?.time ?: 0L) in start..now
+    }
+    val done = finishedExtras + active.count { it.id in completedIds } + if (thought) 1 else 0
+    val total = finishedExtras + 1 + active.size + reforge.size + quizzes.size + exercises
+    val colors = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
+    val low = profile?.petRunaway == true || profile?.resolvedThemeState() == ThemeState.DAMP_DARK
+
+    LazyColumn(Modifier.fillMaxSize().testTag("today_list"), contentPadding = PaddingValues(20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("今日", style = type.headlineLarge)
+                    Text(SimpleDateFormat("M月d日 · E", Locale.CHINA).format(Date(now)),
+                        style = type.bodyMedium, color = colors.onSurfaceVariant)
+                }
+                Box {
+                    Image(painterResource(if (low) R.drawable.img_pet_moling_moldy_1797652144536
+                        else R.drawable.img_pet_moling_happy_1797652145493),
+                        if (low) "墨灵需要关心" else "墨灵陪伴中", Modifier.size(38.dp).clip(CircleShape),
+                        contentScale = ContentScale.Crop)
+                    Box(Modifier.align(Alignment.BottomEnd).size(10.dp).background(if (low) colors.error else colors.primary, CircleShape))
+                }
+                Spacer(Modifier.width(12.dp))
+                FilledTonalButton(onClick = onSync, contentPadding = PaddingValues(horizontal = 12.dp),
+                    modifier = Modifier.testTag("today_sync")) {
+                    Icon(if (isGuest) Icons.Filled.CloudQueue else Icons.Filled.CloudDone, "云同步", Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (isGuest) "同步" else "已登录")
+                }
+            }
+        }
+        item {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("今日待办已完成 $done/$total", style = type.labelLarge, color = colors.primary)
+                Text("自律分 ${profile?.ruleScore ?: "—"}", style = type.labelLarge)
+                Text("连胜 ${profile?.streakDays ?: 0} 天", style = type.labelLarge)
+            }
+            LinearProgressIndicator(progress = { done.toFloat() / total },
+                modifier = Modifier.fillMaxWidth().padding(top = 10.dp))
+        }
+        item {
+            Text("今日待办", style = type.titleLarge)
+            Spacer(Modifier.height(12.dp))
+            Surface(color = colors.primaryContainer, shape = MaterialTheme.shapes.large) {
+                Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(current?.promptTitle?.replaceFirst("【变式重炼】", "重练 · ") ?: if (thought) "今天的思考已完成" else "今天挑 1 道题，独立想透再看提示",
+                            style = type.titleMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                        if (current != null) {
+                            val seconds = if (current.id == lastSessionId) focusSeconds else 0
+                            Text("第 ${current.stepIndex + 1}/5 步 · ${stepNames[current.stepIndex]} · %02d:%02d".format(seconds / 60, seconds % 60),
+                                style = type.bodySmall)
+                        } else if (!thought && !yesterday?.tomorrowTeaser.isNullOrBlank()) {
+                            Text("昨日延伸 · ${yesterday.tomorrowTeaser}", maxLines = 1, overflow = TextOverflow.Ellipsis, style = type.bodySmall)
+                        }
+                    }
+                    Button(onClick = { onThink(current?.id) }, shape = MaterialTheme.shapes.small,
+                        contentPadding = PaddingValues(horizontal = 14.dp), modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text(if (current != null) "继续" else if (thought) "再想一题" else "开始思考")
+                    }
+                }
+            }
+        }
+        items(active, key = { "habit_${it.id}" }) { habit ->
+            val sleep = habit.resolvedModuleType() == HabitModuleType.EARLY_SLEEP
+            val complete = habit.id in completedIds
+            var menu by remember { mutableStateOf(false) }
+            Surface(shape = MaterialTheme.shapes.medium) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(enabled = !complete, onClick = { if (sleep) onSleep(habit) else onSuccess(habit) },
+                        modifier = Modifier.testTag("today_check_${habit.id}")) {
+                        Icon(when {
+                            complete -> Icons.Filled.CheckCircle
+                            sleep -> Icons.Filled.Bedtime
+                            else -> Icons.Outlined.RadioButtonUnchecked
+                        }, if (complete) "已打卡" else "完成${habit.displayTitle}", tint = colors.primary)
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(habit.displayTitle, style = type.titleMedium)
+                        Text(if (sleep) "%02d:%02d 前入睡".format(habit.sleepCutoffHour, habit.sleepCutoffMinute)
+                            else "${habit.targetValue} ${habit.unit} · +${habit.rewardPoints} 分",
+                            style = type.bodySmall, color = colors.onSurfaceVariant)
+                    }
+                    if (complete) Text("已完成", Modifier.padding(end = 8.dp), color = colors.primary, style = type.labelLarge)
+                    else if (sleep) TextButton(onClick = { onSleep(habit) }) { Text("核验昨晚") }
+                    else Box {
+                        IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreHoriz, "习惯操作") }
+                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            DropdownMenuItem(text = { Text("今天没做到 (-${habit.penaltyPoints})") },
+                                onClick = { menu = false; onSlip(habit) })
+                            DropdownMenuItem(text = { Text("查看校准建议") }, onClick = { menu = false; onCalibrate(habit) })
+                        }
+                    }
+                }
+            }
+        }
+        if (reforge.isNotEmpty() || quizzes.isNotEmpty() || exercises > 0) item {
+            Text("复习与补打卡", style = type.titleLarge)
+            Spacer(Modifier.height(12.dp))
+            Surface(shape = MaterialTheme.shapes.medium) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                    if (reforge.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("待重练 · ${reforge.size} 道", Modifier.weight(1f))
+                        TextButton(onClick = { onLaunchReforge(reforge.first()) }, modifier = Modifier.testTag("radar_reforge")) { Text("去重练") }
+                    }
+                    if (quizzes.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("30 秒抽查 · ${quizzes.size} 道", Modifier.weight(1f))
+                        TextButton(onClick = { onOpenReview(quizzes.first()) }) { Text("去抽查") }
+                    }
+                    if (exercises > 0) Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("运动补打卡 · $exercises 项", Modifier.weight(1f))
+                        TextButton(onClick = onExercise) { Text("去打卡 +5") }
+                    }
+                }
+            }
+        }
+        if (done == total) item {
+            Text("今天的事都做完了，安心休息吧。", color = colors.primary, style = type.titleMedium)
+        }
+    }
+}

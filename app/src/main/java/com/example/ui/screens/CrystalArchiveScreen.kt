@@ -4,41 +4,36 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.widget.Toast
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Logout
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.CloudSync
-import androidx.compose.material.icons.filled.LocalFireDepartment
-import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.IosShare
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -51,16 +46,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.example.domain.CrystalArchiveEngine
@@ -107,268 +98,123 @@ fun CrystalArchiveScreen(
     }
     val counts = remember(cards, localDay) { CrystalArchiveEngine.buildRecentActivityCounts(cards, now) }
 
+    var settings by rememberSaveable { mutableStateOf(false) }
+    var export by rememberSaveable { mutableStateOf(false) }
+    if (settings) AlertDialog(
+        onDismissRequest = { settings = false },
+        title = { Text("设置") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Text("账号与云同步", style = MaterialTheme.typography.titleMedium)
+                if (isGuestMode) {
+                    Text("游客数据保存在本机。登录 Google 账号后可在多台设备同步。")
+                    Button(onClick = { settings = false; onPromptGoogleSignIn() },
+                        modifier = Modifier.testTag("prompt_google_sync_button")) { Text("登录 Google 开启云同步") }
+                    TextButton(onClick = onSignOut, modifier = Modifier.testTag("exit_guest_mode_button")) { Text("返回登录页") }
+                } else {
+                    Text(userEmail ?: "已登录 Google 账号")
+                    OutlinedButton(onClick = onSignOut, modifier = Modifier.testTag("sign_out_button")) { Text("退出登录") }
+                }
+                PermissionCenterCard()
+            }
+        },
+        confirmButton = { TextButton(onClick = { settings = false }) { Text("完成") } }
+    )
+    if (export) AlertDialog(
+        onDismissRequest = { export = false }, title = { Text("导出 Markdown") },
+        text = { MarkdownActions("全部笔记", "all") { CrystalArchiveEngine.exportArchiveMarkdown(cards) } },
+        confirmButton = { TextButton(onClick = { export = false }) { Text("关闭") } }
+    )
     LazyColumn(
         modifier = modifier.fillMaxSize().testTag("archive_list"),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // 1. Only-ever-growing Lifelong Scholar Monument
-        item {
-            Surface(
-                shape = MaterialTheme.shapes.large,
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, qiFeiColors.borderSubtle),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Filled.LocalFireDepartment, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Text("蓄火里程碑（只增不减）", style = MaterialTheme.typography.titleLarge)
-                    }
-                    FlowRow(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                        BigStat("累计思考", "${profile?.totalThinkMinutes ?: 0} 分钟")
-                        BigStat("顿悟结晶", "${profile?.totalEpiphanies ?: 0} 张")
-                        BigStat("余温火种", "${profile?.emberCount ?: 0} 颗")
-                    }
-                    Text(
-                        text = "每连续守约 5 天自动积蓄 1 颗「余温火种」，偶遇突发断签时自动消耗保全连胜。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+        item(key = "header") {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("思维笔记", Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium)
+                IconButton(onClick = { export = true }, enabled = cards.isNotEmpty(), modifier = Modifier.testTag("archive_export")) {
+                    Icon(Icons.Filled.IosShare, "导出 Markdown")
+                }
+                IconButton(onClick = { settings = true }, modifier = Modifier.testTag("archive_settings")) {
+                    Icon(Icons.Filled.Settings, "设置")
                 }
             }
+            OutlinedTextField(value = query, onValueChange = { query = it }, singleLine = true,
+                placeholder = { Text("搜索标题、卡点或复述") }, shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth().testTag("archive_search"))
         }
-
         item(key = "activity") {
-            val ink = qiFeiColors.sealAccent
-            val paper = MaterialTheme.colorScheme.surfaceVariant
-            Text("近 14 日顿悟蓄火图", style = MaterialTheme.typography.titleMedium)
-            Canvas(
-                Modifier.fillMaxWidth().height(74.dp).padding(vertical = 8.dp)
-                    .testTag("archive_activity").semantics {
-                        contentDescription = "近 14 日顿悟张数，从 13 天前到今天：" + counts.joinToString("、")
-                    }
-            ) {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("思考 ${profile?.totalThinkMinutes ?: 0} 分钟", style = MaterialTheme.typography.labelLarge)
+                Text("笔记 ${cards.size} 篇", style = MaterialTheme.typography.labelLarge)
+                Text("连胜保护 ${profile?.emberCount ?: 0}", style = MaterialTheme.typography.labelLarge)
+            }
+            val ink = MaterialTheme.colorScheme.primary
+            val paper = MaterialTheme.colorScheme.outlineVariant
+            Canvas(Modifier.fillMaxWidth().height(28.dp).testTag("archive_activity").semantics {
+                contentDescription = "近 14 日笔记数量，从 13 天前到今天：" + counts.joinToString("、")
+            }) {
                 val step = size.width / counts.size
                 val peak = counts.max().coerceAtLeast(1)
                 counts.forEachIndexed { index, count ->
-                    val height = if (count == 0) 4.dp.toPx() else 6.dp.toPx() + (size.height - 6.dp.toPx()) * count / peak
-                    drawRoundRect(if (count == 0) paper else ink, Offset(step * index, size.height - height),
-                        Size(step * 0.78f, height), CornerRadius(3.dp.toPx()))
+                    drawCircle(if (count == 0) paper else ink.copy(alpha = 0.35f + 0.65f * count / peak),
+                        minOf(5.dp.toPx(), step * 0.4f), Offset(step * (index + 0.5f), size.height / 2))
                 }
             }
-            Text("13 天前 → 今天 · 共 ${counts.sum()} 张，今天 ${counts.last()} 张", style = MaterialTheme.typography.bodySmall)
         }
         item(key = "filters") {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("个人认知结晶馆（${filtered.size} 张）", style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.semantics { heading() })
-                OutlinedTextField(
-                    value = query, onValueChange = { query = it }, singleLine = true,
-                    label = { Text("搜索标题、卡点、顿悟或表述") },
-                    modifier = Modifier.fillMaxWidth().testTag("archive_search")
-                )
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(listOf(null) + domains) { name ->
-                        FilterChip(selected = domain == name, onClick = { domain = name },
-                            label = { Text(name ?: "全部领域") }, modifier = Modifier.heightIn(min = 48.dp))
-                    }
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item {
+                    FilterChip(selected = domain == null && !onlyUnripe, onClick = { domain = null; onlyUnripe = false },
+                        label = { Text("全部") })
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("archive_unripe")
-                        .toggleable(onlyUnripe, role = Role.Switch) { onlyUnripe = it },
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("仅看未熟之果", Modifier.weight(1f))
-                    Switch(checked = onlyUnripe, onCheckedChange = null)
+                item {
+                    FilterChip(selected = onlyUnripe, onClick = { onlyUnripe = !onlyUnripe },
+                        label = { Text("待重练") }, modifier = Modifier.testTag("archive_unripe"))
                 }
-                if (cards.isNotEmpty()) MarkdownActions("整馆", "all") {
-                    CrystalArchiveEngine.exportArchiveMarkdown(cards)
+                items(domains) { name ->
+                    FilterChip(selected = domain == name, onClick = { domain = if (domain == name) null else name },
+                        label = { Text(if (name == "多模态精研") "学习素材" else name) })
                 }
             }
         }
-
-        if (cards.isEmpty()) {
-            item {
-                Surface(
-                    shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "还没有认知结晶卡。前往「今日闭关」完成一次独立推演与费曼复述，你的原始卡点、顿悟瞬间与明日引子将凝结于此。",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp)
-                    )
-                }
-            }
-        } else {
-            if (filtered.isEmpty()) item {
-                TextButton(onClick = { query = ""; domain = null; onlyUnripe = false }) {
-                    Text("没有匹配的结晶，清除筛选")
-                }
-            }
-            items(filtered, key = { "card_${it.id}" }) { card ->
-                Surface(
-                    shape = MaterialTheme.shapes.large,
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, qiFeiColors.borderSubtle),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            itemVerticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Surface(
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                shape = RoundedCornerShape(6.dp)
-                            ) {
-                                Text(
-                                    text = card.domain,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                )
-                            }
-                            if (card.reforgedCount > 0) {
-                                Text("已重炼 ${card.reforgedCount} 次", style = MaterialTheme.typography.labelSmall, color = qiFeiColors.jadePositive)
+        if (cards.isEmpty()) item {
+            Text("完成一次思考和复述，就会在这里看到第一篇笔记。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else if (filtered.isEmpty()) item {
+            TextButton(onClick = { query = ""; domain = null; onlyUnripe = false }) { Text("没有匹配的笔记，清除筛选") }
+        }
+        items(filtered, key = { "card_${it.id}" }) { card ->
+            var open by rememberSaveable { mutableStateOf(false) }
+            Surface(onClick = { open = !open }, shape = MaterialTheme.shapes.large,
+                modifier = Modifier.fillMaxWidth().testTag("note_${card.id}")) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (card.domain == "多模态精研") "学习素材" else card.domain, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary)
+                        if (card.unripeFruit) Text("待重练", style = MaterialTheme.typography.labelLarge, color = qiFeiColors.sealAccent)
+                    }
+                    Text(card.title.replaceFirst("【变式重炼】", "重练 · "), style = MaterialTheme.typography.titleLarge)
+                    Text(card.ahaMoment, maxLines = if (open) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
+                    if (card.unripeFruit) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(CrystalArchiveEngine.reforgeStatusLabel(card, now).replace("重炼", "重练"),
+                                Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                            TextButton(onClick = { onLaunchReforge(card) }, modifier = Modifier.testTag("reforge_card_${card.id}")) {
+                                Text("重新练习")
                             }
                         }
-
-                        Text(card.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        if (card.unripeFruit) {
-                            val due = card.nextReforgeEpochMs <= now
-                            Surface(
-                                shape = MaterialTheme.shapes.small,
-                                color = if (due) qiFeiColors.sealAccent else qiFeiColors.sealContainer
-                            ) {
-                                Text("未熟之果 · " + CrystalArchiveEngine.reforgeStatusLabel(card, now),
-                                    color = if (due) MaterialTheme.colorScheme.surface else qiFeiColors.sealAccent,
-                                    style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(8.dp))
-                            }
-                            Button(onClick = { onLaunchReforge(card) },
-                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("reforge_card_${card.id}")) {
-                                Icon(Icons.Filled.Refresh, contentDescription = null)
-                                Text(if (due) "立即发起变式重炼" else "提前重炼")
-                            }
-                        }
-                        CrystalSection("原始卡点", card.originalStuckPoint)
-                        CrystalSection("顿悟瞬间", card.ahaMoment)
-                        CrystalSection("最终表述", card.finalArticulation)
-
-                        MarkdownActions("单卡", card.id) { CrystalArchiveEngine.exportCardMarkdown(card) }
-                        HorizontalDivider(color = qiFeiColors.borderSubtle)
-
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                            shape = MaterialTheme.shapes.small,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("明日问题引子（蔡格尼克效应）", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                                Text(card.tomorrowTeaser, style = MaterialTheme.typography.bodySmall)
-                                OutlinedButton(
-                                    onClick = { onStartFromTeaser(card.domain, card.tomorrowTeaser) },
-                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                                ) {
-                                    Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("以此引子开启新闭关")
-                                }
-                            }
-                        }
+                    }
+                    if (open) {
+                        HorizontalDivider(thickness = 0.5.dp)
+                        CrystalSection("最初卡点", card.originalStuckPoint)
+                        CrystalSection("完整复述", card.finalArticulation)
+                        CrystalSection("明日延伸问题", card.tomorrowTeaser)
+                        TextButton(onClick = { onStartFromTeaser(card.domain, card.tomorrowTeaser) }) { Text("开始思考") }
+                        MarkdownActions("此笔记", card.id) { CrystalArchiveEngine.exportCardMarkdown(card) }
                     }
                 }
             }
         }
-
-        // 4. Unified Permission & Privacy Authorization Center
-        item {
-            PermissionCenterCard()
-        }
-
-        // 5. Account & Cloud Sync / Sign Out
-        item {
-            Surface(
-                shape = MaterialTheme.shapes.medium,
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, qiFeiColors.borderSubtle),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                if (isGuestMode) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = "${profile?.displayName ?: "游客学子"}（游客模式）",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "当前所有推演、规则分与契约记录均保存在本机；需要多设备云端同步时可随时登录 Google 账号。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Button(
-                                onClick = onPromptGoogleSignIn,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
-                                    .testTag("prompt_google_sync_button")
-                            ) {
-                                Icon(Icons.Filled.CloudSync, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("登录 Google 开启云同步")
-                            }
-                            OutlinedButton(
-                                onClick = onSignOut,
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("exit_guest_mode_button")
-                            ) {
-                                Text("返回登录页")
-                            }
-                        }
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(profile?.displayName ?: "书院学子", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                            Text(userEmail ?: "Google 云端同步已开启", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        OutlinedButton(
-                            onClick = onSignOut,
-                            modifier = Modifier.heightIn(min = 48.dp).testTag("sign_out_button")
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("退出登录")
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun BigStat(label: String, value: String) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(value, style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

@@ -145,7 +145,7 @@ class LocalGuestQiFeiRepository(
 
     override fun observeProfile() = records.map { it.profile }.distinctUntilChanged()
     override fun observeHabits() = records.map { it.habits }.distinctUntilChanged()
-    override fun observeLedger() = records.map { it.ledger.take(40) }.distinctUntilChanged()
+    override fun observeLedger(limit: Int?) = records.map { if (limit == null) it.ledger else it.ledger.take(limit) }.distinctUntilChanged()
     override fun observeSessions() = records.map { it.sessions }.distinctUntilChanged()
     override fun observeCards() = records.map { it.cards }.distinctUntilChanged()
     override fun observeClues() = records.map { it.clues }.distinctUntilChanged()

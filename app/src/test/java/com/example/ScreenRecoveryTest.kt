@@ -78,6 +78,7 @@ class ScreenRecoveryTest {
         onNodeWithText("未解锁的", substring = true).assertDoesNotExist()
         title = "我想另问一个问题"
         onNode(heading and hasText(title)).assertExists()
+        onNodeWithTag("session_menu").performClick()
         onNodeWithTag("session_practice").assertTextEquals(title)
         onNodeWithText(question).assertDoesNotExist()
     }
@@ -120,11 +121,11 @@ class ScreenRecoveryTest {
         restoration.setContent { Studio(session, hint = { text, stuck -> submissions += text to stuck }) }
         onNodeWithTag("socratic_draft_input").performTextReplacement(draft)
         onNodeWithTag("socratic_stuck_input").performTextReplacement("没有归纳起点")
-        onNodeWithTag("request_hint_button").performScrollTo().performClick()
+        onNodeWithTag("request_hint_button").performClick()
         restoration.emulateSaveAndRestore()
-        onNodeWithText("7 天后变式重炼", substring = true).assertExists()
+        onNodeWithText("7 天后换题重练", substring = true).assertExists()
         assertTrue(submissions.isEmpty())
-        onNodeWithText("记为未熟之果并申请 L3").performClick()
+        onNodeWithText("记为待重练并申请 L3").performClick()
         assertEquals(listOf(draft to "没有归纳起点"), submissions)
     }
 
@@ -159,13 +160,15 @@ class ScreenRecoveryTest {
                 )
             }
         }
+        onNodeWithTag("import_material").performClick()
         onNodeWithTag("multimodal_anchor_input").performTextReplacement("其他材料的私有定位词")
-        onNodeWithText("录音口述").performScrollTo().performClick()
+        onNodeWithText("语音口述").performScrollTo().performClick()
         onNodeWithTag("multimodal_anchor_input").assertDoesNotExist()
         onNodeWithTag("multimodal_raw_input").performTextReplacement("新的口述备注")
         onNodeWithTag("multimodal_ingest_button").performScrollTo().performClick()
         assertEquals("", submitted)
-        onNodeWithText("文字/剪贴板").performScrollTo().performClick()
+        onNodeWithTag("import_material").performClick()
+        onNodeWithText("文字").performScrollTo().performClick()
         onNodeWithTag("multimodal_anchor_input").assertTextContains("其他材料的私有定位词")
     }
 
@@ -191,6 +194,7 @@ class ScreenRecoveryTest {
         }
         val list = onNodeWithTag("contracts_list")
         list.performScrollToKey("habit_sleep")
+        onNodeWithTag("habit_menu_sleep").performClick()
         onNodeWithTag("edit_habit_sleep").performClick()
         onNodeWithTag("habit_title_input").performTextReplacement("睡前读书")
         restoration.emulateSaveAndRestore()
@@ -198,7 +202,8 @@ class ScreenRecoveryTest {
         onNodeWithTag("save_habit_button").performClick()
         assertEquals(listOf("sleep" to "睡前读书"), saved)
 
-        list.performScrollToKey("review_queue")
+        list.performScrollToKey("tools")
+        onNodeWithTag("tool_REVIEW").performClick()
         onNodeWithTag("add_delayed_review_button").performClick()
         onNodeWithText("6 小时后").performScrollTo().performClick()
         onNodeWithTag("review_topic_input").performTextReplacement("几何")
@@ -207,7 +212,9 @@ class ScreenRecoveryTest {
         onNodeWithText("6 小时后").assertIsSelected()
         onNodeWithText("取消").performClick()
 
-        list.performScrollToKey("debt_pool")
+        onNodeWithTag("close_tool").performClick()
+        list.performScrollToKey("tools")
+        onNodeWithTag("tool_EXERCISE").performClick()
         onNodeWithTag("create_debt_button").performClick()
         onNodeWithText("平板支撑").performScrollTo().performClick()
         onNodeWithTag("debt_amount_input").performTextReplacement("48")
@@ -216,7 +223,9 @@ class ScreenRecoveryTest {
         onNodeWithTag("debt_amount_input").assertTextContains("48")
         onNodeWithText("取消").performClick()
 
-        list.performScrollToKey("receipt_check")
+        onNodeWithTag("close_tool").performClick()
+        list.performScrollToKey("tools")
+        onNodeWithTag("tool_RECEIPT").performClick()
         val amount = onNodeWithTag("receipt_budget_input")
         for (input in listOf("", "9", "100001")) {
             amount.performTextReplacement(input)
@@ -230,7 +239,7 @@ class ScreenRecoveryTest {
     @Test
     @Config(qualifiers = "w840dp-h600dp-land")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun largeTypeKeepsTheFullScoreAndThresholdOnCompactAndWideScreens() = runComposeUiTest {
+    fun largeTypeKeepsPracticeControlsReadableOnCompactAndWideScreens() = runComposeUiTest {
         var width by mutableStateOf(280.dp)
         setContent {
             val enlarged = Density(LocalDensity.current.density, fontScale = 1.7f)
@@ -241,7 +250,7 @@ class ScreenRecoveryTest {
         for (size in listOf(280.dp, 760.dp)) {
             width = size
             onNodeWithTag("studio_list").assertWidthIsEqualTo(size)
-            for (text in listOf("规则分", "80", " / 阈值 60", "严师模式")) {
+            for (text in listOf("验证边界", "要一点提示", "想通了，去复述", "严格点评")) {
                 val results = mutableListOf<TextLayoutResult>()
                 onNodeWithText(text, useUnmergedTree = true)
                     .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(results) }

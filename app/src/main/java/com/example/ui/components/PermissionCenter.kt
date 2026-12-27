@@ -70,7 +70,7 @@ fun hasRuntimePermission(context: Context, permission: String): Boolean =
 
 internal class VoiceCapture(val recording: Boolean, val bytes: ByteArray?, val toggle: () -> Unit)
 
-/** 摄入和复述共用录音流程。音频只留在当前输入页，不写入屏幕恢复数据。 */
+/** 导入素材和复述共用录音流程。音频只留在当前输入页，不写入屏幕恢复数据。 */
 @Composable
 internal fun rememberVoiceCapture(): VoiceCapture {
     val context = LocalContext.current
@@ -348,7 +348,7 @@ fun PermissionCenterCard(
     ) { granted ->
         refreshTick++
         if (!granted) {
-            deniedPermissionDialog = "需要前置相机权限" to "前置相机仅用于规则分失守时的本地私密抓拍/冷滤镜（永不上传、达标即毁）。若系统未弹窗，请前往系统「应用权限」手动开启「相机」。"
+            deniedPermissionDialog = "需要前置相机权限" to "前置相机仅用于自律分失守时的本地私密抓拍/冷滤镜（永不上传、达标即毁）。若系统未弹窗，请前往系统「应用权限」手动开启「相机」。"
         }
     }
 
@@ -362,7 +362,7 @@ fun PermissionCenterCard(
     deniedPermissionDialog?.let { (title, hint) ->
         PermissionRationaleAndSettingsDialog(
             title = title,
-            purposeExplanation = "你可以完全按需开启该权限，未开启也不会影响核心文字推演与习惯契约记账。",
+            purposeExplanation = "你可以完全按需开启该权限，未开启也不会影响核心文字推演与习惯记账。",
             settingsHint = hint,
             showRetryRequest = false,
             onRetryRequest = {},
@@ -374,7 +374,7 @@ fun PermissionCenterCard(
     Surface(
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, qiFeiColors.borderSubtle),
+        border = BorderStroke(0.5.dp, qiFeiColors.borderSubtle),
         modifier = modifier
             .fillMaxWidth()
             .testTag("permission_center_card")
@@ -383,7 +383,7 @@ fun PermissionCenterCard(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(Icons.Filled.Shield, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                 Column {
-                    Text("权限与隐私授权中心", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text("权限与隐私中心", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Text(
                         text = "所有敏感权限均按需申请、可随时撤回，绝不索要多余权限。",
                         style = MaterialTheme.typography.bodySmall,
@@ -414,8 +414,8 @@ fun PermissionCenterCard(
 
             PermissionStatusRow(
                 icon = Icons.Filled.CameraFront,
-                title = "前置相机（阴暗态本地背景）",
-                description = "严守本地沙盒，永不上传，规则分达标立即销毁。",
+                title = "前置相机（低迷状态下的本地背景）",
+                description = "严守本地沙盒，永不上传，自律分达标立即销毁。",
                 granted = hasCamera,
                 buttonLabel = "去授权",
                 testTag = "perm_row_camera_button",

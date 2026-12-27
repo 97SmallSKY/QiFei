@@ -128,6 +128,8 @@ class QiFeiViewModel(
     val habitsState: StateFlow<DataState<List<HabitRule>>> =
         repository.observeHabits().asUiState("加载习惯契约失败")
 
+    val fullLedger = repository.observeLedger(limit = null).asUiState("加载自律分记录失败")
+
     val ledgerState: StateFlow<DataState<List<ScoreLedgerEntry>>> =
         repository.observeLedger().asUiState("加载规则分账本失败")
 

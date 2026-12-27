@@ -15,6 +15,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
@@ -205,7 +206,7 @@ class Wave2SocraticExperienceTest {
             SocraticState.LOCKED, SocraticState.HINT_L1, SocraticState.HINT_L2,
             SocraticState.HINT_L3, SocraticState.FEYNMAN_POLISH
         )
-        val labels = listOf("闭关生愤", "破盲区", "轻类比", "留白骨架", "破悱结晶")
+        val labels = listOf("独立思考", "轻提示", "举个例子", "补全思路", "复述整理")
         stages.forEachIndexed { current, state ->
             session = session.copy(state = state.name)
             labels.forEachIndexed { index, label ->
@@ -214,13 +215,13 @@ class Wave2SocraticExperienceTest {
                     index == current -> "进行中"
                     else -> "未解锁"
                 }
-                onNodeWithText(label).assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, status))
+                onNodeWithContentDescription(label).assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, status))
             }
             onNodeWithText("直接看答案", substring = true).assertDoesNotExist()
             onNodeWithText("跳过", substring = true).assertDoesNotExist()
         }
         session = session.copy(state = SocraticState.ASSESSING_EFFORT.name, hintL1 = "第一次反问")
-        onNodeWithText("破盲区").assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "校验中"))
+        onNodeWithContentDescription("轻提示").assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "校验中"))
         onNodeWithTag("request_hint_button").assertDoesNotExist()
     }
 
@@ -260,7 +261,8 @@ class Wave2SocraticExperienceTest {
         setContent { Studio(emptyList(), onStart = { domain, title, _, _ -> started = domain to title }) }
         val first = SocraticStarterPrompts.byDomain.getValue("深度思考").first()
         onNodeWithText(first).assertExists()
-        onNodeWithText("算法与系统").performScrollTo().performClick()
+        onNodeWithTag("domain_menu").performClick()
+        onNodeWithText("算法与系统").performClick()
         onNodeWithText(first).assertDoesNotExist()
         val chosen = SocraticStarterPrompts.byDomain.getValue("算法与系统").first()
         onNodeWithText(chosen).performScrollTo().performClick()
@@ -282,6 +284,7 @@ class Wave2SocraticExperienceTest {
         onNodeWithTag("socratic_draft_input").performTextReplacement("第一题的推理")
         onNodeWithText("反例推不出来").performScrollTo().performClick()
         onNodeWithTag("socratic_stuck_input").assertTextContains("反例推不出来")
+        onNodeWithTag("session_menu").performClick()
         onNodeWithTag("session_second").performClick()
         onNodeWithTag("socratic_draft_input").assertTextContains("原有草稿")
         assertEquals(Triple("first", "第一题的推理", "反例推不出来"), saves.last())
@@ -290,14 +293,18 @@ class Wave2SocraticExperienceTest {
         waitForIdle()
         sessions = listOf(first, second)
         onNodeWithTag("socratic_draft_input").assertTextContains("第二题的推理")
-        onNodeWithText("+ 新开一题").performClick()
+        onNodeWithTag("session_menu").performClick()
+        onNodeWithText("新建练习").performClick()
         onNodeWithTag("challenge_prompt_input").assertExists()
+        onNodeWithTag("session_menu").performClick()
         onNodeWithTag("session_first").performClick()
         onNodeWithTag("socratic_draft_input").assertTextContains("第一题的推理")
         onNodeWithTag("socratic_stuck_input").assertTextContains("反例推不出来")
+        onNodeWithTag("session_menu").performClick()
         onNodeWithTag("session_second").performClick()
         onNodeWithTag("socratic_draft_input").assertTextContains("第二题的推理")
-        onNodeWithText("+ 新开一题").performClick()
+        onNodeWithTag("session_menu").performClick()
+        onNodeWithText("新建练习").performClick()
         sessions = listOf(SocraticSession(id = "third", promptTitle = "第三题", draftText = "新立题"), first, second)
         onNodeWithTag("socratic_draft_input").assertTextContains("新立题")
     }
@@ -311,23 +318,27 @@ class Wave2SocraticExperienceTest {
         setContent {
             Studio(sessions, onSubmit = { session, _, _, seconds -> submitted = session.id to seconds })
         }
-        onNodeWithText("烛火专注").assertExists()
+        onNodeWithContentDescription("暂停专注").assertExists()
         onNodeWithText("00:00").assertExists()
         ShadowSystemClock.advanceBy(Duration.ofSeconds(61))
-        onNodeWithText("暂停").performScrollTo().performClick()
+        onNodeWithTag("focus_timer").performClick()
         onNodeWithText("01:01").assertExists()
         ShadowSystemClock.advanceBy(Duration.ofSeconds(30))
+        onNodeWithTag("session_menu").performClick()
         onNodeWithTag("session_example").performClick()
         onNodeWithText("00:00").assertExists()
         ShadowSystemClock.advanceBy(Duration.ofSeconds(10))
+        onNodeWithTag("session_menu").performClick()
         onNodeWithTag("session_logic").performClick()
         onNodeWithText("01:01").assertExists()
-        onNodeWithText("继续").performClick()
+        onNodeWithTag("focus_timer").performClick()
         waitForIdle()
         ShadowSystemClock.advanceBy(Duration.ofSeconds(4))
+        onNodeWithTag("session_menu").performClick()
         onNodeWithTag("session_example").performClick()
         onNodeWithText("00:10").assertExists()
         sessions = listOf(first.copy(state = SocraticState.FEYNMAN_POLISH.name), second)
+        onNodeWithTag("session_menu").performClick()
         onNodeWithTag("session_logic").performClick()
         onNodeWithText("01:05").assertExists()
         onNodeWithTag("feynman_input").performTextReplacement("我先对照两个例子，再检查推理能否反过来。")
@@ -347,17 +358,21 @@ class Wave2SocraticExperienceTest {
                 sessions = listOf(first, session.copy(state = SocraticState.COMPLETED.name, unripeFruit = true))
             })
         }
+        onNodeWithTag("session_menu").performClick()
         onNodeWithTag("session_second").performClick()
         waitForIdle()
         ShadowSystemClock.advanceBy(Duration.ofSeconds(24))
-        onNodeWithText("主动退堂（放弃本题）").performScrollTo().performClick()
+        onNodeWithTag("session_menu").performClick()
+        onNodeWithText("放弃本题").performClick()
         onNodeWithText("不会透露答案", substring = true).assertExists()
-        onNodeWithText("不生成结晶卡", substring = true).assertExists()
+        onNodeWithText("不生成笔记", substring = true).assertExists()
         onNodeWithText("扣 3 分", substring = true).assertExists()
         onNodeWithText("继续思考").performClick()
         assertTrue(exits.isEmpty())
-        onNodeWithText("主动退堂（放弃本题）").performScrollTo().performClick()
-        onNodeWithText("确认退堂").performClick()
+        onNodeWithTag("session_menu").performClick()
+        onNodeWithText("放弃本题").performClick()
+        onNodeWithText("确认放弃").performClick()
+        onNodeWithTag("session_menu").performClick()
         onNodeWithTag("session_second").assertDoesNotExist()
         assertEquals(listOf("second" to 24), exits)
         onNodeWithTag("session_first").assertExists()
@@ -379,6 +394,7 @@ class Wave2SocraticExperienceTest {
         ShadowSystemClock.advanceBy(Duration.ofSeconds(12))
         mainClock.advanceTimeBy(1_050)
         onNodeWithText("00:12").assertExists()
+        onNodeWithTag("session_menu").performClick()
         onNodeWithTag("session_case").performClick()
         onNodeWithText("00:00").assertExists()
         ShadowSystemClock.advanceBy(Duration.ofSeconds(5))
@@ -387,6 +403,7 @@ class Wave2SocraticExperienceTest {
         ShadowSystemClock.advanceBy(Duration.ofMinutes(3))
         showStudio = true
         onNodeWithText("00:05").assertExists()
+        onNodeWithTag("session_menu").performClick()
         onNodeWithTag("session_proof").performClick()
         onNodeWithText("00:12").assertExists()
     }
@@ -400,11 +417,12 @@ class Wave2SocraticExperienceTest {
         setContent {
             Studio(listOf(first, second), circuitMessage = message, onDowngrade = { downgraded = it.id })
         }
-        onNodeWithTag("request_hint_button").performScrollTo().performClick()
+        onNodeWithTag("request_hint_button").performClick()
+        onNodeWithTag("session_menu").performClick()
         onNodeWithTag("session_other").performClick()
         onNodeWithTag("socratic_draft_input").assertTextContains("")
         message = "同一层级已连续尝试三次。"
-        onNodeWithText("平滑降级保底轨").performClick()
+        onNodeWithText("切换快速模式").performClick()
         assertEquals("source", downgraded)
     }
 
@@ -470,17 +488,21 @@ class Wave2SocraticExperienceTest {
                 sessions = listOf(SocraticSession(id = "new", domain = domain, promptTitle = title), earlier)
             })
         }
-        onNodeWithText("+ 新开一题").performClick()
+        onNodeWithTag("session_menu").performClick()
+        onNodeWithText("新建练习").performClick()
         val question = "怎样判断第一步是否成立？"
         onNodeWithTag("challenge_prompt_input").performTextReplacement(question)
+        onNodeWithTag("session_menu").performClick()
         onNodeWithTag("session_earlier").performClick()
-        onNodeWithText("+ 新开一题").performClick()
+        onNodeWithTag("session_menu").performClick()
+        onNodeWithText("新建练习").performClick()
         onNodeWithTag("challenge_prompt_input").assertTextContains(question)
         onNodeWithTag("start_socratic_session_button").performScrollTo().performClick()
-        onNodeWithTag("session_new").assertExists()
+        onNodeWithText(question).assertExists()
         sessions = listOf(sessions.first().copy(state = SocraticState.COMPLETED.name), earlier)
-        onNodeWithTag("session_new").assertDoesNotExist()
-        onNodeWithText("+ 新开一题").performClick()
+        onNodeWithText(question).assertDoesNotExist()
+        onNodeWithTag("session_menu").performClick()
+        onNodeWithText("新建练习").performClick()
         onNodeWithTag("start_socratic_session_button").assertIsNotEnabled()
     }
 
@@ -512,12 +534,13 @@ class Wave2SocraticExperienceTest {
             setContent { Studio(open, onSaveDraft = vm::saveSessionDraft, onAbandon = vm::abandonSocraticSession) }
             onNodeWithText("00:00").assertExists()
             ShadowSystemClock.advanceBy(Duration.ofSeconds(61))
-            onNodeWithText("暂停").performScrollTo().performClick()
+            onNodeWithTag("focus_timer").performClick()
             onNodeWithText("01:01").assertExists()
             onNodeWithTag("socratic_draft_input").performTextReplacement("我先比较两条最短路径")
             onNodeWithText("反例推不出来").performScrollTo().performClick()
-            onNodeWithTag("abandon_session_button").performScrollTo().performClick()
-            onNodeWithText("确认退堂").performClick()
+            onNodeWithTag("session_menu").performClick()
+            onNodeWithTag("abandon_session_button").performClick()
+            onNodeWithText("确认放弃").performClick()
         }
         withTimeout(5_000) { vm.feedback.first { it.bannerMessage != null || it.errorMessage != null } }
         val saved = LocalGuestQiFeiRepository(context).loadSnapshotForMigration()
