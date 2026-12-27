@@ -2,12 +2,14 @@ package com.example.data
 
 import android.content.Context
 import android.content.Intent
+import android.content.res.Resources
 import android.util.Log
 import com.example.BuildConfig
 import com.google.firebase.FirebaseApp
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
 import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
+import kotlinx.coroutines.CancellationException
 
 private const val TAG = "AppCheckInit"
 private const val DEBUG_TOKEN_EXTRA = "FIREBASE_APPCHECK_DEBUG_TOKEN"
@@ -58,7 +60,13 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                 Log.e(TAG, "recaptcha_site_key string resource not found in package.")
             }
         }
-    } catch (e: Exception) {
-        Log.e(TAG, "Failed to initialize Firebase App Check", e)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: IllegalStateException) {
+        Log.e(TAG, "Firebase is not initialized for App Check")
+    } catch (_: IllegalArgumentException) {
+        Log.e(TAG, "Invalid App Check provider configuration")
+    } catch (_: Resources.NotFoundException) {
+        Log.e(TAG, "App Check configuration resource unavailable")
     }
 }

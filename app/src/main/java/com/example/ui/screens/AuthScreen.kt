@@ -69,7 +69,8 @@ fun AuthScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
-    var isLoading by remember { mutableStateOf(false) }
+    // 静默登录与手动选择账号共用一次登录流程，避免游客进入后又被未结束的登录切换账号。
+    var isLoading by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     val qiFeiColors = LocalQiFeiColors.current
 
@@ -77,8 +78,11 @@ fun AuthScreen(
         attemptAutoSignIn(
             context = context,
             credentialManager = credentialManager,
-            onAuthSuccess = onAuthSuccess,
-            onUnauthenticated = {},
+            onAuthSuccess = {
+                isLoading = false
+                onAuthSuccess()
+            },
+            onUnauthenticated = { isLoading = false },
             scope = scope
         )
     }
@@ -171,7 +175,7 @@ fun AuthScreen(
                 PillarRow(
                     icon = Icons.Filled.Shield,
                     title = "由你决定何时同步",
-                    subtitle = "游客记录保存在本机，登录后自动同步。AI 功能需要联网，前置抓拍只存本机。"
+                    subtitle = "游客记录保存在本机，登录后自动同步练习记录并清除游客抓拍。AI 功能需要联网，抓拍照片不会上传。"
                 )
             }
 
@@ -246,7 +250,7 @@ fun AuthScreen(
                             strokeWidth = 2.dp
                         )
                         Spacer(Modifier.width(10.dp))
-                        Text("正在拉起 Google 登录…")
+                        Text("正在检查 Google 登录状态…")
                     } else {
                         Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))

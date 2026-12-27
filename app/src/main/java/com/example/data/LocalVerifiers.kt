@@ -18,6 +18,7 @@ import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Log
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -38,6 +39,8 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.math.exp
 import kotlin.math.sin
 import kotlinx.coroutines.CoroutineScope
@@ -51,7 +54,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.ResponseBody
@@ -59,7 +64,6 @@ import okhttp3.ResponseBody
 private val Context.qifeiPrefs by preferencesDataStore(name = "qifei_local_prefs")
 private val KEY_DRIP_MUTED = booleanPreferencesKey("damp_drip_sound_muted")
 private val KEY_GUEST_MODE_ENABLED = booleanPreferencesKey("guest_mode_enabled")
-private val KEY_LAST_SLEEP_AUDIT_DATE = stringPreferencesKey("last_sleep_audit_date")
 
 data class UsageEventSample(val packageName: String, val eventType: Int, val timeStamp: Long)
 
@@ -228,17 +232,22 @@ object EarlySleepBacktrackVerifier {
  * Strictly local-only privacy sandbox for DAMP_DARK front-camera snapshots.
  * Never uploaded to Firestore or any external server; physically destroyed when ruleScore recovers.
  */
-class LocalPrivacySandbox(private val context: Context) {
+class LocalPrivacySandbox(private val context: Context, ownerId: String? = null) {
 
     private companion object {
         const val KEYSTORE = "AndroidKeyStore"
-        const val KEY_ALIAS = "qifei_damp_snap"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
         const val IV_BYTES = 12
         const val TAG_BITS = 128
     }
 
-    private val sandboxDir = File(context.filesDir, "qifei_private_sandbox")
+    private val owner = ownerId?.let { "account_${Uri.encode(it)}" }
+    private val prefix = owner?.let { "$it:" }.orEmpty()
+    private val keyAlias = "${prefix}qifei_damp_snap"
+    private val sleepAuditKey = stringPreferencesKey("${prefix}last_sleep_audit_date")
+    private val sandboxDir = File(context.filesDir, "qifei_private_sandbox").let { root ->
+        if (owner == null) root else File(root, owner)
+    }
     private val encryptedSnap = File(sandboxDir, "damp_snap.enc")
     private val legacySnap = File(sandboxDir, "damp_snap.jpg")
     private val testKeyFile = File(sandboxDir, "damp_snap.key")
@@ -253,16 +262,17 @@ class LocalPrivacySandbox(private val context: Context) {
 
     private fun existingKey(): SecretKey? {
         val store = keyStore
-        if (store != null) return store.getKey(KEY_ALIAS, null) as SecretKey?
+        if (store != null) return store.getKey(keyAlias, null) as SecretKey?
         return if (testKeyFile.exists()) SecretKeySpec(testKeyFile.readBytes(), "AES") else null
     }
 
     fun hasSnap(): Boolean = encryptedSnap.isFile && encryptedSnap.length() > 0L
 
-    fun saveSnapBitmap(bitmap: Bitmap): File {
+    // Account changes can overlap an in-flight capture from the previous ViewModel.
+    fun saveSnapBitmap(bitmap: Bitmap): File = synchronized(Companion) {
         sandboxDir.mkdirs()
         val key = existingKey() ?: if (keyStore != null) {
-            val spec = KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            val spec = KeyGenParameterSpec.Builder(keyAlias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setKeySize(256)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
@@ -280,12 +290,12 @@ class LocalPrivacySandbox(private val context: Context) {
             out.write(ciphertext)
         }
         if (!wipeAndDelete(legacySnap)) throw IOException("旧版抓拍文件清理失败")
-        return encryptedSnap
+        encryptedSnap
     }
 
-    fun loadSnapBitmap(): Bitmap? {
+    fun loadSnapBitmap(): Bitmap? = synchronized(Companion) {
         if (!hasSnap()) return null
-        return try {
+        try {
             val bytes = encryptedSnap.readBytes()
             if (bytes.size <= IV_BYTES + TAG_BITS / 8) return null
             val key = existingKey() ?: return null
@@ -321,12 +331,12 @@ class LocalPrivacySandbox(private val context: Context) {
         return file.delete() && overwritten
     }
 
-    fun destroyLocalSnap(): Boolean {
+    fun destroyLocalSnap(): Boolean = synchronized(Companion) {
         val files = listOf(encryptedSnap, legacySnap, testKeyFile)
-        if (files.none { it.exists() }) return true
+        if (!sandboxDir.exists()) return true
         val deleted = files.map(::wipeAndDelete)
-        return try {
-            keyStore?.deleteEntry(KEY_ALIAS)
+        try {
+            keyStore?.deleteEntry(keyAlias)
             deleted.all { it }
         } catch (_: GeneralSecurityException) {
             false
@@ -349,19 +359,33 @@ class LocalPrivacySandbox(private val context: Context) {
         context.qifeiPrefs.edit { it[KEY_GUEST_MODE_ENABLED] = enabled }
     }
 
-    val lastSleepAuditDate: Flow<String?> = context.qifeiPrefs.data.map { it[KEY_LAST_SLEEP_AUDIT_DATE] }
+    val lastSleepAuditDate: Flow<String?> = context.qifeiPrefs.data.map { it[sleepAuditKey] }
 
     suspend fun setLastSleepAuditDate(date: String) {
-        context.qifeiPrefs.edit { it[KEY_LAST_SLEEP_AUDIT_DATE] = date }
+        context.qifeiPrefs.edit { it[sleepAuditKey] = date }
     }
 
-    private fun habitSuccessKey(habitId: String) = stringPreferencesKey("habit_success_date_$habitId")
+    private fun habitSuccessKey(habitId: String) = stringPreferencesKey("${prefix}habit_success_date_$habitId")
 
     suspend fun getHabitSuccessDate(habitId: String): String? =
         context.qifeiPrefs.data.first()[habitSuccessKey(habitId)]
 
     suspend fun markHabitSuccessToday(habitId: String, dateKey: String) {
         context.qifeiPrefs.edit { it[habitSuccessKey(habitId)] = dateKey }
+    }
+
+    suspend fun importGuestCheckIns(habitIds: Map<String, String>) {
+        val guest = LocalPrivacySandbox(context)
+        context.qifeiPrefs.edit { prefs ->
+            // Dates use yyyy-MM-dd. Several equivalent guest habits can share one cloud ID.
+            fun moveDate(source: Preferences.Key<String>, target: Preferences.Key<String>) {
+                val date = prefs[source] ?: return
+                prefs.remove(source)
+                if (date > prefs[target].orEmpty()) prefs[target] = date
+            }
+            moveDate(guest.sleepAuditKey, sleepAuditKey)
+            habitIds.forEach { (source, target) -> moveDate(guest.habitSuccessKey(source), habitSuccessKey(target)) }
+        }
     }
 }
 
@@ -443,20 +467,25 @@ object WebPageExtractor {
 
     internal const val MAX_BYTES = 512 * 1024L
 
-    suspend fun fetchCleanedText(url: String): String = withContext(Dispatchers.IO) {
+    suspend fun fetchCleanedText(url: String, callFactory: Call.Factory = client): String = withContext(Dispatchers.IO) {
         val trimmed = url.trim()
         require(SharedContentParser.isWebUrl(trimmed)) { "请输入以 http:// 或 https:// 开头的完整网页链接" }
         val req = Request.Builder().url(trimmed)
             .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) QiFeiReader/1.0")
             .build()
-        try {
-            client.newCall(req).execute().use { resp ->
-                check(resp.isSuccessful) { "网页读取失败（HTTP ${resp.code}），请确认链接可访问。" }
-                cleanedText(checkNotNull(resp.body) { "网页没有正文，请改为粘贴文字。" })
+        val call = callFactory.newCall(req)
+        suspendCancellableCoroutine { pending ->
+            // Keep cancellation attached until the body is consumed, not just until headers arrive.
+            pending.invokeOnCancellation { call.cancel() }
+            try {
+                val text = call.execute().use { resp ->
+                    check(resp.isSuccessful) { "网页读取失败（HTTP ${resp.code}），请确认链接可访问。" }
+                    cleanedText(checkNotNull(resp.body) { "网页没有正文，请改为粘贴文字。" })
+                }
+                pending.resume(text)
+            } catch (e: IOException) {
+                pending.resumeWithException(IOException("网页连接失败，请检查网络或直接粘贴正文。", e))
             }
-        } catch (e: IOException) {
-            currentCoroutineContext().ensureActive()
-            throw IOException("网页连接失败，请检查网络或直接粘贴正文。", e)
         }
     }
 

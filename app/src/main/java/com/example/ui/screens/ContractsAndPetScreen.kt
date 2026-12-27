@@ -81,8 +81,13 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.EarlySleepAuditReport
@@ -157,11 +162,11 @@ fun ContractsAndPetScreen(
             value = System.currentTimeMillis()
         }
     }
-    var habitDraft by remember { mutableStateOf<HabitRule?>(null) }
+    var habitDraftId by rememberSaveable { mutableStateOf<String?>(null) }
     var habitToDelete by remember { mutableStateOf<HabitRule?>(null) }
-    var showCreateDebtDialog by remember { mutableStateOf(false) }
-    var showCreateReviewDialog by remember { mutableStateOf(false) }
-    var showUsageGuideDialog by remember { mutableStateOf(false) }
+    var showCreateDebtDialog by rememberSaveable { mutableStateOf(false) }
+    var showCreateReviewDialog by rememberSaveable { mutableStateOf(false) }
+    var showUsageGuideDialog by rememberSaveable { mutableStateOf(false) }
     var quizId by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(requestedReviewId, pendingReviews) {
         if (requestedReviewId != null && pendingReviews.any { it.id == requestedReviewId && it.unlockEpochMs <= now }) {
@@ -170,7 +175,9 @@ fun ContractsAndPetScreen(
         }
     }
     var budgetLimitInput by rememberSaveable { mutableStateOf("200") }
-    var isPenaltyTransferMode by rememberSaveable { mutableStateOf(false) }
+    val budget = budgetLimitInput.toIntOrNull()?.takeIf { it in 10..100000 }
+    // 选图前记录本次预算。转账回执不比较消费金额。
+    var requestedBudget by rememberSaveable { mutableStateOf<Int?>(null) }
 
     val hasUsagePerm = rememberLifecyclePermissionState {
         EarlySleepBacktrackVerifier.hasUsageStatsPermission(context)
@@ -181,8 +188,7 @@ fun ContractsAndPetScreen(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            val budget = budgetLimitInput.toIntOrNull()?.coerceIn(10, 100000) ?: 200
-            onAuditSpendingUri(uri, budget, isPenaltyTransferMode)
+            onAuditSpendingUri(uri, requestedBudget ?: 0, requestedBudget == null)
         }
     }
 
@@ -223,12 +229,17 @@ fun ContractsAndPetScreen(
         )
     }
 
+    val habitDraft = when (habitDraftId) {
+        null -> null
+        "" -> HabitRule(domain = "自我约束", moduleType = HabitModuleType.EARLY_SLEEP.name, targetValue = 3, unit = "分钟")
+        else -> habits.firstOrNull { it.id == habitDraftId }
+    }
     habitDraft?.let { original ->
         HabitContractDialog(
             habit = original,
             activeCount = activeCount,
             onSave = { rule ->
-                habitDraft = null
+                habitDraftId = null
                 if (original.id.isEmpty()) {
                     onCreateHabit(
                         rule.title, rule.domain, rule.resolvedModuleType(), rule.targetDesc, rule.targetValue,
@@ -242,7 +253,7 @@ fun ContractsAndPetScreen(
                     )
                 }
             },
-            onDismiss = { habitDraft = null }
+            onDismiss = { habitDraftId = null }
         )
     }
 
@@ -313,12 +324,7 @@ fun ContractsAndPetScreen(
                 Text("自签契约 · 活跃 $activeCount/3", style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onBackground, modifier = Modifier.weight(1f))
                 Button(
-                    onClick = {
-                        habitDraft = HabitRule(
-                            domain = "自我约束", moduleType = HabitModuleType.EARLY_SLEEP.name,
-                            targetValue = 3, unit = "分钟"
-                        )
-                    },
+                    onClick = { habitDraftId = "" },
                     modifier = Modifier.testTag("create_habit_button")
                 ) {
                     Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -345,7 +351,7 @@ fun ContractsAndPetScreen(
                             habit.title, style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f)
                         )
-                        IconButton(onClick = { habitDraft = habit }, modifier = Modifier.testTag("edit_habit_${habit.id}")) {
+                        IconButton(onClick = { habitDraftId = habit.id }, modifier = Modifier.testTag("edit_habit_${habit.id}")) {
                             Icon(Icons.Filled.Edit, contentDescription = "编辑契约「${habit.title}」")
                         }
                         IconButton(onClick = { habitToDelete = habit }, modifier = Modifier.testTag("delete_habit_${habit.id}")) {
@@ -521,16 +527,19 @@ fun ContractsAndPetScreen(
                         Text("消费预算 & 冷账户转账截屏核验", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     }
                     Text(
-                        text = "合规零权限相册选图，由多模态 AI 核验消费账单预算或违约冷账户隔离转账回执。",
+                        text = "选图后，应用会把截图发送至云端 AI 核验账单或转账回执。请先遮住姓名、账号等隐私信息。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     OutlinedTextField(
                         value = budgetLimitInput,
-                        onValueChange = { budgetLimitInput = it.filter { ch -> ch.isDigit() } },
+                        onValueChange = { budgetLimitInput = it.filter(Char::isDigit) },
                         label = { Text("本周/单笔预算红线（元）") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        isError = budget == null,
+                        supportingText = { Text("消费预算需在 10 至 100000 元之间。") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth().testTag("receipt_budget_input")
                     )
                     if (lastReceiptAudit != null) {
                         Surface(
@@ -548,10 +557,10 @@ fun ContractsAndPetScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         OutlinedButton(
                             onClick = {
-                                isPenaltyTransferMode = false
+                                requestedBudget = budget
                                 receiptPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                             },
-                            enabled = !aiBusy,
+                            enabled = !aiBusy && budget != null,
                             modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("pick_budget_receipt_button")
                         ) {
                             Icon(Icons.AutoMirrored.Filled.ReceiptLong, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -560,7 +569,7 @@ fun ContractsAndPetScreen(
                         }
                         Button(
                             onClick = {
-                                isPenaltyTransferMode = true
+                                requestedBudget = null
                                 receiptPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                             },
                             enabled = !aiBusy,
@@ -621,7 +630,7 @@ fun ContractsAndPetScreen(
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
                                         } else {
-                                            Text(rev.promptQuestion, style = MaterialTheme.typography.bodySmall, maxLines = 2)
+                                            Text(rev.promptQuestion, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                         }
                                     }
                                     Spacer(Modifier.width(8.dp))
@@ -825,7 +834,7 @@ private fun MoLingPetCard(profile: UserProfile?) {
             }
             if (messageIndex >= 0) {
                 Text(encouragements[messageIndex], style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.testTag("moling_encouragement"))
+                    modifier = Modifier.testTag("moling_encouragement").semantics { liveRegion = LiveRegionMode.Polite })
             }
         }
     }
@@ -842,7 +851,8 @@ private fun RuleScoreWaterlineCard(profile: UserProfile?, ledger: List<ScoreLedg
         modifier = Modifier.fillMaxWidth().testTag("rule_score_waterline_card")
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("规则分安全水位走势", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text("规则分安全水位走势", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
+                modifier = Modifier.semantics { heading() })
             if (profile == null) {
                 Text("正在读取规则分…", style = MaterialTheme.typography.bodySmall)
                 return@Column
@@ -921,14 +931,14 @@ private fun HabitContractDialog(
     val editing = habit.id.isNotEmpty()
     val cap = GoalCalibrationEngine.checkParallelHabitCap(activeCount)
     val bench = !editing && cap.action == CalibrationAction.MOVE_TO_BENCH_POOL
-    var title by remember { mutableStateOf(habit.title) }
-    var description by remember { mutableStateOf(habit.targetDesc) }
-    var module by remember { mutableStateOf(habit.resolvedModuleType()) }
-    var target by remember { mutableStateOf(habit.targetValue.toString()) }
-    var unit by remember { mutableStateOf(habit.unit) }
-    var penalty by remember { mutableStateOf(habit.penaltyPoints.toString()) }
-    var hour by remember { mutableStateOf(habit.sleepCutoffHour.toString()) }
-    var minute by remember { mutableStateOf(habit.sleepCutoffMinute.toString()) }
+    var title by rememberSaveable { mutableStateOf(habit.title) }
+    var description by rememberSaveable { mutableStateOf(habit.targetDesc) }
+    var module by rememberSaveable { mutableStateOf(habit.resolvedModuleType()) }
+    var target by rememberSaveable { mutableStateOf(habit.targetValue.toString()) }
+    var unit by rememberSaveable { mutableStateOf(habit.unit) }
+    var penalty by rememberSaveable { mutableStateOf(habit.penaltyPoints.toString()) }
+    var hour by rememberSaveable { mutableStateOf(habit.sleepCutoffHour.toString()) }
+    var minute by rememberSaveable { mutableStateOf(habit.sleepCutoffMinute.toString()) }
     val numberKeys = KeyboardOptions(keyboardType = KeyboardType.Number)
     val isSleep = module == HabitModuleType.EARLY_SLEEP
     val targetValue = target.toIntOrNull() ?: 0
@@ -1045,19 +1055,31 @@ private fun CreateDelayedReviewDialog(
     onCreate: (String, String, String, Int) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var topic by remember { mutableStateOf("") }
-    var question by remember { mutableStateOf("") }
-    var concept by remember { mutableStateOf("") }
-    var delayHours by remember { mutableIntStateOf(0) }
+    var topic by rememberSaveable { mutableStateOf("") }
+    var question by rememberSaveable { mutableStateOf("") }
+    var concept by rememberSaveable { mutableStateOf("") }
+    var delayHours by rememberSaveable { mutableIntStateOf(0) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("录入延迟复查（先记 50% 暂定分）") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = topic, onValueChange = { topic = it }, label = { Text("学习主题") }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("review_topic_input"))
-                OutlinedTextField(value = question, onValueChange = { question = it }, label = { Text("给自己出的 30 秒抽查题") }, minLines = 2, modifier = Modifier.fillMaxWidth().testTag("review_question_input"))
-                OutlinedTextField(value = concept, onValueChange = { concept = it }, label = { Text("核心要点关键词（供 AI 核对）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    value = topic, onValueChange = { topic = it.take(160) },
+                    label = { Text("学习主题（最多 160 字）") }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("review_topic_input")
+                )
+                OutlinedTextField(
+                    value = question, onValueChange = { question = it.take(800) },
+                    label = { Text("30 秒抽查题（最多 800 字）") }, minLines = 2,
+                    modifier = Modifier.fillMaxWidth().testTag("review_question_input")
+                )
+                OutlinedTextField(
+                    value = concept, onValueChange = { concept = it.take(800) },
+                    label = { Text("核对关键词（最多 800 字）") }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
                 Text("复查间隔", style = MaterialTheme.typography.labelLarge)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for (hours in listOf(0, 2, 6, 24)) {
@@ -1135,8 +1157,8 @@ private fun DelayedMicroQuizDialog(
                 }
                 OutlinedTextField(
                     value = answer,
-                    onValueChange = { answer = it },
-                    label = { Text("快速复述 / 造句作答") },
+                    onValueChange = { answer = it.take(1500) },
+                    label = { Text("快速复述 / 造句作答（4 至 1500 字）") },
                     minLines = 3,
                     modifier = Modifier.fillMaxWidth().testTag("review_answer_input")
                 )
@@ -1175,8 +1197,8 @@ private fun CreatePhysicalDebtDialog(
     onCreate: (ExerciseType, Int) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var type by remember { mutableStateOf(ExerciseType.SQUATS) }
-    var amount by remember { mutableStateOf("20") }
+    var type by rememberSaveable { mutableStateOf(ExerciseType.SQUATS) }
+    var amount by rememberSaveable { mutableStateOf("20") }
     val unit = if (type == ExerciseType.PLANK_SECONDS) "秒" else "次"
     AlertDialog(
         onDismissRequest = onDismiss,

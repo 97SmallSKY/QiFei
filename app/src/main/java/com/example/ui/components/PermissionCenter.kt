@@ -7,11 +7,13 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -19,7 +21,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.CameraFront
@@ -41,23 +45,78 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.EarlySleepBacktrackVerifier
+import com.example.data.VoiceRecorderHelper
 import com.example.ui.theme.LocalQiFeiColors
 
 fun hasRuntimePermission(context: Context, permission: String): Boolean =
     ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+
+internal class VoiceCapture(val recording: Boolean, val bytes: ByteArray?, val toggle: () -> Unit)
+
+/** 摄入和复述共用录音流程。音频只留在当前输入页，不写入屏幕恢复数据。 */
+@Composable
+internal fun rememberVoiceCapture(): VoiceCapture {
+    val context = LocalContext.current
+    val recorder = remember(context) { VoiceRecorderHelper(context) }
+    var recording by remember { mutableStateOf(false) }
+    var bytes by remember { mutableStateOf<ByteArray?>(null) }
+    var denied by rememberSaveable { mutableStateOf(false) }
+
+    LifecycleStartEffect(recorder) {
+        onStopOrDispose {
+            recorder.stopAndDiscard()
+            recording = false
+        }
+    }
+
+    fun start() {
+        bytes = null
+        recording = recorder.startRecording()
+        if (!recording) Toast.makeText(context, "录音未启动，请检查麦克风或改用文字。", Toast.LENGTH_SHORT).show()
+    }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) start() else denied = true
+    }
+    if (denied) {
+        PermissionRationaleAndSettingsDialog(
+            title = "录音需要麦克风权限",
+            purposeExplanation = "点击录音后才使用麦克风。提交时，语音会发送至云端 AI。也可以直接输入文字。",
+            settingsHint = "若系统不再弹窗，请前往「应用权限」开启麦克风。",
+            showRetryRequest = true,
+            onRetryRequest = { permission.launch(Manifest.permission.RECORD_AUDIO) },
+            onOpenSettings = { openAppPermissionSettings(context) },
+            onDismiss = { denied = false }
+        )
+    }
+    return VoiceCapture(recording, bytes) {
+        when {
+            recording -> {
+                bytes = recorder.stopAndReadBytes()
+                recording = false
+                if (bytes == null) Toast.makeText(context, "未录到有效语音，请重新录制。", Toast.LENGTH_SHORT).show()
+            }
+            hasRuntimePermission(context, Manifest.permission.RECORD_AUDIO) -> start()
+            else -> permission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+}
 
 fun openAppPermissionSettings(context: Context) {
     val detailIntent = Intent(
@@ -130,7 +189,7 @@ fun PermissionRationaleAndSettingsDialog(
         },
         title = { Text(title, style = MaterialTheme.typography.titleLarge) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     text = purposeExplanation,
                     style = MaterialTheme.typography.bodyMedium
@@ -165,7 +224,7 @@ fun PermissionRationaleAndSettingsDialog(
             }
         },
         dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (showRetryRequest) {
                     TextButton(
                         onClick = {
@@ -204,7 +263,7 @@ fun UsageAccessGuideDialog(
         },
         title = { Text("授权「使用情况访问权限」") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     text = "早睡回溯取证仅在次日清晨主动查询昨晚设定时段内的应用亮屏时长，不驻留后台、不采集屏幕内容、不上传任何应用隐私记录。",
                     style = MaterialTheme.typography.bodyMedium
@@ -365,8 +424,8 @@ fun PermissionCenterCard(
 
             PermissionStatusRow(
                 icon = Icons.Filled.PhotoLibrary,
-                title = "相册选图（消费回执核验）",
-                description = "使用安卓零权限系统照片选择器，无需存储权限。",
+                title = "相册选图（习题和回执）",
+                description = "仅访问你选择的图片，选图后会发送至云端 AI。",
                 granted = true,
                 grantedLabel = "免授权",
                 buttonLabel = "",
@@ -433,7 +492,7 @@ private fun PermissionStatusRow(
                     ) {
                         Icon(
                             imageVector = Icons.Filled.CheckCircle,
-                            contentDescription = grantedLabel,
+                            contentDescription = null,
                             tint = qiFeiColors.jadePositive,
                             modifier = Modifier.size(14.dp)
                         )
@@ -451,6 +510,7 @@ private fun PermissionStatusRow(
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag(testTag)
+                        .semantics { contentDescription = "授权$title" }
                 ) {
                     Text(buttonLabel)
                 }

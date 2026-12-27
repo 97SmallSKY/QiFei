@@ -158,6 +158,9 @@ enum class ReviewStatus {
     }
 }
 
+internal const val MAX_THINK_MINUTES = 10_000_000
+internal const val MAX_EPIPHANIES = 1_000_000
+
 @Keep
 @IgnoreExtraProperties
 data class UserProfile(
@@ -188,28 +191,54 @@ data class UserProfile(
     fun resolvedDanmakuLevel(): DanmakuLevel = DanmakuLevel.fromWire(danmakuLevel)
     fun resolvedMentorStyle(): MentorStyle = MentorStyle.fromWire(mentorStyle)
 
-    fun toCreateMap(uid: String): Map<String, Any> = mapOf(
-        "userId" to uid,
-        "displayName" to displayName.trim().ifBlank { "书院学子" }.take(60),
-        "ruleScore" to ruleScore.coerceIn(0, 200),
-        "punishmentThreshold" to punishmentThreshold.coerceIn(10, 100),
-        "themeState" to resolvedThemeState().name,
-        "backgroundPolicy" to resolvedBackgroundPolicy().name,
-        "danmakuLevel" to resolvedDanmakuLevel().name,
-        "mentorStyle" to resolvedMentorStyle().name,
-        "emberCount" to emberCount.coerceIn(0, 1000),
-        "streakDays" to streakDays.coerceIn(0, 10000),
-        "totalThinkMinutes" to totalThinkMinutes.coerceAtLeast(0),
-        "totalEpiphanies" to totalEpiphanies.coerceAtLeast(0),
-        "petHealth" to petHealth.coerceIn(0, 100),
-        "petLevel" to petLevel.coerceIn(1, 999),
-        "petLazyStreak" to petLazyStreak.coerceIn(0, 1000),
-        "petRecoveryStreak" to petRecoveryStreak.coerceIn(0, 1000),
-        "petRunaway" to petRunaway,
-        "petNote" to petNote.take(300),
-        "createdAt" to FieldValue.serverTimestamp(),
-        "updatedAt" to FieldValue.serverTimestamp()
-    )
+    internal fun normalized(): UserProfile {
+        val score = ruleScore.coerceIn(0, 200)
+        val threshold = punishmentThreshold.coerceIn(10, 100)
+        val policy = RuleScoreEngine.settleScore(score, 0, threshold, resolvedBackgroundPolicy())
+        return copy(
+            displayName = displayName.trim().ifBlank { "书院学子" }.take(60),
+            ruleScore = score,
+            punishmentThreshold = threshold,
+            themeState = policy.themeState.name,
+            backgroundPolicy = policy.backgroundPolicy.name,
+            danmakuLevel = policy.danmakuLevel.name,
+            mentorStyle = resolvedMentorStyle().name,
+            emberCount = emberCount.coerceIn(0, 1000),
+            streakDays = streakDays.coerceIn(0, 10000),
+            totalThinkMinutes = totalThinkMinutes.coerceIn(0, MAX_THINK_MINUTES),
+            totalEpiphanies = totalEpiphanies.coerceIn(0, MAX_EPIPHANIES),
+            petHealth = petHealth.coerceIn(0, 100),
+            petLevel = petLevel.coerceIn(1, 999),
+            petLazyStreak = petLazyStreak.coerceIn(0, 1000),
+            petRecoveryStreak = petRecoveryStreak.coerceIn(0, 1000),
+            petNote = petNote.take(300)
+        )
+    }
+
+    fun toCreateMap(uid: String): Map<String, Any> = with(normalized()) {
+        mapOf(
+            "userId" to uid,
+            "displayName" to displayName,
+            "ruleScore" to ruleScore,
+            "punishmentThreshold" to punishmentThreshold,
+            "themeState" to themeState,
+            "backgroundPolicy" to backgroundPolicy,
+            "danmakuLevel" to danmakuLevel,
+            "mentorStyle" to mentorStyle,
+            "emberCount" to emberCount,
+            "streakDays" to streakDays,
+            "totalThinkMinutes" to totalThinkMinutes,
+            "totalEpiphanies" to totalEpiphanies,
+            "petHealth" to petHealth,
+            "petLevel" to petLevel,
+            "petLazyStreak" to petLazyStreak,
+            "petRecoveryStreak" to petRecoveryStreak,
+            "petRunaway" to petRunaway,
+            "petNote" to petNote,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+    }
 }
 
 @Keep
@@ -237,25 +266,44 @@ data class HabitRule(
     fun resolvedModuleType(): HabitModuleType = HabitModuleType.fromWire(moduleType)
     fun resolvedStatus(): HabitStatus = HabitStatus.fromWire(status)
 
-    fun toCreateMap(uid: String): Map<String, Any> = mapOf(
-        "userId" to uid,
-        "title" to title.trim().ifBlank { "每日契约" }.take(80),
-        "domain" to domain.trim().ifBlank { "综合" }.take(40),
-        "moduleType" to resolvedModuleType().name,
-        "status" to resolvedStatus().name,
-        "targetDesc" to targetDesc.trim().ifBlank { "完成每日目标" }.take(120),
-        "targetValue" to targetValue.coerceIn(1, 100000),
-        "unit" to unit.trim().ifBlank { "次" }.take(20),
-        "penaltyPoints" to penaltyPoints.coerceIn(1, 50),
-        "rewardPoints" to rewardPoints.coerceIn(1, 50),
-        "sleepCutoffHour" to sleepCutoffHour.coerceIn(0, 23),
-        "sleepCutoffMinute" to sleepCutoffMinute.coerceIn(0, 59),
-        "recentFailures" to recentFailures.coerceIn(0, 1000),
-        "recentSuccesses" to recentSuccesses.coerceIn(0, 1000),
-        "calibrationStep" to calibrationStep.coerceIn(0, 20),
-        "createdAt" to FieldValue.serverTimestamp(),
-        "updatedAt" to FieldValue.serverTimestamp()
+    internal fun normalized(): HabitRule = copy(
+        title = title.trim().ifBlank { "每日契约" }.take(80),
+        domain = domain.trim().ifBlank { "综合" }.take(40),
+        moduleType = resolvedModuleType().name,
+        status = resolvedStatus().name,
+        targetDesc = targetDesc.trim().ifBlank { "完成每日目标" }.take(120),
+        targetValue = targetValue.coerceIn(1, 100000),
+        unit = unit.trim().ifBlank { "次" }.take(20),
+        penaltyPoints = penaltyPoints.coerceIn(1, 50),
+        rewardPoints = rewardPoints.coerceIn(1, 50),
+        sleepCutoffHour = sleepCutoffHour.coerceIn(0, 23),
+        sleepCutoffMinute = sleepCutoffMinute.coerceIn(0, 59),
+        recentFailures = recentFailures.coerceIn(0, 1000),
+        recentSuccesses = recentSuccesses.coerceIn(0, 1000),
+        calibrationStep = calibrationStep.coerceIn(0, 20)
     )
+
+    fun toCreateMap(uid: String): Map<String, Any> = with(normalized()) {
+        mapOf(
+            "userId" to uid,
+            "title" to title,
+            "domain" to domain,
+            "moduleType" to moduleType,
+            "status" to status,
+            "targetDesc" to targetDesc,
+            "targetValue" to targetValue,
+            "unit" to unit,
+            "penaltyPoints" to penaltyPoints,
+            "rewardPoints" to rewardPoints,
+            "sleepCutoffHour" to sleepCutoffHour,
+            "sleepCutoffMinute" to sleepCutoffMinute,
+            "recentFailures" to recentFailures,
+            "recentSuccesses" to recentSuccesses,
+            "calibrationStep" to calibrationStep,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+    }
 }
 
 @Keep
@@ -275,18 +323,29 @@ data class ScoreLedgerEntry(
 ) {
     fun resolvedSourceModule(): LedgerSourceModule = LedgerSourceModule.fromWire(sourceModule)
 
-    fun toCreateMap(uid: String): Map<String, Any> = mapOf(
-        "userId" to uid,
-        "delta" to delta.coerceIn(-100, 100),
-        "scoreBefore" to scoreBefore.coerceIn(0, 200),
-        "scoreAfter" to scoreAfter.coerceIn(0, 200),
-        "reason" to reason.trim().ifBlank { "规则结算" }.take(200),
-        "evidenceSummary" to evidenceSummary.take(500),
-        "sourceModule" to resolvedSourceModule().name,
-        "provisional" to provisional,
-        "createdAt" to FieldValue.serverTimestamp(),
-        "updatedAt" to FieldValue.serverTimestamp()
+    internal fun normalized(): ScoreLedgerEntry = copy(
+        delta = delta.coerceIn(-100, 100),
+        scoreBefore = scoreBefore.coerceIn(0, 200),
+        scoreAfter = scoreAfter.coerceIn(0, 200),
+        reason = reason.trim().ifBlank { "规则结算" }.take(200),
+        evidenceSummary = evidenceSummary.take(500),
+        sourceModule = resolvedSourceModule().name
     )
+
+    fun toCreateMap(uid: String): Map<String, Any> = with(normalized()) {
+        mapOf(
+            "userId" to uid,
+            "delta" to delta,
+            "scoreBefore" to scoreBefore,
+            "scoreAfter" to scoreAfter,
+            "reason" to reason,
+            "evidenceSummary" to evidenceSummary,
+            "sourceModule" to sourceModule,
+            "provisional" to provisional,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+    }
 }
 
 @Keep
@@ -319,29 +378,50 @@ data class SocraticSession(
     fun resolvedTrack(): DifficultyTrack = DifficultyTrack.fromWire(track)
     fun resolvedMentorStyle(): MentorStyle = MentorStyle.fromWire(mentorStyle)
 
-    fun toCreateMap(uid: String): Map<String, Any> = mapOf(
-        "userId" to uid,
-        "domain" to domain.trim().ifBlank { "深度思考" }.take(50),
-        "promptTitle" to promptTitle.trim().ifBlank { "今日立题" }.take(200),
-        "track" to resolvedTrack().name,
-        "state" to resolvedState().name,
-        "mentorStyle" to resolvedMentorStyle().name,
-        "draftText" to draftText.take(4000),
-        "stuckPoint" to stuckPoint.take(1000),
-        "hintL1" to hintL1.take(1500),
-        "hintL2" to hintL2.take(1500),
-        "hintL3" to hintL3.take(1500),
-        "feynmanDraft" to feynmanDraft.take(4000),
-        "feynmanProbe" to feynmanProbe.take(1500),
-        "failCountAtLevel" to failCountAtLevel.coerceIn(0, 50),
-        "circuitBreakerTripped" to circuitBreakerTripped,
-        "unripeFruit" to unripeFruit,
-        "nextReforgeEpochMs" to nextReforgeEpochMs.coerceAtLeast(0L),
-        "durationMinutes" to durationMinutes.coerceIn(0, 600),
-        "linkedClueId" to linkedClueId.take(128),
-        "createdAt" to FieldValue.serverTimestamp(),
-        "updatedAt" to FieldValue.serverTimestamp()
+    internal fun normalized(): SocraticSession = copy(
+        domain = domain.trim().ifBlank { "深度思考" }.take(50),
+        promptTitle = promptTitle.trim().ifBlank { "今日立题" }.take(200),
+        track = resolvedTrack().name,
+        state = resolvedState().name,
+        mentorStyle = resolvedMentorStyle().name,
+        draftText = draftText.take(4000),
+        stuckPoint = stuckPoint.take(1000),
+        hintL1 = hintL1.take(1500),
+        hintL2 = hintL2.take(1500),
+        hintL3 = hintL3.take(1500),
+        feynmanDraft = feynmanDraft.take(4000),
+        feynmanProbe = feynmanProbe.take(1500),
+        failCountAtLevel = failCountAtLevel.coerceIn(0, 50),
+        nextReforgeEpochMs = nextReforgeEpochMs.coerceAtLeast(0L),
+        durationMinutes = durationMinutes.coerceIn(0, 600),
+        linkedClueId = linkedClueId.take(128)
     )
+
+    fun toCreateMap(uid: String): Map<String, Any> = with(normalized()) {
+        mapOf(
+            "userId" to uid,
+            "domain" to domain,
+            "promptTitle" to promptTitle,
+            "track" to track,
+            "state" to state,
+            "mentorStyle" to mentorStyle,
+            "draftText" to draftText,
+            "stuckPoint" to stuckPoint,
+            "hintL1" to hintL1,
+            "hintL2" to hintL2,
+            "hintL3" to hintL3,
+            "feynmanDraft" to feynmanDraft,
+            "feynmanProbe" to feynmanProbe,
+            "failCountAtLevel" to failCountAtLevel,
+            "circuitBreakerTripped" to circuitBreakerTripped,
+            "unripeFruit" to unripeFruit,
+            "nextReforgeEpochMs" to nextReforgeEpochMs,
+            "durationMinutes" to durationMinutes,
+            "linkedClueId" to linkedClueId,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+    }
 }
 
 @Keep
@@ -361,20 +441,33 @@ data class CrystallizationCard(
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
-    fun toCreateMap(uid: String): Map<String, Any> = mapOf(
-        "userId" to uid,
-        "domain" to domain.trim().ifBlank { "深度思考" }.take(50),
-        "title" to title.trim().ifBlank { "认知结晶" }.take(200),
-        "originalStuckPoint" to originalStuckPoint.trim().ifBlank { "初始盲区" }.take(1500),
-        "ahaMoment" to ahaMoment.trim().ifBlank { "关键转折" }.take(1500),
-        "finalArticulation" to finalArticulation.trim().ifBlank { "核心表述" }.take(4000),
-        "tomorrowTeaser" to tomorrowTeaser.trim().ifBlank { "明日再探边界条件" }.take(500),
-        "unripeFruit" to unripeFruit,
-        "nextReforgeEpochMs" to nextReforgeEpochMs.coerceAtLeast(0L),
-        "reforgedCount" to reforgedCount.coerceIn(0, 50),
-        "createdAt" to FieldValue.serverTimestamp(),
-        "updatedAt" to FieldValue.serverTimestamp()
+    internal fun normalized(): CrystallizationCard = copy(
+        domain = domain.trim().ifBlank { "深度思考" }.take(50),
+        title = title.trim().ifBlank { "认知结晶" }.take(200),
+        originalStuckPoint = originalStuckPoint.trim().ifBlank { "原记录缺少卡点" }.take(1500),
+        ahaMoment = ahaMoment.trim().ifBlank { "原记录缺少顿悟" }.take(1500),
+        finalArticulation = finalArticulation.trim().ifBlank { "原记录缺少复述" }.take(4000),
+        tomorrowTeaser = tomorrowTeaser.trim().ifBlank { "原记录缺少明日引子" }.take(500),
+        nextReforgeEpochMs = nextReforgeEpochMs.coerceAtLeast(0L),
+        reforgedCount = reforgedCount.coerceIn(0, 50)
     )
+
+    fun toCreateMap(uid: String): Map<String, Any> = with(normalized()) {
+        mapOf(
+            "userId" to uid,
+            "domain" to domain,
+            "title" to title,
+            "originalStuckPoint" to originalStuckPoint,
+            "ahaMoment" to ahaMoment,
+            "finalArticulation" to finalArticulation,
+            "tomorrowTeaser" to tomorrowTeaser,
+            "unripeFruit" to unripeFruit,
+            "nextReforgeEpochMs" to nextReforgeEpochMs,
+            "reforgedCount" to reforgedCount,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+    }
 }
 
 @Keep
@@ -396,20 +489,34 @@ data class MultimodalClue(
 ) {
     fun resolvedSourceType(): MultimodalSourceType = MultimodalSourceType.fromWire(sourceType)
 
-    fun toCreateMap(uid: String): Map<String, Any> = mapOf(
-        "userId" to uid,
-        "sourceType" to resolvedSourceType().name,
-        "title" to title.trim().ifBlank { "未命名素材" }.take(160),
-        "rawSource" to rawSource.take(3000),
-        "questionPrompt" to questionPrompt.trim().ifBlank { "试从核心论点出发提出你的推演" }.take(1000),
-        "clueL1" to clueL1.take(1500),
-        "clueL2" to clueL2.take(1500),
-        "clueL3" to clueL3.take(1500),
-        "anchorRef" to anchorRef.take(300),
-        "hesitationNotes" to hesitationNotes.take(1500),
-        "createdAt" to FieldValue.serverTimestamp(),
-        "updatedAt" to FieldValue.serverTimestamp()
+    internal fun normalized(): MultimodalClue = copy(
+        sourceType = resolvedSourceType().name,
+        title = title.trim().ifBlank { "未命名素材" }.take(160),
+        rawSource = rawSource.take(3000),
+        questionPrompt = questionPrompt.trim().ifBlank { "原记录缺少问题，请重新摄入素材" }.take(1000),
+        clueL1 = clueL1.take(1500),
+        clueL2 = clueL2.take(1500),
+        clueL3 = clueL3.take(1500),
+        anchorRef = anchorRef.take(300),
+        hesitationNotes = hesitationNotes.take(1500)
     )
+
+    fun toCreateMap(uid: String): Map<String, Any> = with(normalized()) {
+        mapOf(
+            "userId" to uid,
+            "sourceType" to sourceType,
+            "title" to title,
+            "rawSource" to rawSource,
+            "questionPrompt" to questionPrompt,
+            "clueL1" to clueL1,
+            "clueL2" to clueL2,
+            "clueL3" to clueL3,
+            "anchorRef" to anchorRef,
+            "hesitationNotes" to hesitationNotes,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+    }
 }
 
 @Keep
@@ -438,20 +545,32 @@ data class PhysicalDebt(
         (interestPercent + overdueDays(nowEpochMs) * 10).coerceAtMost(200)
 
     fun totalRequired(nowEpochMs: Long = System.currentTimeMillis()): Int =
-        (baseAmount * (100 + effectiveInterestPercent(nowEpochMs)) + 99) / 100
+        ((baseAmount * (100 + effectiveInterestPercent(nowEpochMs)) + 99) / 100).coerceAtMost(1000)
 
-    fun toCreateMap(uid: String): Map<String, Any> = mapOf(
-        "userId" to uid,
-        "exerciseType" to resolvedExerciseType().name,
-        "baseAmount" to baseAmount.coerceIn(1, 500),
-        "completedAmount" to completedAmount.coerceIn(0, 1000),
-        "interestPercent" to interestPercent.coerceIn(0, 200),
-        "status" to resolvedStatus().name,
-        "reason" to reason.trim().ifBlank { "违约体能还债" }.take(200),
-        "dueEpochMs" to dueEpochMs.coerceAtLeast(0L),
-        "createdAt" to FieldValue.serverTimestamp(),
-        "updatedAt" to FieldValue.serverTimestamp()
+    internal fun normalized(): PhysicalDebt = copy(
+        exerciseType = resolvedExerciseType().name,
+        baseAmount = baseAmount.coerceIn(1, 500),
+        completedAmount = completedAmount.coerceIn(0, 1000),
+        interestPercent = interestPercent.coerceIn(0, 200),
+        status = resolvedStatus().name,
+        reason = reason.trim().ifBlank { "违约体能还债" }.take(200),
+        dueEpochMs = dueEpochMs.coerceAtLeast(0L)
     )
+
+    fun toCreateMap(uid: String): Map<String, Any> = with(normalized()) {
+        mapOf(
+            "userId" to uid,
+            "exerciseType" to exerciseType,
+            "baseAmount" to baseAmount,
+            "completedAmount" to completedAmount,
+            "interestPercent" to interestPercent,
+            "status" to status,
+            "reason" to reason,
+            "dueEpochMs" to dueEpochMs,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+    }
 }
 
 @Keep
@@ -473,18 +592,32 @@ data class DelayedReviewItem(
 ) {
     fun resolvedStatus(): ReviewStatus = ReviewStatus.fromWire(status)
 
-    fun toCreateMap(uid: String): Map<String, Any> = mapOf(
-        "userId" to uid,
-        "habitId" to habitId.take(128),
-        "topic" to topic.trim().ifBlank { "概念微抽查" }.take(160),
-        "promptQuestion" to promptQuestion.trim().ifBlank { "请用 30 秒复述核心原理" }.take(800),
-        "expectedConcept" to expectedConcept.take(800),
-        "provisionalPoints" to provisionalPoints.coerceIn(1, 50),
-        "unlockEpochMs" to unlockEpochMs.coerceAtLeast(0L),
-        "status" to resolvedStatus().name,
-        "userResponse" to userResponse.take(1500),
-        "aiFeedback" to aiFeedback.take(1000),
-        "createdAt" to FieldValue.serverTimestamp(),
-        "updatedAt" to FieldValue.serverTimestamp()
+    internal fun normalized(): DelayedReviewItem = copy(
+        habitId = habitId.take(128),
+        topic = topic.trim().ifBlank { "概念微抽查" }.take(160),
+        promptQuestion = promptQuestion.trim().ifBlank { "请用 30 秒复述核心原理" }.take(800),
+        expectedConcept = expectedConcept.take(800),
+        provisionalPoints = provisionalPoints.coerceIn(1, 50),
+        unlockEpochMs = unlockEpochMs.coerceAtLeast(0L),
+        status = resolvedStatus().name,
+        userResponse = userResponse.take(1500),
+        aiFeedback = aiFeedback.take(1000)
     )
+
+    fun toCreateMap(uid: String): Map<String, Any> = with(normalized()) {
+        mapOf(
+            "userId" to uid,
+            "habitId" to habitId,
+            "topic" to topic,
+            "promptQuestion" to promptQuestion,
+            "expectedConcept" to expectedConcept,
+            "provisionalPoints" to provisionalPoints,
+            "unlockEpochMs" to unlockEpochMs,
+            "status" to status,
+            "userResponse" to userResponse,
+            "aiFeedback" to aiFeedback,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+    }
 }

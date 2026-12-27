@@ -10,7 +10,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.PersonOutline
@@ -32,6 +34,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
@@ -113,9 +118,9 @@ fun GoogleSignInPromptDialog(
             Text(text = featureTitle, style = MaterialTheme.typography.titleLarge)
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    text = "登录 Google 账号即可开启跨设备云端同步，实时保存你的认知结晶卡、规则分账本与习惯契约。若当前手机暂不便使用 Google 服务，也可继续以「游客模式」在本机安心使用。",
+                    text = "登录后，应用会将本机游客的练习、线索、结晶和契约记录迁移到所选 Google 账号。登录时会清除游客的前置抓拍，照片不会上传。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -130,7 +135,7 @@ fun GoogleSignInPromptDialog(
                             text = message,
                             style = MaterialTheme.typography.bodySmall,
                             color = qiFeiColors.sealAccent,
-                            modifier = Modifier.padding(10.dp)
+                            modifier = Modifier.padding(10.dp).semantics { liveRegion = LiveRegionMode.Polite }
                         )
                     }
                 }

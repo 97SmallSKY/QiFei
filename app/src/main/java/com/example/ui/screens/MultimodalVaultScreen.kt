@@ -1,8 +1,6 @@
 package com.example.ui.screens
 
-import android.Manifest
 import android.content.ClipboardManager
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -45,30 +43,25 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LifecycleEventEffect
-import com.example.data.VoiceRecorderHelper
 import com.example.domain.MultimodalClue
 import com.example.domain.MultimodalSourceType
 import com.example.domain.SharedContentParser
-import com.example.ui.components.PermissionRationaleAndSettingsDialog
-import com.example.ui.components.openAppPermissionSettings
+import com.example.ui.components.rememberVoiceCapture
 import com.example.ui.theme.LocalQiFeiColors
 
 @Composable
@@ -91,11 +84,8 @@ fun MultimodalVaultScreen(
     var rawInput by rememberSaveable { mutableStateOf("") }
     var anchorHint by rememberSaveable { mutableStateOf("") }
 
-    val voiceRecorder = remember { VoiceRecorderHelper(context) }
-    var isRecording by remember { mutableStateOf(false) }
-    var recordedBytes by remember { mutableStateOf<ByteArray?>(null) }
-
-    var showMicDeniedDialog by remember { mutableStateOf(false) }
+    val voice = if (selectedType == MultimodalSourceType.AUDIO_VOICE) rememberVoiceCapture() else null
+    val visibleAnchor = if (voice == null) anchorHint else ""
 
     val listState = rememberLazyListState()
     fun fillText(text: CharSequence?) {
@@ -107,7 +97,6 @@ fun MultimodalVaultScreen(
         selectedType = parsed.first
         rawInput = parsed.second.take(16000)
         anchorHint = ""
-        recordedBytes = null
     }
     LaunchedEffect(sharedText) {
         if (sharedText != null) {
@@ -117,45 +106,7 @@ fun MultimodalVaultScreen(
         }
     }
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) onIngestImage(uri, anchorHint)
-    }
-    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
-        if (isRecording) {
-            voiceRecorder.stopAndDiscard()
-            isRecording = false
-        }
-    }
-    LaunchedEffect(selectedType) {
-        if (selectedType != MultimodalSourceType.AUDIO_VOICE) {
-            voiceRecorder.stopAndDiscard()
-            isRecording = false
-            recordedBytes = null
-        }
-    }
-    DisposableEffect(Unit) {
-        onDispose { voiceRecorder.stopAndDiscard() }
-    }
-
-    val micLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
-            if (voiceRecorder.startRecording()) isRecording = true
-        } else {
-            showMicDeniedDialog = true
-        }
-    }
-
-    if (showMicDeniedDialog) {
-        PermissionRationaleAndSettingsDialog(
-            title = "需要麦克风权限以录制口述素材",
-            purposeExplanation = "麦克风仅用于录制你的模糊灵感与口述片段，帮助 AI 标注犹豫与逻辑卡点；如果不开启，依然可以使用文字、网页 URL 和视频时间锚点摄入。",
-            settingsHint = "如果系统未弹出授权提示，请前往系统「应用权限」手动开启「麦克风」，返回即可立即录音。",
-            showRetryRequest = true,
-            onRetryRequest = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
-            onOpenSettings = { openAppPermissionSettings(context) },
-            onDismiss = { showMicDeniedDialog = false }
-        )
+        if (uri != null) onIngestImage(uri, visibleAnchor)
     }
 
     LazyColumn(
@@ -233,29 +184,17 @@ fun MultimodalVaultScreen(
                         }
                     }
 
-                    if (selectedType == MultimodalSourceType.AUDIO_VOICE) {
+                    if (voice != null) {
                         OutlinedButton(
-                            onClick = {
-                                if (isRecording) {
-                                    recordedBytes = voiceRecorder.stopAndReadBytes()
-                                    isRecording = false
-                                } else {
-                                    val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                                    if (granted) {
-                                        if (voiceRecorder.startRecording()) isRecording = true
-                                    } else {
-                                        micLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                    }
-                                }
-                            },
+                            onClick = voice.toggle,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp).testTag("multimodal_record_voice_button")
                         ) {
-                            Icon(if (isRecording) Icons.Filled.Stop else Icons.Filled.Mic, contentDescription = null)
+                            Icon(if (voice.recording) Icons.Filled.Stop else Icons.Filled.Mic, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 when {
-                                    isRecording -> "正在录音（点击停止并标记犹豫点）…"
-                                    recordedBytes != null -> "已录制口述音频（点击重录）"
+                                    voice.recording -> "正在录音，点击停止"
+                                    voice.bytes != null -> "已录制口述音频（点击重录）"
                                     else -> "点击开始口述模糊想法或卡点"
                                 }
                             )
@@ -280,7 +219,7 @@ fun MultimodalVaultScreen(
                         modifier = Modifier.fillMaxWidth().testTag("multimodal_raw_input")
                     )
 
-                    if (selectedType == MultimodalSourceType.TEXT_CLIPBOARD && rawInput.length > 3500) {
+                    if (selectedType != MultimodalSourceType.WEB_URL && rawInput.length > 3500) {
                         Text("本次仅取前 3500 字提问，建议分段提交。", style = MaterialTheme.typography.bodySmall)
                     }
                     if (selectedType != MultimodalSourceType.AUDIO_VOICE) {
@@ -300,25 +239,22 @@ fun MultimodalVaultScreen(
                     }
 
                     OutlinedButton(
-                        enabled = !aiBusy && !isRecording,
+                        enabled = !aiBusy && voice?.recording != true,
                         onClick = { imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("vault_pick_image")
                     ) { Text("从相册选图转提问素材") }
 
                     if (aiBusy) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(busyMessage.ifBlank { "正在提炼提问素材…" }, style = MaterialTheme.typography.labelMedium)
+                            Text(busyMessage.ifBlank { "正在提炼提问素材…" }, style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                         }
                     }
 
                     Button(
-                        onClick = {
-                            onIngest(selectedType, rawInput, anchorHint,
-                                recordedBytes.takeIf { selectedType == MultimodalSourceType.AUDIO_VOICE })
-                        },
-                        enabled = !aiBusy && !isRecording && (rawInput.isNotBlank() ||
-                            selectedType == MultimodalSourceType.AUDIO_VOICE && recordedBytes != null),
+                        onClick = { onIngest(selectedType, rawInput, visibleAnchor, voice?.bytes) },
+                        enabled = !aiBusy && voice?.recording != true && (rawInput.isNotBlank() || voice?.bytes != null),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp).testTag("multimodal_ingest_button")
                     ) {
@@ -374,7 +310,7 @@ fun MultimodalVaultScreen(
                             IconButton(onClick = { onDeleteClue(clue.id) }) {
                                 Icon(
                                     Icons.Filled.Delete,
-                                    contentDescription = "删除线索",
+                                    contentDescription = "删除线索「${clue.title}」",
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(18.dp)
                                 )

@@ -10,6 +10,7 @@ import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.FirebaseAIException
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
@@ -19,15 +20,18 @@ import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
 import java.io.IOException
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONException
 import org.json.JSONObject
 
 private const val TAG = "SocraticAiService"
-private val ANSWER_MARKER = Regex("(答案|摘要|总结|解答|answer|summary)\\s*[：:是为]", RegexOption.IGNORE_CASE)
+private val ANSWER_MARKER = Regex(
+    """(?:答案|摘要|总结|解答|概述|answer|summary)[\s*】\]]*(?:[：:=是为]|如下|\bis\b)|(?:全文|本文)的?(?:摘要|总结|概述)""",
+    RegexOption.IGNORE_CASE
+)
 private const val PRIMARY_MODEL = "gemini-4-hydrogen"
 private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
@@ -39,6 +43,16 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "unavailable", "overloaded", "high demand", "resource exhausted",
     "resource_exhausted", "quota", "rate limit", "too many requests", "deadline exceeded"
 )
+
+// JSONObject.optBoolean/optString coerce malformed values and turn absent grades into failures.
+private fun JSONObject.decision(field: String): Boolean =
+    opt(field) as? Boolean ?: throw IllegalArgumentException("模型未返回明确判断，请重试。")
+
+private fun JSONObject.requiredText(field: String, limit: Int): String {
+    val text = (opt(field) as? String)?.trim().orEmpty()
+    require(text.length in 1..limit) { "模型返回的内容缺失或超长，请重试。" }
+    return text
+}
 
 data class EffortHintResult(
     val sincere: Boolean,
@@ -102,7 +116,7 @@ class SocraticAiService {
     private val ingestSchema = Schema.obj(
         properties = mapOf(
             "title" to Schema.string(description = "Concise topic title in Chinese"),
-            "questionPrompt" to Schema.string(description = "Thought-provoking question derived from the source WITHOUT summarizing the answer"),
+            "questionPrompt" to Schema.string(description = "One open question ending in ？, at most 200 characters. No summary or answer."),
             "clueL1" to Schema.string(description = "L1 blindspot question or keyword only, no solution direction"),
             "clueL2" to Schema.string(description = "L2 simple isomorphic analogy or exact video/web anchor snippet"),
             "clueL3" to Schema.string(description = "L3 fill-in-the-blank reasoning skeleton with key step left blank"),
@@ -173,7 +187,7 @@ class SocraticAiService {
     private val primaryReviewModel by lazy { buildModel(PRIMARY_MODEL, ThinkingLevel.LOW, reviewGradeSchema, reviewInstruction) }
     private val fallbackReviewModel by lazy { buildModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, reviewGradeSchema, reviewInstruction) }
 
-    private fun isTransientAiFailure(e: Exception): Boolean {
+    private fun isTransientAiFailure(e: FirebaseAIException): Boolean {
         if (e is RequestTimeoutException || e is QuotaExceededException) return true
         if (e is ServerException) {
             val message = e.message.orEmpty().lowercase()
@@ -191,29 +205,25 @@ class SocraticAiService {
         fallback: GenerativeModel,
         promptContent: Content
     ): JSONObject {
-        val raw = try {
-            withTimeout(PRIMARY_TIMEOUT_MS) { streamToString(primary, promptContent) }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out; falling back", e)
-            withTimeout(FALLBACK_TIMEOUT_MS) { streamToString(fallback, promptContent) }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (hasNetworkRootCause(e)) {
-                throw IllegalStateException("当前网络暂无法连接云端 AI 启发服务，请检查网络或代理设置后重试；你的草稿与本地记录均已安全保存。", e)
-            }
+        val primaryText = try {
+            withTimeoutOrNull(PRIMARY_TIMEOUT_MS) { streamToString(primary, promptContent) }
+        } catch (e: FirebaseAIException) {
             if (!isTransientAiFailure(e)) throw e
-            Log.w(TAG, "Primary model hit transient error; falling back", e)
-            withTimeout(FALLBACK_TIMEOUT_MS) { streamToString(fallback, promptContent) }
+            null
+        }
+        val raw = primaryText ?: withTimeout(FALLBACK_TIMEOUT_MS) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Primary model temporarily unavailable; retrying with fallback")
+            streamToString(fallback, promptContent)
         }
         val cleaned = stripJsonCodeFences(raw)
         if (cleaned.isBlank()) throw IllegalStateException("AI 返回空响应，请重试。")
-        return JSONObject(cleaned)
+        return try {
+            JSONObject(cleaned)
+        } catch (_: JSONException) {
+            throw IllegalArgumentException("模型返回的格式不完整，请重试。")
+        }
     }
-
-    private fun hasNetworkRootCause(t: Throwable): Boolean =
-        generateSequence(t) { it.cause }.any { it is IOException }
 
     private fun stripJsonCodeFences(raw: String): String {
         val trimmed = raw.trim()
@@ -224,8 +234,17 @@ class SocraticAiService {
 
     private suspend fun streamToString(model: GenerativeModel, promptContent: Content): String {
         val buffer = StringBuilder()
-        model.generateContentStream(promptContent).collect { chunk ->
-            buffer.append(chunk.text.orEmpty())
+        try {
+            model.generateContentStream(promptContent).collect { chunk ->
+                buffer.append(chunk.text.orEmpty())
+            }
+        } catch (e: FirebaseAIException) {
+            currentCoroutineContext().ensureActive()
+            if (e is RequestTimeoutException || generateSequence<Throwable>(e) { it.cause }.none { it is IOException }) throw e
+            throw IOException("暂时无法连接云端模型，请检查网络后重试。", e)
+        } catch (e: IOException) {
+            currentCoroutineContext().ensureActive()
+            throw IOException("暂时无法连接云端模型，请检查网络后重试。", e)
         }
         return buffer.toString().trim()
     }
@@ -275,15 +294,20 @@ class SocraticAiService {
             )
         }
         val json = runJsonWithFallback(primaryEffortModel, fallbackEffortModel, prompt)
+        return parseEffort(json, targetHintLevel)
+    }
+
+    internal fun parseEffort(json: JSONObject, targetHintLevel: SocraticState): EffortHintResult {
+        val sincere = json.decision("sincere")
         val result = EffortHintResult(
-            sincere = json.optBoolean("sincere", false),
-            frustrationDetected = json.optBoolean("frustrationDetected", false),
-            feedback = json.optString("feedback", ""),
-            hintText = json.optString("hintText", "")
+            sincere = sincere,
+            frustrationDetected = json.decision("frustrationDetected"),
+            feedback = json.requiredText("feedback", 1000),
+            hintText = if (sincere) json.requiredText("hintText", 1500) else ""
         )
         require(!ANSWER_MARKER.containsMatchIn(result.feedback) &&
-            (!result.sincere || (result.hintText.isNotBlank() && !ANSWER_MARKER.containsMatchIn(result.hintText) &&
-                (targetHintLevel != SocraticState.HINT_L3 || "___" in result.hintText)))) {
+            !ANSWER_MARKER.containsMatchIn(result.hintText) &&
+            (!sincere || targetHintLevel != SocraticState.HINT_L3 || "___" in result.hintText)) {
             "模型没有返回符合当前层级的提示，请重试。"
         }
         return result
@@ -319,13 +343,17 @@ class SocraticAiService {
                 """.trimIndent()
             )
         }
-        val json = runJsonWithFallback(primaryFeynmanModel, fallbackFeynmanModel, prompt)
+        return parseFeynman(runJsonWithFallback(primaryFeynmanModel, fallbackFeynmanModel, prompt))
+    }
+
+    internal fun parseFeynman(json: JSONObject): FeynmanResult {
+        val clear = json.decision("clearEnough")
         return FeynmanResult(
-            clearEnough = json.optBoolean("clearEnough", false),
-            probeQuestion = json.optString("probeQuestion", ""),
-            ahaMoment = json.optString("ahaMoment", ""),
-            polishedArticulation = json.optString("polishedArticulation", feynmanDraft),
-            tomorrowTeaser = json.optString("tomorrowTeaser", "明天试着找一个反例来挑战今天这个结论。")
+            clearEnough = clear,
+            probeQuestion = if (clear) "" else json.requiredText("probeQuestion", 1500),
+            ahaMoment = if (clear) json.requiredText("ahaMoment", 1500) else "",
+            polishedArticulation = if (clear) json.requiredText("polishedArticulation", 4000) else "",
+            tomorrowTeaser = if (clear) json.requiredText("tomorrowTeaser", 500) else ""
         )
     }
 
@@ -349,7 +377,7 @@ class SocraticAiService {
                 严格遵守「启悱」多模态摄入原则：严禁直接输出摘要总结！
                 请把这份素材转化为：
                 - title：精炼主题
-                - questionPrompt：直击核心逻辑链的开放思考题
+                - questionPrompt：直击核心逻辑链的开放思考题，最多 200 字，以问号结尾
                 - clueL1：仅反问/关键词（若为录音，引用其自相矛盾或含糊原话反问）
                 - clueL2：简明类比或带精准锚点($anchorHint)的引导片段
                 - clueL3：留白核心推理骨架（关键处用 ___ 留空）
@@ -369,21 +397,19 @@ class SocraticAiService {
 
     internal fun parseClue(json: JSONObject): IngestedClueResult {
         val clue = IngestedClueResult(
-            title = json.optString("title").trim(),
-            questionPrompt = json.optString("questionPrompt").trim(),
-            clueL1 = json.optString("clueL1").trim(),
-            clueL2 = json.optString("clueL2").trim(),
-            clueL3 = json.optString("clueL3").trim(),
-            anchorRef = json.optString("anchorRef"),
-            hesitationNotes = json.optString("hesitationNotes")
+            title = json.requiredText("title", 80),
+            questionPrompt = json.requiredText("questionPrompt", 200),
+            clueL1 = json.requiredText("clueL1", 1000),
+            clueL2 = json.requiredText("clueL2", 1000),
+            clueL3 = json.requiredText("clueL3", 1000),
+            anchorRef = (json.opt("anchorRef") as? String)?.trim().orEmpty(),
+            hesitationNotes = (json.opt("hesitationNotes") as? String)?.trim().orEmpty()
         )
-        require(clue.title.length in 1..80 && clue.questionPrompt.length in 2..500 &&
-            clue.questionPrompt.last() in "？?" && clue.clueL1.isNotEmpty() &&
-            clue.clueL2.isNotEmpty() && "___" in clue.clueL3 &&
+        require(clue.questionPrompt.length >= 2 && clue.questionPrompt.last() in "？?" &&
+            "___" in clue.clueL3 && clue.anchorRef.length <= 300 && clue.hesitationNotes.length <= 1000 &&
             listOf(clue.title, clue.questionPrompt, clue.clueL1, clue.clueL2, clue.clueL3,
-                clue.anchorRef, clue.hesitationNotes).none { field ->
-                field.length > 1000 || ANSWER_MARKER.containsMatchIn(field)
-            }) { "未能生成合规的提问和留白线索，请换一份清晰的素材重试。" }
+                clue.anchorRef, clue.hesitationNotes).none(ANSWER_MARKER::containsMatchIn)
+        ) { "未能生成合规的提问和留白线索，请换一份清晰的素材重试。" }
         return clue
     }
 
@@ -401,13 +427,21 @@ class SocraticAiService {
             image(bitmap)
             text(modePrompt)
         }
-        val json = runJsonWithFallback(primaryReceiptModel, fallbackReceiptModel, prompt)
+        return parseReceipt(runJsonWithFallback(primaryReceiptModel, fallbackReceiptModel, prompt))
+    }
+
+    internal fun parseReceipt(json: JSONObject): ReceiptAuditResult {
+        val verified = json.decision("verified")
+        val amount = (json.opt("extractedAmountYuan") as? Number)?.toDouble()
+        require(amount != null && amount.isFinite() && amount >= 0 && (!verified || amount > 0)) {
+            "未能识别有效金额，请换一张清晰的回执。"
+        }
         return ReceiptAuditResult(
-            verified = json.optBoolean("verified", false),
-            extractedAmountYuan = json.optDouble("extractedAmountYuan", 0.0),
-            categorySummary = json.optString("categorySummary", "账单凭证"),
-            withinBudget = json.optBoolean("withinBudget", false),
-            verdictMessage = json.optString("verdictMessage", "已完成图像核验。")
+            verified = verified,
+            extractedAmountYuan = amount,
+            categorySummary = (json.opt("categorySummary") as? String).orEmpty(),
+            withinBudget = json.decision("withinBudget"),
+            verdictMessage = json.requiredText("verdictMessage", 500)
         )
     }
 
@@ -431,8 +465,8 @@ class SocraticAiService {
         }
         val json = runJsonWithFallback(primaryReviewModel, fallbackReviewModel, prompt)
         return DelayedReviewGrade(
-            passed = json.optBoolean("passed", false),
-            feedback = json.optString("feedback", "已记录复查结果。")
+            passed = json.decision("passed"),
+            feedback = json.requiredText("feedback", 1000)
         )
     }
 }

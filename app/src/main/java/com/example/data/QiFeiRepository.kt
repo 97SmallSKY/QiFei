@@ -6,8 +6,6 @@ import com.example.domain.BackgroundPolicy
 import com.example.domain.CrystallizationCard
 import com.example.domain.DebtStatus
 import com.example.domain.DelayedReviewItem
-import com.example.domain.ExerciseType
-import com.example.domain.HabitModuleType
 import com.example.domain.HabitRule
 import com.example.domain.HabitStatus
 import com.example.domain.LedgerSourceModule
@@ -15,17 +13,23 @@ import com.example.domain.MentorStyle
 import com.example.domain.MultimodalClue
 import com.example.domain.PhysicalDebt
 import com.example.domain.ReviewStatus
-import com.example.domain.RuleScoreEngine
 import com.example.domain.ScoreLedgerEntry
 import com.example.domain.SocraticSession
+import com.example.domain.SocraticState
 import com.example.domain.UserProfile
+import com.example.domain.reforgeId
 import com.google.firebase.Firebase
+import com.google.firebase.Timestamp
 import com.google.firebase.auth.auth
+import com.google.firebase.firestore.CollectionReference
+import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldPath
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -35,101 +39,100 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 
-class QiFeiRepository(private val db: FirebaseFirestore) : QiFeiDataSource {
+data class GuestImport(val count: Int, val habitIds: Map<String, String>)
 
-    constructor(context: Context) : this(
+internal data class HabitImport(val newHabits: List<HabitRule>, val references: Map<String, String>)
+
+internal fun GuestDataSnapshot.planHabitImport(existing: List<HabitRule>): HabitImport {
+    // 同名契约的目标可以不同。只有内容一致的契约才共用编号，复查题也要指向合并后的编号。
+    fun HabitRule.definition() = copy(id = "", userId = "", createdAt = null, updatedAt = null)
+    val byId = existing.associateBy { it.id }
+    val byDefinition = existing.associateBy { it.definition() }.toMutableMap()
+    var active = existing.count { it.resolvedStatus() == HabitStatus.ACTIVE }
+    val additions = mutableListOf<HabitRule>()
+    val references = habits.associate { habit ->
+        val key = habit.definition()
+        val target = byId[habit.id] ?: byDefinition[key] ?: run {
+            val imported = when {
+                habit.resolvedStatus() != HabitStatus.ACTIVE -> habit
+                active >= 3 -> habit.copy(status = HabitStatus.BENCH_POOL.name)
+                else -> habit.also { active++ }
+            }
+            additions.add(imported)
+            imported
+        }
+        byDefinition[key] = target
+        habit.id to target.id
+    }
+    return HabitImport(additions, references)
+}
+
+class QiFeiRepository(
+    private val db: FirebaseFirestore,
+    internal val owner: String? = Firebase.auth.currentUser?.uid
+) : QiFeiDataSource {
+
+    constructor(context: Context, ownerId: String? = Firebase.auth.currentUser?.uid) : this(
         FirebaseFirestore.getInstance(
             context.applicationContext.getString(R.string.firestore_database_id)
-        )
+        ), ownerId
     )
 
     private val auth = Firebase.auth
 
     private fun requireUserId(): String {
-        val uid = auth.currentUser?.uid
-        if (uid.isNullOrBlank()) {
-            throw IllegalStateException("请先使用 Google 账号登录再访问云端书院数据。")
-        }
-        return uid
+        check(!owner.isNullOrBlank() && auth.currentUser?.uid == owner) { "登录账号已变更，请重新进入书院。" }
+        return owner
     }
 
     private fun userDoc(uid: String) = db.collection("users").document(uid)
 
-    override suspend fun ensureUserProfileInitialized(displayName: String?): Result<Unit> {
-        var path = "users"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid)
-            path = ref.path
-            val snap = ref.get().await()
-            if (!snap.exists()) {
-                val safeName = displayName?.trim()?.ifBlank { "书院学子" }?.take(60) ?: "书院学子"
-                val initial = UserProfile(userId = uid, displayName = safeName)
-                ref.set(initial.toCreateMap(uid)).await()
-
-                // Seed two real starter contracts so user immediately experiences early sleep & deep thinking
-                val sleepHabit = HabitRule(
-                    userId = uid,
-                    title = "子时前收心早睡",
-                    domain = "作息节律",
-                    moduleType = HabitModuleType.EARLY_SLEEP.name,
-                    status = HabitStatus.ACTIVE.name,
-                    targetDesc = "23:30 - 06:30 娱乐应用累计不超 3 分钟",
-                    targetValue = 3,
-                    unit = "分钟",
-                    penaltyPoints = 5,
-                    rewardPoints = 5,
-                    sleepCutoffHour = 23,
-                    sleepCutoffMinute = 30
-                )
-                val thinkHabit = HabitRule(
-                    userId = uid,
-                    title = "每日深度闭关一题",
-                    domain = "深度思考",
-                    moduleType = HabitModuleType.DEEP_THINKING.name,
-                    status = HabitStatus.ACTIVE.name,
-                    targetDesc = "完成独立草稿推演与费曼复述结晶",
-                    targetValue = 1,
-                    unit = "题",
-                    penaltyPoints = 5,
-                    rewardPoints = 5
-                )
-                ref.collection("habits").document().set(sleepHabit.toCreateMap(uid)).await()
-                ref.collection("habits").document().set(thinkHabit.toCreateMap(uid)).await()
-            }
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, path)
-            Result.failure(e)
-        }
+    private suspend fun <T> write(
+        operation: OperationType,
+        collection: String = "",
+        block: suspend (DocumentReference) -> T
+    ): Result<T> = try {
+        Result.success(block(userDoc(requireUserId())))
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: FirebaseFirestoreException) {
+        handleFirestoreError(e, operation, "users/$owner/$collection")
+        Result.failure(e)
+    } catch (e: IllegalStateException) {
+        Result.failure(e)
+    } catch (e: IllegalArgumentException) {
+        Result.failure(e)
     }
 
-    /**
-     * Migrates locally saved Guest Mode records into the authenticated user's Firestore space.
-     * Preserves all Firestore schema invariants (owner-scoped userId + FieldValue.serverTimestamp()).
-     */
-    suspend fun importGuestSnapshot(snapshot: GuestDataSnapshot, googleDisplayName: String?): Result<Int> {
-        var path = "users"
-        return try {
-            val uid = requireUserId()
-            val uRef = userDoc(uid)
-            path = uRef.path
+    override suspend fun ensureUserProfileInitialized(displayName: String?): Result<Unit> =
+        write(OperationType.WRITE) { ref ->
+            db.runTransaction { transaction ->
+                if (!transaction.get(ref).exists()) {
+                    val initial = UserProfile(displayName = displayName.orEmpty())
+                    transaction.set(ref, initial.toCreateMap(ref.id))
+                    starterHabits.forEach { habit ->
+                        transaction.set(ref.collection("habits").document(), habit.toCreateMap(ref.id))
+                    }
+                }
+            }.await()
+        }
 
-            val guest = snapshot.profile
+    suspend fun importGuestSnapshot(snapshot: GuestDataSnapshot, googleDisplayName: String?): Result<GuestImport> =
+        write(OperationType.WRITE) { user ->
+            val uid = user.id
+            val guest = snapshot.profile?.normalized()
             var importedCount = db.runTransaction { transaction ->
-                val current = transaction.get(uRef)
+                val current = transaction.get(user)
                 if (!current.exists()) {
-                    val name = googleDisplayName?.trim()?.takeIf { it.isNotEmpty() } ?: guest?.displayName ?: "书院学子"
-                    transaction.set(uRef, (guest ?: UserProfile()).copy(displayName = name).toCreateMap(uid))
+                    val name = googleDisplayName?.trim()?.ifBlank { null } ?: guest?.displayName ?: "书院学子"
+                    transaction.set(user, (guest ?: UserProfile()).copy(displayName = name).toCreateMap(uid))
                     1
                 } else {
                     if (guest != null) {
                         val minutes = current.getLong("totalThinkMinutes") ?: 0L
                         val insights = current.getLong("totalEpiphanies") ?: 0L
                         if (guest.totalThinkMinutes > minutes || guest.totalEpiphanies > insights) {
-                            transaction.update(uRef, mapOf(
+                            transaction.update(user, mapOf(
                                 "totalThinkMinutes" to maxOf(minutes, guest.totalThinkMinutes.toLong()),
                                 "totalEpiphanies" to maxOf(insights, guest.totalEpiphanies.toLong()),
                                 "updatedAt" to FieldValue.serverTimestamp()
@@ -140,42 +143,40 @@ class QiFeiRepository(private val db: FirebaseFirestore) : QiFeiDataSource {
                 }
             }.await()
 
-            // 沿用本地编号，保留题目与素材的引用。中断重试时跳过已同步的记录。
-            suspend fun createMissing(collection: String, id: String, fields: Map<String, Any>) {
-                val ref = uRef.collection(collection).document(id)
-                path = ref.path
+            // 沿用游客记录的编号及历史日期。中断重试时，事务只创建云端缺少的记录。
+            val now = Timestamp.now()
+            suspend fun createMissing(
+                collection: String,
+                id: String,
+                fields: Map<String, Any>,
+                createdAt: Timestamp?,
+                updatedAt: Timestamp?
+            ) {
+                val ref = user.collection(collection).document(id)
+                val payload = fields.toMutableMap()
+                if (createdAt != null && createdAt <= now) payload["createdAt"] = createdAt
+                if (updatedAt != null && updatedAt <= now) payload["updatedAt"] = updatedAt
                 val created = db.runTransaction { transaction ->
                     val exists = transaction.get(ref).exists()
-                    if (!exists) transaction.set(ref, fields)
+                    if (!exists) transaction.set(ref, payload)
                     !exists
                 }.await()
                 if (created) importedCount++
             }
-            val cloudHabits = uRef.collection("habits").get(com.google.firebase.firestore.Source.SERVER).await().documents
-            val habitIds = snapshot.habits.associate { habit ->
-                val existing = cloudHabits.find { it.id == habit.id }
-                    ?: cloudHabits.find { it.getString("title") == habit.title }
-                if (existing == null) createMissing("habits", habit.id, habit.toCreateMap(uid))
-                habit.id to (existing?.id ?: habit.id)
-            }
-            snapshot.clues.forEach { createMissing("clues", it.id, it.toCreateMap(uid)) }
-            snapshot.sessions.forEach { createMissing("sessions", it.id, it.toCreateMap(uid)) }
-            snapshot.cards.forEach { createMissing("cards", it.id, it.toCreateMap(uid)) }
-            snapshot.ledger.forEach { createMissing("scoreLedger", it.id, it.toCreateMap(uid)) }
-            snapshot.debts.forEach { createMissing("debts", it.id, it.toCreateMap(uid)) }
+            val existing = user.collection("habits").get(Source.SERVER).await().toObjects(HabitRule::class.java)
+            val contracts = snapshot.planHabitImport(existing)
+            contracts.newHabits.forEach { createMissing("habits", it.id, it.toCreateMap(uid), it.createdAt, it.updatedAt) }
+            snapshot.clues.forEach { createMissing("clues", it.id, it.toCreateMap(uid), it.createdAt, it.updatedAt) }
+            snapshot.sessions.forEach { createMissing("sessions", it.id, it.toCreateMap(uid), it.createdAt, it.updatedAt) }
+            snapshot.cards.forEach { createMissing("cards", it.id, it.toCreateMap(uid), it.createdAt, it.updatedAt) }
+            snapshot.ledger.forEach { createMissing("scoreLedger", it.id, it.toCreateMap(uid), it.createdAt, it.updatedAt) }
+            snapshot.debts.forEach { createMissing("debts", it.id, it.toCreateMap(uid), it.createdAt, it.updatedAt) }
             snapshot.reviews.forEach {
-                val review = it.copy(habitId = habitIds[it.habitId] ?: it.habitId)
-                createMissing("reviews", it.id, review.toCreateMap(uid))
+                val review = it.copy(habitId = contracts.references[it.habitId] ?: it.habitId)
+                createMissing("reviews", it.id, review.toCreateMap(uid), it.createdAt, it.updatedAt)
             }
-
-            Result.success(importedCount)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, path)
-            Result.failure(e)
+            GuestImport(importedCount, contracts.references)
         }
-    }
 
     override fun observeProfile(): Flow<UserProfile?> = flow {
         val uid = requireUserId()
@@ -184,7 +185,7 @@ class QiFeiRepository(private val db: FirebaseFirestore) : QiFeiDataSource {
             userDoc(uid).snapshots()
                 .map { snap ->
                     if (snap.exists()) {
-                        snap.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        snap.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)?.normalized()
                     } else null
                 }
                 .catch { error -> logAndRethrowFlowError(error, uid, OperationType.GET, path) }
@@ -193,16 +194,16 @@ class QiFeiRepository(private val db: FirebaseFirestore) : QiFeiDataSource {
 
     override fun observeHabits(): Flow<List<HabitRule>> = observeSubcollection("habits", HabitRule::class.java)
     override fun observeLedger(): Flow<List<ScoreLedgerEntry>> = observeSubcollection("scoreLedger", ScoreLedgerEntry::class.java, limit = 40)
-    override fun observeSessions(): Flow<List<SocraticSession>> = observeSubcollection("sessions", SocraticSession::class.java, limit = 25)
-    override fun observeCards(): Flow<List<CrystallizationCard>> = observeSubcollection("cards", CrystallizationCard::class.java, limit = null)
-    override fun observeClues(): Flow<List<MultimodalClue>> = observeSubcollection("clues", MultimodalClue::class.java, limit = 40)
-    override fun observeDebts(): Flow<List<PhysicalDebt>> = observeSubcollection("debts", PhysicalDebt::class.java, limit = 30)
-    override fun observeReviews(): Flow<List<DelayedReviewItem>> = observeSubcollection("reviews", DelayedReviewItem::class.java, limit = null)
+    override fun observeSessions(): Flow<List<SocraticSession>> = observeSubcollection("sessions", SocraticSession::class.java)
+    override fun observeCards(): Flow<List<CrystallizationCard>> = observeSubcollection("cards", CrystallizationCard::class.java)
+    override fun observeClues(): Flow<List<MultimodalClue>> = observeSubcollection("clues", MultimodalClue::class.java)
+    override fun observeDebts(): Flow<List<PhysicalDebt>> = observeSubcollection("debts", PhysicalDebt::class.java)
+    override fun observeReviews(): Flow<List<DelayedReviewItem>> = observeSubcollection("reviews", DelayedReviewItem::class.java)
 
     private fun <T : Any> observeSubcollection(
         subcollection: String,
         clazz: Class<T>,
-        limit: Long? = 50L
+        limit: Long? = null
     ): Flow<List<T>> = flow {
         val uid = requireUserId()
         val path = "users/$uid/$subcollection"
@@ -235,47 +236,18 @@ class QiFeiRepository(private val db: FirebaseFirestore) : QiFeiDataSource {
         throw error
     }
 
-    override suspend fun updateMentorStyle(style: MentorStyle): Result<Unit> {
-        var path = "users"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid)
-            path = ref.path
-            ref.update(
-                mapOf(
-                    "mentorStyle" to style.name,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
-        }
+    override suspend fun updateMentorStyle(style: MentorStyle): Result<Unit> = write(OperationType.UPDATE) {
+        it.update("mentorStyle", style.name, "updatedAt", FieldValue.serverTimestamp()).await()
     }
 
-    override suspend fun updateDampBackgroundMode(policy: BackgroundPolicy): Result<Unit> {
-        var path = "users"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid)
-            path = ref.path
-            ref.update(
-                mapOf(
-                    "backgroundPolicy" to policy.name,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
-        }
+    override suspend fun updateDampBackgroundMode(policy: BackgroundPolicy): Result<Unit> = write(OperationType.UPDATE) {
+        it.update("backgroundPolicy", policy.name, "updatedAt", FieldValue.serverTimestamp()).await()
     }
+
+    private suspend fun CollectionReference.lastStreakDay(): Int? =
+        orderBy(FieldPath.documentId(), Query.Direction.DESCENDING)
+            .startAt("day_99999999").endAt("day_00000000").limit(1)
+            .get(Source.SERVER).await().documents.firstOrNull()?.id?.streakDay()
 
     override suspend fun applyRuleScoreChange(
         currentProfile: UserProfile,
@@ -289,328 +261,174 @@ class QiFeiRepository(private val db: FirebaseFirestore) : QiFeiDataSource {
         updateStreak: Boolean,
         succeededStreak: Boolean,
         spawnPhysicalDebtOnViolation: Boolean,
-        successfulHabit: HabitRule?
-    ): Result<Boolean> {
-        var path = "users"
-        return try {
-            val uid = requireUserId()
-            val uRef = userDoc(uid)
-            path = uRef.path
-
-            val settled = RuleScoreEngine.settleScore(
-                currentScore = currentProfile.ruleScore,
-                delta = delta,
-                punishmentThreshold = currentProfile.punishmentThreshold,
-                preferredDampBackground = currentProfile.resolvedBackgroundPolicy()
-            )
-            val isViolation = delta < 0
-            val epiphanies = currentProfile.totalEpiphanies + addedEpiphanies.coerceAtLeast(0)
-            val pet = RuleScoreEngine.updatePet(currentProfile, settled.newScore, isViolation, epiphanies)
-            val streak = if (updateStreak) {
-                RuleScoreEngine.updateStreakAndEmbers(
-                    currentStreak = currentProfile.streakDays,
-                    currentEmbers = currentProfile.emberCount,
-                    succeededToday = succeededStreak
-                )
-            } else null
-
-            val updates = mutableMapOf<String, Any>(
-                "ruleScore" to settled.newScore,
-                "themeState" to settled.themeState.name,
-                "backgroundPolicy" to settled.backgroundPolicy.name,
-                "danmakuLevel" to settled.danmakuLevel.name,
-                "petHealth" to pet.petHealth,
-                "petLevel" to pet.petLevel,
-                "petLazyStreak" to pet.petLazyStreak,
-                "petRecoveryStreak" to pet.petRecoveryStreak,
-                "petRunaway" to pet.petRunaway,
-                "petNote" to pet.petNote.take(300),
-                "totalThinkMinutes" to (currentProfile.totalThinkMinutes + addedThinkMinutes.coerceAtLeast(0)),
-                "totalEpiphanies" to epiphanies,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            if (streak != null) {
-                updates["streakDays"] = streak.streakDays
-                updates["emberCount"] = streak.emberCount
+        action: ScoreAction?
+    ): Result<Boolean> = write(OperationType.WRITE) { user ->
+        val uid = user.id
+        val ledger = user.collection("scoreLedger")
+        val today = ledgerDay()
+        val daily = ledger.document(dailyLedgerId(today))
+        val previous = if (updateStreak) ledger.lastStreakDay() else null
+        db.runTransaction { transaction ->
+            // 两台设备在同日首次记分时，第二笔事务重读当天账目，只增加分数。
+            val daysSinceLast = if (provisional || (updateStreak && transaction.get(daily).exists())) 0
+                else previous?.let { today - it } ?: 1
+            val base = checkNotNull(transaction.get(user).toObject(UserProfile::class.java)) { "书院档案尚未加载。" }
+            val now = FieldValue.serverTimestamp()
+            when (action) {
+                is HabitCheckIn -> {
+                    val ref = user.collection("habits").document(action.habitId)
+                    val field = if (delta < 0) "recentFailures" else "recentSuccesses"
+                    val count = checkNotNull(transaction.get(ref).getLong(field)) { "习惯已删除，未记账。" }
+                    transaction.update(ref, field, (count + 1).coerceAtMost(1000L), "updatedAt", now)
+                }
+                is SessionCompletion -> {
+                    val submitted = action.session
+                    val ref = user.collection("sessions").document(submitted.id)
+                    val session = transaction.get(ref)
+                    check(session.getString("state") == SocraticState.FEYNMAN_POLISH.name) { "本题已结算或尚未进入复述。" }
+                    val source = submitted.reforgeId?.let { transaction.get(user.collection("cards").document(it)) }
+                    transaction.update(ref, mapOf(
+                        "state" to SocraticState.COMPLETED.name,
+                        "feynmanDraft" to submitted.feynmanDraft.take(4000),
+                        "feynmanProbe" to submitted.feynmanProbe.take(1500),
+                        "durationMinutes" to submitted.durationMinutes.coerceIn(0, 600),
+                        "updatedAt" to now
+                    ))
+                    transaction.set(user.collection("cards").document(), action.card.toCreateMap(uid))
+                    if (source != null && source.exists()) {
+                        transaction.update(source.reference, mapOf(
+                            "unripeFruit" to false, "nextReforgeEpochMs" to 0L,
+                            "reforgedCount" to ((source.getLong("reforgedCount") ?: 0L) + 1).coerceAtMost(50L),
+                            "updatedAt" to now
+                        ))
+                    }
+                }
+                is DebtRedemption -> {
+                    val ref = user.collection("debts").document(action.debtId)
+                    check(transaction.get(ref).getString("status") == DebtStatus.PENDING.name) { "体能债已还清。" }
+                    transaction.update(ref, mapOf(
+                        "completedAmount" to action.completedAmount, "status" to DebtStatus.REDEEMED.name, "updatedAt" to now
+                    ))
+                }
+                is NewReview -> transaction.set(user.collection("reviews").document(), action.item.toCreateMap(uid))
+                is GradedReview -> {
+                    val ref = user.collection("reviews").document(action.reviewId)
+                    val previous = transaction.get(ref).getString("status")
+                    check(previous == ReviewStatus.READY.name || previous == ReviewStatus.WAITING.name) { "复查已结算。" }
+                    transaction.update(ref, mapOf(
+                        "status" to action.status.name,
+                        "userResponse" to action.userResponse.take(1500),
+                        "aiFeedback" to action.aiFeedback.take(1000),
+                        "updatedAt" to now
+                    ))
+                }
+                null -> Unit
             }
-
-            val ledgerEntry = ScoreLedgerEntry(
-                userId = uid,
-                delta = delta,
-                scoreBefore = currentProfile.ruleScore,
-                scoreAfter = settled.newScore,
-                reason = reason,
-                evidenceSummary = evidenceSummary,
-                sourceModule = sourceModule.name,
+            val (settled, destroySnap) = base.settle(
+                delta, addedThinkMinutes, addedEpiphanies, updateStreak, succeededStreak, daysSinceLast
+            )
+            transaction.update(user, settled.toCreateMap(uid) - "createdAt" - "userId")
+            val entry = ScoreLedgerEntry(
+                delta = delta, scoreBefore = base.ruleScore, scoreAfter = settled.ruleScore,
+                reason = reason, evidenceSummary = evidenceSummary, sourceModule = sourceModule.name,
                 provisional = provisional
             )
+            val entryRef = if (updateStreak && daysSinceLast > 0) daily else ledger.document()
+            transaction.set(entryRef, entry.toCreateMap(uid))
 
-            val batch = db.batch()
-            batch.update(uRef, updates)
-            val ledgerRef = uRef.collection("scoreLedger").document()
-            batch.set(ledgerRef, ledgerEntry.toCreateMap(uid))
-
-            if (successfulHabit != null) {
-                batch.update(
-                    uRef.collection("habits").document(successfulHabit.id),
-                    "recentSuccesses", successfulHabit.recentSuccesses,
-                    "updatedAt", FieldValue.serverTimestamp()
-                )
+            if (delta < 0 && spawnPhysicalDebtOnViolation) {
+                val debt = PhysicalDebt(reason = reason.take(180), dueEpochMs = System.currentTimeMillis() + 48L * 3_600_000L)
+                transaction.set(user.collection("debts").document(), debt.toCreateMap(uid))
             }
+            destroySnap
+        }.await()
+    }
 
-            if (isViolation && spawnPhysicalDebtOnViolation) {
-                val debt = PhysicalDebt(
-                    userId = uid,
-                    exerciseType = ExerciseType.SQUATS.name,
-                    baseAmount = 20,
-                    completedAmount = 0,
-                    interestPercent = 0,
-                    status = DebtStatus.PENDING.name,
-                    reason = reason.take(180),
-                    dueEpochMs = System.currentTimeMillis() + 48L * 3_600_000L
-                )
-                batch.set(uRef.collection("debts").document(), debt.toCreateMap(uid))
+    override suspend fun createHabit(habit: HabitRule): Result<String> =
+        write(OperationType.CREATE, "habits") { user ->
+            val ref = user.collection("habits").document()
+            ref.set(habit.toCreateMap(user.id)).await()
+            ref.id
+        }
+
+    override suspend fun updateHabit(habitId: String, fields: Map<String, Any>): Result<Unit> =
+        write(OperationType.UPDATE, "habits") { user ->
+            val ref = user.collection("habits").document(habitId)
+            ref.update(fields + ("updatedAt" to FieldValue.serverTimestamp())).await()
+        }
+
+    override suspend fun deleteHabit(habitId: String): Result<Unit> =
+        write(OperationType.DELETE, "habits") { user ->
+            user.collection("habits").document(habitId).delete().await()
+        }
+
+    override suspend fun createSession(session: SocraticSession): Result<String> =
+        write(OperationType.CREATE, "sessions") { user ->
+            val ref = user.collection("sessions").document()
+            ref.set(session.toCreateMap(user.id)).await()
+            ref.id
+        }
+
+    override suspend fun updateSession(sessionId: String, fields: Map<String, Any>): Result<Unit> =
+        write(OperationType.UPDATE, "sessions") { user ->
+            val ref = user.collection("sessions").document(sessionId)
+            val payload = fields + ("updatedAt" to FieldValue.serverTimestamp())
+            if ("state" in fields) {
+                val abandoning = fields["state"] == SocraticState.COMPLETED.name
+                val ledger = user.collection("scoreLedger")
+                val today = ledgerDay()
+                val previous = if (abandoning) ledger.lastStreakDay() else null
+                db.runTransaction { transaction ->
+                    val stored = checkNotNull(transaction.get(ref).toObject(SocraticSession::class.java)) { "未找到闭关记录。" }
+                    stored.checkUpdate(fields)
+                    if (abandoning) {
+                        val profile = checkNotNull(transaction.get(user).toObject(UserProfile::class.java)) { "书院档案尚未加载。" }
+                        val minutes = (fields["durationMinutes"] as? Number)?.toInt() ?: stored.durationMinutes
+                        val daily = ledger.document(dailyLedgerId(today))
+                        val daysSinceLast = if (transaction.get(daily).exists()) 0 else previous?.let { today - it } ?: 1
+                        val (settled, entry) = profile.settleAbandonment(stored, minutes, daysSinceLast)
+                        transaction.update(user, settled.toCreateMap(user.id) - "createdAt" - "userId")
+                        transaction.set(if (daysSinceLast > 0) daily else ledger.document(), entry.toCreateMap(user.id))
+                    }
+                    transaction.update(ref, payload)
+                }.await()
+            } else {
+                ref.update(payload).await()
             }
-
-            batch.commit().await()
-            Result.success(settled.shouldDestroyLocalSnap)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, path)
-            Result.failure(e)
         }
-    }
 
-    override suspend fun createHabit(habit: HabitRule): Result<String> {
-        var path = "users/habits"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("habits").document()
-            path = ref.path
-            ref.set(habit.toCreateMap(uid)).await()
-            Result.success(ref.id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, path)
-            Result.failure(e)
+    override suspend fun createCard(card: CrystallizationCard): Result<String> =
+        write(OperationType.CREATE, "cards") { user ->
+            val ref = user.collection("cards").document()
+            ref.set(card.toCreateMap(user.id)).await()
+            ref.id
         }
-    }
 
-    override suspend fun updateHabit(habitId: String, fields: Map<String, Any>): Result<Unit> {
-        var path = "users/habits/$habitId"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("habits").document(habitId)
-            path = ref.path
-            val payload = fields.toMutableMap()
-            payload["updatedAt"] = FieldValue.serverTimestamp()
-            ref.update(payload).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
+    override suspend fun createClue(clue: MultimodalClue): Result<String> =
+        write(OperationType.CREATE, "clues") { user ->
+            val ref = user.collection("clues").document()
+            ref.set(clue.toCreateMap(user.id)).await()
+            ref.id
         }
-    }
 
-    override suspend fun deleteHabit(habitId: String): Result<Unit> {
-        var path = "users/habits/$habitId"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("habits").document(habitId)
-            path = ref.path
-            ref.delete().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, path)
-            Result.failure(e)
+    override suspend fun deleteClue(clueId: String): Result<Unit> =
+        write(OperationType.DELETE, "clues") { user ->
+            user.collection("clues").document(clueId).delete().await()
         }
-    }
 
-    override suspend fun createSession(session: SocraticSession): Result<String> {
-        var path = "users/sessions"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("sessions").document()
-            path = ref.path
-            ref.set(session.toCreateMap(uid)).await()
-            Result.success(ref.id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, path)
-            Result.failure(e)
+    override suspend fun createDebt(debt: PhysicalDebt): Result<String> =
+        write(OperationType.CREATE, "debts") { user ->
+            val ref = user.collection("debts").document()
+            ref.set(debt.toCreateMap(user.id)).await()
+            ref.id
         }
-    }
 
-    override suspend fun updateSession(sessionId: String, fields: Map<String, Any>): Result<Unit> {
-        var path = "users/sessions/$sessionId"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("sessions").document(sessionId)
-            path = ref.path
-            val payload = fields.toMutableMap()
-            payload["updatedAt"] = FieldValue.serverTimestamp()
-            ref.update(payload).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
+    override suspend fun updateDebt(debtId: String, completedAmount: Int, status: DebtStatus): Result<Unit> =
+        write(OperationType.UPDATE, "debts") { user ->
+            user.collection("debts").document(debtId).update(mapOf(
+                "completedAmount" to completedAmount.coerceIn(0, 1000),
+                "status" to status.name,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )).await()
         }
-    }
-
-    override suspend fun createCard(card: CrystallizationCard): Result<String> {
-        var path = "users/cards"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("cards").document()
-            path = ref.path
-            ref.set(card.toCreateMap(uid)).await()
-            Result.success(ref.id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, path)
-            Result.failure(e)
-        }
-    }
-
-    override suspend fun updateCard(cardId: String, fields: Map<String, Any>): Result<Unit> {
-        var path = "users/cards/$cardId"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("cards").document(cardId)
-            path = ref.path
-            val payload = fields.toMutableMap()
-            payload["updatedAt"] = FieldValue.serverTimestamp()
-            ref.update(payload).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
-        }
-    }
-
-    override suspend fun createClue(clue: MultimodalClue): Result<String> {
-        var path = "users/clues"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("clues").document()
-            path = ref.path
-            ref.set(clue.toCreateMap(uid)).await()
-            Result.success(ref.id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, path)
-            Result.failure(e)
-        }
-    }
-
-    override suspend fun deleteClue(clueId: String): Result<Unit> {
-        var path = "users/clues/$clueId"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("clues").document(clueId)
-            path = ref.path
-            ref.delete().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, path)
-            Result.failure(e)
-        }
-    }
-
-    override suspend fun createDebt(debt: PhysicalDebt): Result<String> {
-        var path = "users/debts"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("debts").document()
-            path = ref.path
-            ref.set(debt.toCreateMap(uid)).await()
-            Result.success(ref.id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, path)
-            Result.failure(e)
-        }
-    }
-
-    override suspend fun updateDebt(debtId: String, completedAmount: Int, status: DebtStatus): Result<Unit> {
-        var path = "users/debts/$debtId"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("debts").document(debtId)
-            path = ref.path
-            ref.update(
-                mapOf(
-                    "completedAmount" to completedAmount.coerceIn(0, 1000),
-                    "status" to status.name,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
-        }
-    }
-
-    override suspend fun createDelayedReview(item: DelayedReviewItem): Result<String> {
-        var path = "users/reviews"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("reviews").document()
-            path = ref.path
-            ref.set(item.toCreateMap(uid)).await()
-            Result.success(ref.id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, path)
-            Result.failure(e)
-        }
-    }
-
-    override suspend fun updateDelayedReview(
-        reviewId: String,
-        status: ReviewStatus,
-        userResponse: String,
-        aiFeedback: String
-    ): Result<Unit> {
-        var path = "users/reviews/$reviewId"
-        return try {
-            val uid = requireUserId()
-            val ref = userDoc(uid).collection("reviews").document(reviewId)
-            path = ref.path
-            ref.update(
-                mapOf(
-                    "status" to status.name,
-                    "userResponse" to userResponse.take(1500),
-                    "aiFeedback" to aiFeedback.take(1000),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, path)
-            Result.failure(e)
-        }
-    }
 }

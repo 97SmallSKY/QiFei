@@ -4,6 +4,7 @@ import android.Manifest
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.util.Log
+import android.util.Size
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -11,6 +12,8 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.core.LinearEasing
@@ -96,6 +99,7 @@ import com.example.domain.RuleScoreEngine
 import com.example.ui.theme.LocalQiFeiColors
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -189,6 +193,7 @@ fun DampDarkBackgroundLayer(
 private fun FrontCameraPreview(
     modifier: Modifier = Modifier,
     capture: ImageCapture? = null,
+    onReady: () -> Unit = {},
     onError: () -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -212,7 +217,10 @@ private fun FrontCameraPreview(
                     val provider = future.get()
                     provider.bindToLifecycle(owner, CameraSelector.DEFAULT_FRONT_CAMERA, *cases)
                     bound = provider
+                    onReady()
                 } catch (_: java.util.concurrent.ExecutionException) {
+                    onError()
+                } catch (_: SecurityException) {
                     onError()
                 } catch (_: IllegalArgumentException) {
                     onError()
@@ -225,6 +233,20 @@ private fun FrontCameraPreview(
             disposed = true
             bound?.unbind(*cases)
         }
+    }
+}
+
+internal fun ImageProxy.consumeFrontSnap(): Bitmap = use { image ->
+    val original = image.toBitmap()
+    try {
+        val matrix = Matrix().apply {
+            postRotate(image.imageInfo.rotationDegrees.toFloat())
+            postScale(-1f, 1f)
+        }
+        Bitmap.createBitmap(original, 0, 0, original.width, original.height, matrix, true)
+    } finally {
+        // The mirror transform always allocates a separate output bitmap.
+        original.recycle()
     }
 }
 
@@ -420,23 +442,27 @@ fun FrontCameraSnapCaptureDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val lifecycleGranted = rememberLifecyclePermissionState {
+    val hasPermission = rememberLifecyclePermissionState {
         hasRuntimePermission(context, Manifest.permission.CAMERA)
     }
-    var launcherGranted by remember { mutableStateOf(false) }
-    val hasPermission = lifecycleGranted || launcherGranted
     var permissionDeniedOnce by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        launcherGranted = granted
-        if (!granted) permissionDeniedOnce = true
+        permissionDeniedOnce = !granted
     }
 
     val imageCapture = remember {
-        ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).build()
+        val resolution = ResolutionSelector.Builder().setResolutionStrategy(
+            ResolutionStrategy(Size(1280, 960), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
+        ).build()
+        ImageCapture.Builder()
+            .setResolutionSelector(resolution)
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .build()
     }
+    var ready by remember(hasPermission) { mutableStateOf(false) }
     var captureError by remember { mutableStateOf<String?>(null) }
     var capturing by remember { mutableStateOf(false) }
     var disposed by remember { mutableStateOf(false) }
@@ -479,7 +505,7 @@ fun FrontCameraSnapCaptureDialog(
                             .height(220.dp)
                             .clip(RoundedCornerShape(12.dp))
                     ) {
-                        FrontCameraPreview(Modifier.fillMaxSize(), imageCapture) {
+                        FrontCameraPreview(Modifier.fillMaxSize(), imageCapture, onReady = { ready = true }) {
                             captureError = "前置摄像头不可用，请检查权限或稍后再试。"
                         }
                     }
@@ -498,44 +524,41 @@ fun FrontCameraSnapCaptureDialog(
                 Button(
                     onClick = {
                         capturing = true
+                        captureError = null
+                        val main = ContextCompat.getMainExecutor(context)
                         imageCapture.takePicture(
-                            ContextCompat.getMainExecutor(context),
+                            Dispatchers.Default.asExecutor(),
                             object : ImageCapture.OnImageCapturedCallback() {
                                 override fun onCaptureSuccess(image: ImageProxy) {
-                                    try {
-                                        if (disposed) return
-                                        val rawBmp = image.toBitmap()
-                                        val rotation = image.imageInfo.rotationDegrees.toFloat()
-                                        val matrix = Matrix().apply {
-                                            if (rotation != 0f) postRotate(rotation)
-                                            // Mirror horizontally so front selfie matches natural preview
-                                            postScale(-1f, 1f)
-                                        }
-                                        val oriented = Bitmap.createBitmap(
-                                            rawBmp, 0, 0, rawBmp.width, rawBmp.height, matrix, true
-                                        )
-                                        if (oriented !== rawBmp) rawBmp.recycle()
-                                        onCaptured(oriented)
+                                    val oriented = try {
+                                        image.consumeFrontSnap()
                                     } catch (e: RuntimeException) {
                                         Log.e("FrontCameraSnap", "Bitmap convert failed", e)
-                                        captureError = "定格转换失败"
-                                    } finally {
-                                        image.close()
+                                        null
+                                    }
+                                    main.execute {
                                         capturing = false
+                                        when {
+                                            disposed -> oriented?.recycle()
+                                            oriented == null -> captureError = "定格转换失败，请重新抓拍。"
+                                            else -> onCaptured(oriented)
+                                        }
                                     }
                                 }
 
                                 override fun onError(exception: ImageCaptureException) {
-                                    capturing = false
-                                    captureError = "抓拍失败：${exception.localizedMessage}"
+                                    main.execute {
+                                        capturing = false
+                                        captureError = "抓拍失败：${exception.localizedMessage}"
+                                    }
                                 }
                             }
                         )
                     },
-                    enabled = !capturing,
+                    enabled = ready && !capturing,
                     modifier = Modifier.heightIn(min = 48.dp)
                 ) {
-                    Text("定格存入本地沙盒")
+                    Text(if (capturing) "正在处理定格…" else "定格存入本地沙盒")
                 }
             }
         },

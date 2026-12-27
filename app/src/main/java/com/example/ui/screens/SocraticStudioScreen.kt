@@ -1,10 +1,6 @@
 package com.example.ui.screens
 
-import android.Manifest
-import android.content.pm.PackageManager
 import android.os.SystemClock
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -37,6 +33,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
@@ -83,9 +80,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
@@ -93,12 +92,10 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.example.R
-import com.example.data.VoiceRecorderHelper
 import com.example.domain.CrystallizationCard
 import com.example.domain.DelayedReviewItem
 import com.example.domain.DifficultyTrack
@@ -112,8 +109,7 @@ import com.example.domain.SocraticStateEngine
 import com.example.domain.ThemeState
 import com.example.domain.UserProfile
 import com.example.domain.reforgeId
-import com.example.ui.components.PermissionRationaleAndSettingsDialog
-import com.example.ui.components.openAppPermissionSettings
+import com.example.ui.components.rememberVoiceCapture
 import com.example.ui.theme.EmberGlow
 import com.example.ui.theme.LocalQiFeiColors
 import com.example.ui.theme.PineInkPrimary
@@ -147,7 +143,8 @@ fun SocraticStudioScreen(
     reviews: List<DelayedReviewItem> = emptyList(),
     onLaunchReforge: (CrystallizationCard) -> Unit = {},
     onOpenReview: (DelayedReviewItem) -> Unit = {},
-    onAbandonSession: ((SocraticSession, Int) -> Unit)? = null
+    onAbandonSession: ((SocraticSession, Int) -> Unit)? = null,
+    onResumeAssessment: (SocraticSession) -> Unit = {}
 ) {
     val waiting = remember(reviews) {
         reviews.filter { it.status == ReviewStatus.READY.name || it.status == ReviewStatus.WAITING.name }
@@ -174,11 +171,17 @@ fun SocraticStudioScreen(
     var previousIds by rememberSaveable { mutableStateOf(openIds) }
     var selectedId by rememberSaveable { mutableStateOf(openIds.firstOrNull()) }
     val newSession = unfinished.firstOrNull { it.id !in previousIds }
-    val activeSession = when {
+    val selectedSession = when {
         newSession != null -> newSession
         selectedId == null -> null
         else -> unfinished.firstOrNull { it.id == selectedId } ?: unfinished.firstOrNull()
     }
+    val linkedClue = selectedSession?.let { selected -> clues.firstOrNull { it.id == selected.linkedClueId } }
+    // 旧版线索题可能超过闭关标题的 200 字上限。用户未改题时，页面和模型都使用原问题。
+    val question = linkedClue?.questionPrompt
+    val activeSession = if (question != null && question.length > 200 &&
+        selectedSession.promptTitle == question.take(200)
+    ) selectedSession.copy(promptTitle = question) else selectedSession
     LaunchedEffect(openIds) {
         (previousIds - openIds).forEach { workspaces.removeState(it) }
         if (newSession != null) workspaces.removeState("new_challenge")
@@ -188,9 +191,6 @@ fun SocraticStudioScreen(
     val qiFeiColors = LocalQiFeiColors.current
     val isDamp = profile?.resolvedThemeState() == ThemeState.DAMP_DARK
 
-    var showPlankL3Dialog by remember(activeSession?.id) { mutableStateOf(false) }
-    var pendingHintDraft by remember { mutableStateOf("") }
-    var pendingHintStuck by remember { mutableStateOf("") }
     var hintSessionId by rememberSaveable { mutableStateOf<String?>(null) }
 
     val hintSession = unfinished.firstOrNull { it.id == (hintSessionId ?: activeSession?.id) }
@@ -198,7 +198,7 @@ fun SocraticStudioScreen(
         AlertDialog(
             onDismissRequest = onDismissCircuitBreaker,
             title = { Text("熔断安抚与防崩建议") },
-            text = { Text("「${hintSession.promptTitle}」\n$circuitBreakerDialog") },
+            text = { Text("「${hintSession.promptTitle}」\n$circuitBreakerDialog", Modifier.verticalScroll(rememberScrollState())) },
             confirmButton = {
                 Button(onClick = { onDowngradeBaseline(hintSession) }) {
                     Text("平滑降级保底轨")
@@ -209,21 +209,6 @@ fun SocraticStudioScreen(
                     Text("暂歇一下再继续")
                 }
             }
-        )
-    }
-
-    if (showPlankL3Dialog && activeSession != null) {
-        val linkedClue = clues.firstOrNull { it.id == activeSession.linkedClueId }
-        PlankOverdraftL3Dialog(
-            onCompletedPlank = {
-                showPlankL3Dialog = false
-                onRequestHint(activeSession, pendingHintDraft, pendingHintStuck, linkedClue, true)
-            },
-            onUnlockWithoutPlank = {
-                showPlankL3Dialog = false
-                onRequestHint(activeSession, pendingHintDraft, pendingHintStuck, linkedClue, false)
-            },
-            onDismiss = { showPlankL3Dialog = false }
         )
     }
 
@@ -303,7 +288,8 @@ fun SocraticStudioScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(busyMessage.ifBlank { "苏格拉底引擎推演中…" }, style = MaterialTheme.typography.labelLarge)
+                        Text(busyMessage.ifBlank { "苏格拉底引擎推演中…" }, style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     }
                 }
@@ -322,7 +308,6 @@ fun SocraticStudioScreen(
                 }
             }
         } else {
-            val linkedClue = clues.firstOrNull { it.id == activeSession.linkedClueId }
             item(key = "workspace_${activeSession.id}") {
                 workspaces.SaveableStateProvider(activeSession.id) {
                     ActiveSocraticWorkspace(
@@ -331,17 +316,11 @@ fun SocraticStudioScreen(
                         aiBusy = aiBusy,
                         onSaveDraft = onSaveDraft,
                         onSaveFeynmanDraft = onSaveFeynmanDraft,
-                        onRequestHint = { draft, stuck ->
+                        onRequestHint = { draft, stuck, plank ->
                             hintSessionId = activeSession.id
-                            val nextState = SocraticStateEngine.nextHintState(activeSession.resolvedState())
-                            if (nextState == SocraticState.HINT_L3) {
-                                pendingHintDraft = draft
-                                pendingHintStuck = stuck
-                                showPlankL3Dialog = true
-                            } else {
-                                onRequestHint(activeSession, draft, stuck, linkedClue, false)
-                            }
+                            onRequestHint(activeSession, draft, stuck, linkedClue, plank)
                         },
+                        onResumeAssessment = onResumeAssessment,
                         onEnterFeynman = { draft, stuck -> onEnterFeynman(activeSession, draft, stuck) },
                         onAbandonSession = onAbandonSession,
                         onSubmitFeynman = { feynmanText, audioBytes, seconds ->
@@ -377,7 +356,7 @@ fun SocraticStudioScreen(
                             modifier = Modifier.size(20.dp)
                         )
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(done.promptTitle, style = MaterialTheme.typography.titleSmall, maxLines = 1)
+                            Text(done.promptTitle, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             Text(
                                 "${done.domain} · ${done.durationMinutes} 分钟" + if (done.unripeFruit) " · 未熟之果" else " · 独立通关",
                                 style = MaterialTheme.typography.bodySmall,
@@ -410,16 +389,16 @@ private fun ScholarHeaderCard(
     ) {
         Column {
             if (!isDamp) {
-                Box(modifier = Modifier.fillMaxWidth().height(112.dp)) {
+                Box(modifier = Modifier.fillMaxWidth().heightIn(min = 112.dp), contentAlignment = Alignment.CenterStart) {
                     Image(
                         painter = painterResource(id = R.drawable.img_scholar_hearth_1797652145990),
-                        contentDescription = "书院书案",
+                        contentDescription = null,
                         contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
+                        modifier = Modifier.matchParentSize()
                     )
                     Box(
                         modifier = Modifier
-                            .fillMaxSize()
+                            .matchParentSize()
                             .background(
                                 Brush.horizontalGradient(
                                     listOf(
@@ -430,11 +409,12 @@ private fun ScholarHeaderCard(
                                 )
                             )
                     )
-                    Row(
-                        modifier = Modifier.fillMaxSize().padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        itemVerticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column {
                             Text("规则分", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Row(verticalAlignment = Alignment.Bottom) {
                                 Text(
@@ -534,7 +514,7 @@ private fun NewChallengeComposer(
                     shape = MaterialTheme.shapes.small,
                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
                     onClick = {
-                        promptTitle = latestTeaser
+                        promptTitle = latestTeaser.take(200)
                         selectedClueId = ""
                     },
                     modifier = Modifier.fillMaxWidth().testTag("use_tomorrow_teaser_card")
@@ -581,6 +561,7 @@ private fun NewChallengeComposer(
                 value = promptTitle,
                 onValueChange = { promptTitle = it.take(200) },
                 label = { Text("今日要独立攻克的具体问题") },
+                supportingText = { Text("题目最多 200 字，已输入 ${promptTitle.length} 字。") },
                 placeholder = { Text("写下你的问题，或点选一道示范题再修改。") },
                 minLines = 2,
                 modifier = Modifier.fillMaxWidth().testTag("challenge_prompt_input")
@@ -610,10 +591,11 @@ private fun NewChallengeComposer(
                             onClick = {
                                 selectedClueId = if (selectedClueId == clue.id) "" else clue.id
                                 if (selectedClueId.isNotEmpty()) {
-                                    promptTitle = clue.questionPrompt
+                                    promptTitle = clue.questionPrompt.take(200)
                                 }
                             },
-                            label = { Text(clue.title.take(14)) }
+                            label = { Text(clue.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            modifier = Modifier.widthIn(max = 200.dp)
                         )
                     }
                 }
@@ -640,12 +622,12 @@ private fun ActiveSocraticWorkspace(
     aiBusy: Boolean,
     onSaveDraft: (SocraticSession, String, String) -> Unit,
     onSaveFeynmanDraft: (SocraticSession, String) -> Unit,
-    onRequestHint: (String, String) -> Unit,
+    onRequestHint: (String, String, Boolean) -> Unit,
+    onResumeAssessment: (SocraticSession) -> Unit,
     onEnterFeynman: (String, String) -> Unit,
     onAbandonSession: ((SocraticSession, Int) -> Unit)?,
     onSubmitFeynman: (String, ByteArray?, Int) -> Unit
 ) {
-    val context = LocalContext.current
     val qiFeiColors = LocalQiFeiColors.current
     val state = session.resolvedState()
     val step = when (state) {
@@ -697,50 +679,23 @@ private fun ActiveSocraticWorkspace(
     }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { savePendingDrafts() }
 
-    val voiceRecorder = remember { VoiceRecorderHelper(context) }
-    var isRecording by remember { mutableStateOf(false) }
-    var recordedBytes by remember { mutableStateOf<ByteArray?>(null) }
-
-    var showMicDeniedDialog by remember { mutableStateOf(false) }
-    var confirmAbandon by remember(session.id) { mutableStateOf(false) }
-
-    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
-        if (isRecording) {
-            voiceRecorder.stopAndDiscard()
-            isRecording = false
-        }
-    }
     DisposableEffect(session.id) {
-        onDispose {
-            savePendingDrafts()
-            voiceRecorder.stopAndDiscard()
-        }
+        onDispose { savePendingDrafts() }
     }
 
-    val micPermLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
-            if (voiceRecorder.startRecording()) {
-                isRecording = true
-            }
-        } else {
-            showMicDeniedDialog = true
-        }
-    }
-
-    if (showMicDeniedDialog) {
-        PermissionRationaleAndSettingsDialog(
-            title = "需要麦克风权限以开启语音口述",
-            purposeExplanation = "麦克风仅用于在你点击「语音口述」时录制费曼复述音频，帮助捕捉表述中的含糊或跳跃；你也可以直接用文字输入，完全不受影响。",
-            settingsHint = "如果系统未弹出授权提示（连续拒绝后会被系统屏蔽），请点击下方前往系统「应用权限」手动开启「麦克风」。",
-            showRetryRequest = true,
-            onRetryRequest = { micPermLauncher.launch(Manifest.permission.RECORD_AUDIO) },
-            onOpenSettings = { openAppPermissionSettings(context) },
-            onDismiss = { showMicDeniedDialog = false }
+    var showPlank by rememberSaveable(session.id) { mutableStateOf(false) }
+    if (showPlank && state == SocraticState.HINT_L2) {
+        PlankOverdraftL3Dialog(
+            reforgeDays = if (session.reforgeId == null) 3 else 7,
+            onRequest = { plank ->
+                showPlank = false
+                onRequestHint(draftText, stuckPoint, plank)
+            },
+            onDismiss = { showPlank = false }
         )
     }
 
+    var confirmAbandon by remember(session.id) { mutableStateOf(false) }
     if (confirmAbandon && onAbandonSession != null) {
         AlertDialog(
             onDismissRequest = { confirmAbandon = false },
@@ -797,7 +752,15 @@ private fun ActiveSocraticWorkspace(
             }
 
             SocraticSteps(step, assessing = state == SocraticState.ASSESSING_EFFORT)
-            Text(session.promptTitle, style = MaterialTheme.typography.titleLarge)
+            Text(session.promptTitle, style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
+            if (state == SocraticState.ASSESSING_EFFORT && !aiBusy) {
+                OutlinedButton(
+                    onClick = { onResumeAssessment(session) },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("resume_assessment_button")
+                ) {
+                    Text("评估已中断？恢复上次进度")
+                }
+            }
             if (session.reforgeId != null) {
                 Text("请换一个条件或举一个反例，脱离原提示独立推演。", style = MaterialTheme.typography.bodyMedium)
             }
@@ -837,6 +800,7 @@ private fun ActiveSocraticWorkspace(
                 val effort = remember(draftText, stuckPoint, session.track) {
                     SocraticStateEngine.effortDraftProgress(draftText, stuckPoint, session.resolvedTrack())
                 }
+                val enoughDraft = draftText.trim().length >= 8
                 OutlinedTextField(
                     value = draftText,
                     onValueChange = {
@@ -861,6 +825,7 @@ private fun ActiveSocraticWorkspace(
                     )
                     Text(
                         text = when {
+                            effort.ready && !enoughDraft -> "草稿和卡点合计已达标。复述前，请在草稿板写满 8 字。"
                             effort.ready -> "已达到字数要求，启发前还会校验推演过程。"
                             effort.currentChars < effort.minChars -> "还差 ${effort.minChars - effort.currentChars} 字"
                             else -> "请补充尝试过的一步，或写出具体疑问。"
@@ -908,7 +873,10 @@ private fun ActiveSocraticWorkspace(
                             else -> "解锁 L3 留白"
                         }
                         OutlinedButton(
-                            onClick = { onRequestHint(draftText, stuckPoint) },
+                            onClick = {
+                                if (state == SocraticState.HINT_L2) showPlank = true
+                                else onRequestHint(draftText, stuckPoint, false)
+                            },
                             enabled = !aiBusy && effort.ready,
                             contentPadding = PaddingValues(8.dp),
                             modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("request_hint_button")
@@ -924,7 +892,8 @@ private fun ActiveSocraticWorkspace(
                             savePendingDrafts()
                             onEnterFeynman(draftText, stuckPoint)
                         },
-                        enabled = !aiBusy && state != SocraticState.ASSESSING_EFFORT,
+                        enabled = !aiBusy && state != SocraticState.ASSESSING_EFFORT &&
+                            effort.ready && enoughDraft,
                         contentPadding = PaddingValues(8.dp),
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("enter_feynman_button")
                     ) {
@@ -956,42 +925,33 @@ private fun ActiveSocraticWorkspace(
                 OutlinedTextField(
                     value = feynmanText,
                     onValueChange = {
-                        feynmanText = it
+                        feynmanText = it.take(4000)
                         feynmanChanged = true
                     },
                     label = { Text("用你自己的话完整复述收获") },
+                    supportingText = { Text("输入 10 至 4000 字，或录音后提交。") },
                     minLines = 4,
                     modifier = Modifier.fillMaxWidth().testTag("feynman_input")
                 )
 
+                val voice = rememberVoiceCapture()
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(
-                        onClick = {
-                            if (isRecording) {
-                                recordedBytes = voiceRecorder.stopAndReadBytes()
-                                isRecording = false
-                            } else {
-                                val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                                if (granted) {
-                                    if (voiceRecorder.startRecording()) isRecording = true
-                                } else {
-                                    micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                }
-                            }
-                        },
+                        onClick = voice.toggle,
+                        enabled = !aiBusy || voice.recording,
                         contentPadding = PaddingValues(8.dp),
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("feynman_voice_button")
                     ) {
                         Icon(
-                            if (isRecording) Icons.Filled.Stop else Icons.Filled.Mic,
-                            contentDescription = "语音复述",
+                            if (voice.recording) Icons.Filled.Stop else Icons.Filled.Mic,
+                            contentDescription = null,
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
                             when {
-                                isRecording -> "停止录音"
-                                recordedBytes != null -> "已录语音 ✓"
+                                voice.recording -> "停止录音"
+                                voice.bytes != null -> "已录语音 ✓"
                                 else -> "语音口述"
                             }
                         )
@@ -1000,9 +960,9 @@ private fun ActiveSocraticWorkspace(
                     Button(
                         onClick = {
                             savePendingDrafts()
-                            onSubmitFeynman(feynmanText, recordedBytes, (elapsedMillis() / 1000).toInt())
+                            onSubmitFeynman(feynmanText, voice.bytes, (elapsedMillis() / 1000).toInt())
                         },
-                        enabled = !aiBusy,
+                        enabled = !aiBusy && !voice.recording && (feynmanText.trim().length >= 10 || voice.bytes != null),
                         contentPadding = PaddingValues(8.dp),
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("submit_feynman_button")
                     ) {
@@ -1112,12 +1072,13 @@ private fun HintRevealCard(title: String, body: String, highlightBlanks: Boolean
 
 @Composable
 private fun PlankOverdraftL3Dialog(
-    onCompletedPlank: () -> Unit,
-    onUnlockWithoutPlank: () -> Unit,
+    reforgeDays: Int,
+    onRequest: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     var running by remember { mutableStateOf(false) }
-    var remainingSeconds by remember { mutableIntStateOf(20) }
+    var remainingSeconds by rememberSaveable { mutableIntStateOf(20) }
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { running = false }
 
     LaunchedEffect(running) {
         while (running && remainingSeconds > 0) {
@@ -1126,7 +1087,7 @@ private fun PlankOverdraftL3Dialog(
         }
         if (running && remainingSeconds == 0) {
             running = false
-            onCompletedPlank()
+            onRequest(true)
         }
     }
 
@@ -1135,9 +1096,9 @@ private fun PlankOverdraftL3Dialog(
         icon = { Icon(Icons.Filled.FitnessCenter, contentDescription = null) },
         title = { Text("L3 留白骨架 · 透支密钥") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "动用 L3 留白骨架会将本题记为「未熟之果」（3 天后变式重炼）。你也可以先完成 20 秒平板支撑作为体能透支密钥！",
+                    text = "获得 L3 提示后，本题会记为「未熟之果」，$reforgeDays 天后变式重炼。你也可以先做 20 秒平板支撑。",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Surface(
@@ -1166,11 +1127,11 @@ private fun PlankOverdraftL3Dialog(
                 onClick = { running = !running },
                 modifier = Modifier.testTag("plank_overdraft_start_button")
             ) {
-                Text(if (running) "暂停计时" else "开始 20 秒平板支撑")
+                Text(if (running) "暂停计时" else if (remainingSeconds < 20) "继续计时" else "开始 20 秒平板支撑")
             }
         },
         dismissButton = {
-            TextButton(onClick = onUnlockWithoutPlank) {
+            TextButton(onClick = { onRequest(false) }) {
                 Text("记为未熟之果并申请 L3")
             }
         }

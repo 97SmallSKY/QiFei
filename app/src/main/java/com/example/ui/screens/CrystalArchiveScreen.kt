@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
@@ -55,6 +56,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -172,10 +174,13 @@ fun CrystalArchiveScreen(
                             label = { Text(name ?: "全部领域") }, modifier = Modifier.heightIn(min = 48.dp))
                     }
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("archive_unripe")
+                        .toggleable(onlyUnripe, role = Role.Switch) { onlyUnripe = it },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Text("仅看未熟之果", Modifier.weight(1f))
-                    Switch(checked = onlyUnripe, onCheckedChange = { onlyUnripe = it },
-                        modifier = Modifier.testTag("archive_unripe").semantics { contentDescription = "仅看未熟之果" })
+                    Switch(checked = onlyUnripe, onCheckedChange = null)
                 }
                 if (cards.isNotEmpty()) MarkdownActions("整馆", "all") {
                     CrystalArchiveEngine.exportArchiveMarkdown(cards)
@@ -212,7 +217,11 @@ fun CrystalArchiveScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            itemVerticalAlignment = Alignment.CenterVertically
+                        ) {
                             Surface(
                                 color = MaterialTheme.colorScheme.primaryContainer,
                                 shape = RoundedCornerShape(6.dp)
@@ -224,7 +233,6 @@ fun CrystalArchiveScreen(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                 )
                             }
-                            Spacer(Modifier.weight(1f))
                             if (card.reforgedCount > 0) {
                                 Text("已重炼 ${card.reforgedCount} 次", style = MaterialTheme.typography.labelSmall, color = qiFeiColors.jadePositive)
                             }

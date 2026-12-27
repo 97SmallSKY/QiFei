@@ -42,6 +42,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -64,6 +65,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.credentials.CredentialManager
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -143,6 +147,21 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+// 旋转保留当前账号的任务；切换账号或退出时立即取消旧任务，避免游客文件被重新写回。
+internal class SessionStore : ViewModel(), ViewModelStoreOwner {
+    override val viewModelStore = ViewModelStore()
+    private var currentKey: String? = null
+
+    fun select(key: String?) {
+        if (key != currentKey) {
+            viewModelStore.clear()
+            currentKey = key
+        }
+    }
+
+    override fun onCleared() = viewModelStore.clear()
+}
+
 @Composable
 private fun QiFeiRoot(sharedText: String?, consumeShare: () -> Unit) {
     val context = LocalContext.current
@@ -163,16 +182,20 @@ private fun QiFeiRoot(sharedText: String?, consumeShare: () -> Unit) {
     }
 
     val user = currentUser
+    val sessions = viewModel<SessionStore>()
+    if (user != null || isGuestMode != null) {
+        sessions.select(user?.uid ?: "guest_local".takeIf { isGuestMode == true })
+    }
     when {
         user != null -> {
             key(user.uid) {
                 QiFeiAuthenticatedShell(
                     sharedText = sharedText,
                     consumeShare = consumeShare,
-                    sessionKey = user.uid,
+                    sessionStore = sessions,
+                    ownerId = user.uid,
                     displayName = user.displayName,
                     userEmail = user.email,
-                    isGuestMode = false,
                     onGoogleAuthSuccess = { currentUser = Firebase.auth.currentUser },
                     onExitSession = { currentUser = Firebase.auth.currentUser }
                 )
@@ -194,10 +217,10 @@ private fun QiFeiRoot(sharedText: String?, consumeShare: () -> Unit) {
                 QiFeiAuthenticatedShell(
                     sharedText = sharedText,
                     consumeShare = consumeShare,
-                    sessionKey = "guest_local",
+                    sessionStore = sessions,
+                    ownerId = null,
                     displayName = "游客学子",
                     userEmail = null,
-                    isGuestMode = true,
                     onGoogleAuthSuccess = {
                         currentUser = Firebase.auth.currentUser
                         scope.launch { privacySandbox.setGuestMode(false) }
@@ -228,10 +251,10 @@ private fun QiFeiRoot(sharedText: String?, consumeShare: () -> Unit) {
 private fun QiFeiAuthenticatedShell(
     sharedText: String?,
     consumeShare: () -> Unit,
-    sessionKey: String,
+    sessionStore: SessionStore,
+    ownerId: String?,
     displayName: String?,
     userEmail: String?,
-    isGuestMode: Boolean,
     onGoogleAuthSuccess: () -> Unit,
     onExitSession: () -> Unit
 ) {
@@ -239,12 +262,17 @@ private fun QiFeiAuthenticatedShell(
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
 
+    val isGuestMode = ownerId == null
+    val exitAccount: () -> Unit = {
+        if (isGuestMode) onExitSession()
+        else signOut(credentialManager, scope, onSignOutComplete = onExitSession)
+    }
     val vm: QiFeiViewModel = viewModel(
-        key = sessionKey,
+        viewModelStoreOwner = sessionStore,
         factory = QiFeiViewModel.factory(
             appContext = context.applicationContext,
             displayName = displayName,
-            isGuestMode = isGuestMode
+            ownerId = ownerId
         )
     )
 
@@ -445,7 +473,23 @@ private fun QiFeiAuthenticatedShell(
                                 }
 
                                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                                    tabState.SaveableStateProvider(selectedTab) {
+                                    val pageState = when (selectedTab) {
+                                        0 -> sessionsState
+                                        1 -> cluesState
+                                        2 -> habitsState
+                                        else -> cardsState
+                                    }
+                                    // 空列表会让闭关页把恢复中的题目当成已关闭，过早丢弃草稿。
+                                    if (pageState is DataState.Loading) {
+                                        CircularProgressIndicator(Modifier.align(Alignment.Center))
+                                    } else if (pageState is DataState.Error) {
+                                        Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState())) {
+                                            Text(pageState.message, color = MaterialTheme.colorScheme.error)
+                                            TextButton(onClick = exitAccount) {
+                                                Text(if (isGuestMode) "退出游客模式" else "退出登录")
+                                            }
+                                        }
+                                    } else tabState.SaveableStateProvider(selectedTab) {
                                         when (selectedTab) {
                                             0 -> SocraticStudioScreen(
                                                 reviews = reviews,
@@ -471,7 +515,8 @@ private fun QiFeiAuthenticatedShell(
                                                 onEnterFeynman = vm::enterFeynmanPolish,
                                                 onSubmitFeynman = vm::submitFeynmanArticulation,
                                                 onSubmitFeynmanWithFocus = vm::submitFeynmanArticulation,
-                                                onAbandonSession = vm::abandonSocraticSession
+                                                onAbandonSession = vm::abandonSocraticSession,
+                                                onResumeAssessment = vm::resumeAssessment
                                             )
 
                                             1 -> MultimodalVaultScreen(
@@ -542,13 +587,7 @@ private fun QiFeiAuthenticatedShell(
                                                     vm.startSocraticSession(domain, teaser, DifficultyTrack.REGULAR)
                                                     selectedTab = 0
                                                 },
-                                                onSignOut = {
-                                                    if (isGuestMode) {
-                                                        onExitSession()
-                                                    } else {
-                                                        signOut(credentialManager, scope, onSignOutComplete = onExitSession)
-                                                    }
-                                                }
+                                                onSignOut = exitAccount
                                             )
                                         }
                                     }

@@ -114,9 +114,9 @@ object RuleScoreEngine {
             val lazy = profile.petLazyStreak + 1
             val runaway = profile.petRunaway || lazy >= 3
             val note = when {
-                runaway && !profile.petRunaway -> "「纸条」连续偷懒 3 次，墨灵收拾灯笼离家出走了。连续达标 2 次方可找回。"
-                runaway -> "墨灵还在外面。再连续达标 2 次，灯光就能引墨灵回家。"
-                lazy == 2 -> "墨灵饿得蜷缩在墨砚旁，再偷懒一次它就要出走了！"
+                runaway && !profile.petRunaway -> "「纸条」连续偷懒 3 天，墨灵收拾灯笼离家出走了。连续达标 2 天方可找回。"
+                runaway -> "墨灵还在外面。再连续达标 2 天，灯光就能引墨灵回家。"
+                lazy == 2 -> "墨灵饿得蜷缩在墨砚旁，明天再偷懒，墨灵就要出走了！"
                 else -> "墨灵有些沮丧，火光微弱，快通过思考或还债安抚它。"
             }
             PetUpdateSnapshot(
@@ -137,7 +137,7 @@ object RuleScoreEngine {
                     petLazyStreak = 0,
                     petRecoveryStreak = if (recovered) 0 else rec,
                     petRunaway = !recovered,
-                    petNote = if (recovered) "墨灵嗅着新点亮的烛火回来了！正欢喜地摇着尾巴。" else "寻回进度 $rec/2：再达标 1 次，墨灵就会回到书案旁。"
+                    petNote = if (recovered) "墨灵嗅着新点亮的烛火回来了！正欢喜地摇着尾巴。" else "寻回进度 $rec/2：明天继续达标，墨灵就会回到书案旁。"
                 )
             } else {
                 // 每级消耗一组顿悟。后续守约加分不能反复使用同一组顿悟升级。
@@ -159,27 +159,31 @@ object RuleScoreEngine {
     fun updateStreakAndEmbers(
         currentStreak: Int,
         currentEmbers: Int,
-        succeededToday: Boolean
+        succeededToday: Boolean,
+        missedDays: Int = 0
     ): StreakUpdateSnapshot {
+        val protectedDays = minOf(missedDays, currentEmbers)
+        val remaining = currentEmbers - protectedDays
+        val streak = if (missedDays > protectedDays) 0 else currentStreak
         return if (succeededToday) {
-            val nextStreak = currentStreak + 1
+            val nextStreak = streak + 1
             val earnedEmber = if (nextStreak > 0 && nextStreak % 5 == 0) 1 else 0
             StreakUpdateSnapshot(
                 streakDays = nextStreak,
-                emberCount = currentEmbers + earnedEmber,
-                emberConsumed = false
+                emberCount = remaining + earnedEmber,
+                emberConsumed = protectedDays > 0
             )
-        } else if (currentEmbers > 0) {
+        } else if (remaining > 0) {
             StreakUpdateSnapshot(
-                streakDays = currentStreak,
-                emberCount = currentEmbers - 1,
+                streakDays = streak,
+                emberCount = remaining - 1,
                 emberConsumed = true
             )
         } else {
             StreakUpdateSnapshot(
                 streakDays = 0,
                 emberCount = 0,
-                emberConsumed = false
+                emberConsumed = protectedDays > 0
             )
         }
     }
