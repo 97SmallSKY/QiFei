@@ -6,6 +6,8 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.ai.AiProviderStore
+import com.example.ai.AiProviderType
 import com.example.data.DampAmbientAudioPlayer
 import com.example.data.DebtRedemption
 import com.example.data.EarlySleepAuditReport
@@ -113,7 +115,8 @@ class QiFeiViewModel(
     private val appContext: Context,
     private val displayName: String?,
     private val repository: QiFeiDataSource = QiFeiRepository(appContext),
-    private val aiService: SocraticAiService = SocraticAiService(),
+    val aiStore: AiProviderStore = AiProviderStore(appContext, (repository as? QiFeiRepository)?.owner ?: "guest_local"),
+    internal val aiService: SocraticAiService = SocraticAiService(aiStore),
     val privacySandbox: LocalPrivacySandbox = LocalPrivacySandbox(appContext)
 ) : ViewModel() {
 
@@ -158,6 +161,15 @@ class QiFeiViewModel(
         repository.observeReviews().asUiState("加载延迟复查队列失败")
 
     init {
+        viewModelScope.launch {
+            try {
+                aiStore.load()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IllegalStateException) {
+                postError(e.message.orEmpty())
+            }
+        }
         viewModelScope.launch {
             if (repository is QiFeiRepository && repository.owner != null) {
                 // 旧版本的定格照没有账号标记，不能让登录后的账号看到游客照片。
@@ -270,8 +282,9 @@ class QiFeiViewModel(
             if (feedback.value.aiBusy) return@launch
             _feedback.update { it.copy(aiBusy = true, busyMessage = message) }
             try {
-                // 网页读取最多 25 秒，两次模型调用共 60 秒，预留 10 秒等待写入确认。
-                withTimeout(95_000L) { action() }
+                // 用户切到浏览器后，等待粘贴不占用网络请求的超时时间。
+                if (aiStore.active.value.type == AiProviderType.WEB_BRIDGE) action()
+                else withTimeout(95_000L) { action() }
             } catch (e: TimeoutCancellationException) {
                 currentCoroutineContext().ensureActive()
                 postError("请求超时，请联网核对当前进度后再试。")
@@ -294,6 +307,10 @@ class QiFeiViewModel(
             }
         }
     }
+
+    // 网页任务没有人工等待时限。回填之后的写入仍须在有限时间内获得确认。
+    private suspend fun <T> saveAiResult(write: suspend () -> T): T =
+        if (aiStore.active.value.type == AiProviderType.WEB_BRIDGE) withTimeout(15_000L) { write() } else write()
 
     fun toggleDripSoundMuted() {
         viewModelScope.launch {
@@ -622,13 +639,15 @@ class QiFeiViewModel(
                 audioBytes = audioBytes
             )
             if (!res.clearEnough) {
-                repository.updateSession(
-                    session.id,
-                    mapOf(
-                        "feynmanDraft" to feynmanText.take(4000),
-                        "feynmanProbe" to res.probeQuestion.take(1500)
+                saveAiResult {
+                    repository.updateSession(
+                        session.id,
+                        mapOf(
+                            "feynmanDraft" to feynmanText.take(4000),
+                            "feynmanProbe" to res.probeQuestion.take(1500)
+                        )
                     )
-                ).getOrThrow()
+                }.getOrThrow()
                 postBanner("还有一处需要说明，请先回答 AI 的追问。")
             } else {
                 val thinkMins = focusMinutes(elapsedFocusSeconds, session.resolvedTrack())
@@ -642,25 +661,27 @@ class QiFeiViewModel(
                     unripeFruit = session.unripeFruit,
                     nextReforgeEpochMs = session.nextReforgeEpochMs
                 )
-                val scoreRes = repository.applyRuleScoreChange(
-                    currentProfile = profile,
-                    delta = 5,
-                    reason = "完成「启悱」闭关结晶：${session.promptTitle.take(40)}",
-                    evidenceSummary = "费曼复述通过，累计专注 +${thinkMins} 分钟",
-                    sourceModule = LedgerSourceModule.SOCRATIC,
-                    addedThinkMinutes = thinkMins,
-                    addedEpiphanies = 1,
-                    updateStreak = true,
-                    succeededStreak = true,
-                    action = SessionCompletion(
-                        session.copy(
-                            feynmanDraft = feynmanText.take(4000),
-                            feynmanProbe = res.probeQuestion,
-                            durationMinutes = thinkMins
-                        ),
-                        card
+                val scoreRes = saveAiResult {
+                    repository.applyRuleScoreChange(
+                        currentProfile = profile,
+                        delta = 5,
+                        reason = "完成「启悱」闭关结晶：${session.promptTitle.take(40)}",
+                        evidenceSummary = "费曼复述通过，累计专注 +${thinkMins} 分钟",
+                        sourceModule = LedgerSourceModule.SOCRATIC,
+                        addedThinkMinutes = thinkMins,
+                        addedEpiphanies = 1,
+                        updateStreak = true,
+                        succeededStreak = true,
+                        action = SessionCompletion(
+                            session.copy(
+                                feynmanDraft = feynmanText.take(4000),
+                                feynmanProbe = res.probeQuestion,
+                                durationMinutes = thinkMins
+                            ),
+                            card
+                        )
                     )
-                )
+                }
                 scoreRes.onFailure { postError("结晶未能保存，请核对闭关进度后重试。") }
                 scoreRes.onSuccess { shouldDestroySnap ->
                     if (shouldDestroySnap) {
@@ -724,7 +745,7 @@ class QiFeiViewModel(
                 anchorRef = result.anchorRef,
                 hesitationNotes = result.hesitationNotes
             )
-            repository.createClue(clue)
+            saveAiResult { repository.createClue(clue) }
                 .onSuccess { postBanner("已摄入私有线索库（闭关期锁定），点击即可发起闭关挑战！") }
                 .onFailure { postError(it.localizedMessage ?: "保存线索失败") }
         }
@@ -1052,16 +1073,18 @@ class QiFeiViewModel(
                 else -> -6
             }
             if (delta != 0) {
-                val settle = repository.applyRuleScoreChange(
-                    currentProfile = profile,
-                    delta = delta,
-                    reason = if (isPenaltyTransferCheck) "冷账户转账回执核验销账" else "消费预算截屏核验（¥${result.extractedAmountYuan}）",
-                    evidenceSummary = result.verdictMessage,
-                    sourceModule = LedgerSourceModule.SPENDING_BUDGET,
-                    updateStreak = true,
-                    succeededStreak = delta > 0,
-                    spawnPhysicalDebtOnViolation = delta < 0
-                )
+                val settle = saveAiResult {
+                    repository.applyRuleScoreChange(
+                        currentProfile = profile,
+                        delta = delta,
+                        reason = if (isPenaltyTransferCheck) "冷账户转账回执核验销账" else "消费预算截屏核验（¥${result.extractedAmountYuan}）",
+                        evidenceSummary = result.verdictMessage,
+                        sourceModule = LedgerSourceModule.SPENDING_BUDGET,
+                        updateStreak = true,
+                        succeededStreak = delta > 0,
+                        spawnPhysicalDebtOnViolation = delta < 0
+                    )
+                }
                 val recovered = settle.getOrElse {
                     postError("回执已核验，规则分未能入账，请核对账本。")
                     return@launchAi
@@ -1135,16 +1158,18 @@ class QiFeiViewModel(
             )
             val newStatus = if (grade.passed) ReviewStatus.PASSED else ReviewStatus.FAILED
             val delta = if (grade.passed) item.provisionalPoints else -item.provisionalPoints
-            val res = repository.applyRuleScoreChange(
-                currentProfile = profile,
-                delta = delta,
-                reason = if (grade.passed) "延迟微抽查通过转正：${item.topic}" else "延迟微抽查未通过撤回：${item.topic}",
-                evidenceSummary = if (timedOut) "超过 30 秒快答窗口后提交 · ${grade.feedback}" else grade.feedback,
-                sourceModule = LedgerSourceModule.DELAYED_REVIEW,
-                updateStreak = true,
-                succeededStreak = grade.passed,
-                action = GradedReview(item.id, newStatus, userResponse.trim(), grade.feedback)
-            )
+            val res = saveAiResult {
+                repository.applyRuleScoreChange(
+                    currentProfile = profile,
+                    delta = delta,
+                    reason = if (grade.passed) "延迟微抽查通过转正：${item.topic}" else "延迟微抽查未通过撤回：${item.topic}",
+                    evidenceSummary = if (timedOut) "超过 30 秒快答窗口后提交 · ${grade.feedback}" else grade.feedback,
+                    sourceModule = LedgerSourceModule.DELAYED_REVIEW,
+                    updateStreak = true,
+                    succeededStreak = grade.passed,
+                    action = GradedReview(item.id, newStatus, userResponse.trim(), grade.feedback)
+                )
+            }
             val recovered = res.getOrElse {
                 postError("抽查结果和规则分未能保存，请核对记录。")
                 return@launchAi

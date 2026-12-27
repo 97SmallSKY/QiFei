@@ -23,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Troubleshoot
@@ -84,7 +85,8 @@ internal fun CrystalArchiveScreen(
     onSignOut: () -> Unit,
     modifier: Modifier = Modifier,
     loadMessage: String? = null,
-    backup: DataBackupSyncManager? = null
+    backup: DataBackupSyncManager? = null,
+    onAiSettings: (() -> Unit)? = null
 ) {
     val qiFeiColors = LocalQiFeiColors.current
     var query by rememberSaveable { mutableStateOf("") }
@@ -137,6 +139,10 @@ internal fun CrystalArchiveScreen(
                         Text(userEmail ?: "已登录 Google 账号")
                         OutlinedButton(onClick = onSignOut, modifier = Modifier.testTag("sign_out_button")) { Text("退出登录") }
                     }
+                }
+                if (onAiSettings != null) SettingsEntry("AI 引擎设置", Icons.Filled.Psychology, "archive_ai_settings") {
+                    settings = false
+                    onAiSettings()
                 }
                 if (backup != null) SettingsEntry("数据备份与同步", Icons.Filled.IosShare, "archive_backup") { showBackup = true }
                 SettingsEntry("提醒与强制通知", Icons.Filled.Notifications, "archive_reminders") { reminders = true }

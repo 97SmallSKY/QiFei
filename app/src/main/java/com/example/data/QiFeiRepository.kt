@@ -62,7 +62,12 @@ internal fun GuestDataSnapshot.planHabitImport(existing: List<HabitRule>): Habit
             additions.add(imported)
             imported
         }
-        byDefinition[key] = target
+        // 同编号的本机习惯可能改过目标。旧定义不能把另一项习惯的抽查和打卡指向新目标。
+        // 导入时因名额不足转入候补的习惯，重试时仍按原定义去重。
+        val saved = target.definition()
+        if (saved == key || habit.resolvedStatus() == HabitStatus.ACTIVE && saved == key.copy(status = HabitStatus.BENCH_POOL.name)) {
+            byDefinition[key] = target
+        }
         habit.id to target.id
     }
     return HabitImport(additions, references)

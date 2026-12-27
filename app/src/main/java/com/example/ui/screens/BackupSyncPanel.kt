@@ -157,7 +157,10 @@ internal fun BackupSyncPanel(manager: DataBackupSyncManager, dismiss: () -> Unit
             OutlinedButton({ restoreServer = false }, Modifier.fillMaxWidth(), enabled = !busy) { Text("导入本地 JSON 文件") }
             TextButton({ perform {
                 val uri = withContext(Dispatchers.IO) {
-                    val file = File(File(context.cacheDir, "backup").apply { mkdirs() }, backupName())
+                    val dir = File(context.cacheDir, "backup").apply { mkdirs() }
+                    val named = File(dir, backupName())
+                    // 同一分钟内再次分享时，先前授权的文件地址必须继续指向原备份。
+                    val file = if (named.createNewFile()) named else File.createTempFile("${named.nameWithoutExtension}-", ".json", dir)
                     file.writeText(manager.exportBackupJson(manager.snapshot()))
                     FileProvider.getUriForFile(context, "${context.packageName}.markdown", file)
                 }

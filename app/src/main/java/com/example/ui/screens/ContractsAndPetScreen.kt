@@ -192,8 +192,11 @@ fun ContractsAndPetScreen(
     val pendingDebts = remember(debts) { debts.filter { it.resolvedStatus() == DebtStatus.PENDING } }
     val now by produceState(System.currentTimeMillis(), pendingReviews, pendingDebts) {
         value = System.currentTimeMillis()
-        while (pendingDebts.isNotEmpty() || pendingReviews.any { it.unlockEpochMs > value }) {
-            delay(1000L)
+        while (true) {
+            val nextReview = pendingReviews.asSequence().map { it.unlockEpochMs }.filter { it > value }.minOrNull()
+            if (nextReview == null && pendingDebts.isEmpty()) break
+            // 在抽查解锁时刷新，避免错过最后不足一秒的等待时间。
+            delay(if (nextReview == null) 1000L else minOf(1000L, nextReview - value))
             value = System.currentTimeMillis()
         }
     }
@@ -203,9 +206,12 @@ fun ContractsAndPetScreen(
     var showCreateReviewDialog by rememberSaveable { mutableStateOf(false) }
     var showUsageGuideDialog by rememberSaveable { mutableStateOf(false) }
     var quizId by rememberSaveable { mutableStateOf<String?>(null) }
-    LaunchedEffect(requestedReviewId, pendingReviews) {
-        if (requestedReviewId != null && pendingReviews.any { it.id == requestedReviewId && it.unlockEpochMs <= now }) {
-            quizId = requestedReviewId
+    val readyReviewId = requestedReviewId?.takeIf { id ->
+        pendingReviews.any { it.id == id && it.unlockEpochMs <= now }
+    }
+    LaunchedEffect(readyReviewId) {
+        if (readyReviewId != null) {
+            quizId = readyReviewId
             onReviewOpened()
         }
     }

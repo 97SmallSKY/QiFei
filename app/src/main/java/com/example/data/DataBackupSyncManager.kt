@@ -27,6 +27,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.ByteString.Companion.encodeUtf8
 
 internal val Context.backupPreferences by preferencesDataStore("qifei_backup")
 internal val backupIntervals = listOf(15, 60, 360, 1440)
@@ -53,6 +54,9 @@ internal class DataBackupSyncManager(
 ) {
     private val app = context.applicationContext
     private val owner = (repository as? QiFeiRepository)?.owner ?: "guest_local"
+    // 同一台设备切换账号时不能覆盖游客或另一个账号的备份，网址也不应暴露账号编号。
+    private val defaultSlot = if (repository is QiFeiRepository)
+        "account_${owner.encodeUtf8().sha256().hex().take(32)}" else "default"
     private val reminders = ReminderSettingsStore(app)
     private val store = app.backupPreferences
     private val enabled = booleanPreferencesKey("$owner:autoSyncEnabled")
@@ -69,7 +73,7 @@ internal class DataBackupSyncManager(
     val settings = store.data.map { prefs ->
         BackupSettings(
             prefs[enabled] ?: BuildConfig.QIFEI_SYNC_BACKUP_URL.isNotBlank(),
-            prefs[interval] ?: 60, prefs[slot] ?: "default", prefs[address].orEmpty(), prefs[token].orEmpty(),
+            prefs[interval] ?: 60, prefs[slot] ?: defaultSlot, prefs[address].orEmpty(), prefs[token].orEmpty(),
             prefs[time] ?: 0, prefs[status] ?: "尚未同步"
         )
     }.distinctUntilChanged()

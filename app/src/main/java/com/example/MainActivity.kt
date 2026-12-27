@@ -11,6 +11,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -67,6 +68,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.credentials.CredentialManager
@@ -79,6 +81,8 @@ import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.ai.AiSettingsPanel
+import com.example.ai.WebAiBridgeSheet
 import com.example.auth.signOut
 import com.example.data.AppDiagnosticLogger
 import com.example.data.DiagnosticEvent
@@ -382,6 +386,9 @@ private fun QiFeiAuthenticatedShell(
         )
     )
 
+    val activeAi by vm.aiStore.active.collectAsStateWithLifecycle()
+    val bridgeRequest by vm.aiService.webBridge.request.collectAsStateWithLifecycle()
+    var showAiSettings by rememberSaveable { mutableStateOf(false) }
     val profileState by vm.profileState.collectAsStateWithLifecycle()
     val habitsState by vm.habitsState.collectAsStateWithLifecycle()
     val ledgerState by vm.ledgerState.collectAsStateWithLifecycle()
@@ -613,7 +620,17 @@ private fun QiFeiAuthenticatedShell(
                                     }
                                 }
                             } else Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                if (selectedTab == 1) ThinkingSegments(materials) { materials = it }
+                                if (selectedTab == 1) Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(Modifier.weight(1f)) { ThinkingSegments(materials) { materials = it } }
+                                    TextButton({ showAiSettings = true }, enabled = !feedback.aiBusy,
+                                        modifier = Modifier.widthIn(max = 136.dp).testTag("thinking_ai_switch")) {
+                                        Text(activeAi.name, style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
                                 val page = if (selectedTab == 1 && materials) 4 else selectedTab
                                 tabState.SaveableStateProvider(page) {
                                     when (page) {
@@ -740,6 +757,7 @@ private fun QiFeiAuthenticatedShell(
 
                                         3 -> CrystalArchiveScreen(
                                             backup = vm.backup,
+                                            onAiSettings = if (feedback.aiBusy) null else { { showAiSettings = true } },
                                             loadMessage = when (pageState) {
                                                 is DataState.Loading -> "正在加载笔记…"
                                                 is DataState.Error -> "笔记加载失败，请检查网络或在设置中查看排错日志。"
@@ -767,5 +785,7 @@ private fun QiFeiAuthenticatedShell(
                 }
             }
         }
+        if (showAiSettings) AiSettingsPanel(vm.aiStore, vm.aiService) { showAiSettings = false }
+        bridgeRequest?.let { WebAiBridgeSheet(it) }
     }
 }

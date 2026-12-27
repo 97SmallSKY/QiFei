@@ -246,6 +246,16 @@ object EarlySleepBacktrackVerifier {
     }
 }
 
+// 抓拍和 AI 配置使用不同别名，清理抓拍时只销毁抓拍密钥。
+internal fun generateSandboxKey(alias: String): SecretKey {
+    val spec = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+        .setKeySize(256)
+        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+        .build()
+    return KeyGenerator.getInstance("AES", "AndroidKeyStore").apply { init(spec) }.generateKey()
+}
+
 /**
  * Strictly local-only privacy sandbox for DAMP_DARK front-camera snapshots.
  * Never uploaded to Firestore or any external server; physically destroyed when ruleScore recovers.
@@ -290,12 +300,7 @@ class LocalPrivacySandbox(private val context: Context, ownerId: String? = null)
     fun saveSnapBitmap(bitmap: Bitmap): File = synchronized(Companion) {
         sandboxDir.mkdirs()
         val key = existingKey() ?: if (keyStore != null) {
-            val spec = KeyGenParameterSpec.Builder(keyAlias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setKeySize(256)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .build()
-            KeyGenerator.getInstance("AES", KEYSTORE).apply { init(spec) }.generateKey()
+            generateSandboxKey(keyAlias)
         } else {
             KeyGenerator.getInstance("AES").apply { init(256) }.generateKey().also { testKeyFile.writeBytes(it.encoded) }
         }
