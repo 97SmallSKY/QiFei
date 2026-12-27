@@ -15,9 +15,12 @@ import android.net.Uri
 import android.os.Build
 import android.os.Process
 import android.provider.Settings
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import android.util.Log
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,16 +33,30 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.io.RandomAccessFile
+import java.security.GeneralSecurityException
+import java.security.KeyStore
+import java.security.Security
 import java.util.Calendar
 import java.util.concurrent.TimeUnit
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import kotlin.math.exp
 import kotlin.math.sin
 
 private val Context.qifeiPrefs by preferencesDataStore(name = "qifei_local_prefs")
 private val KEY_DRIP_MUTED = booleanPreferencesKey("damp_drip_sound_muted")
 private val KEY_GUEST_MODE_ENABLED = booleanPreferencesKey("guest_mode_enabled")
+private val KEY_LAST_SLEEP_AUDIT_DATE = stringPreferencesKey("last_sleep_audit_date")
+
+data class UsageEventSample(val packageName: String, val eventType: Int, val timeStamp: Long)
 
 /**
  * Early sleep backtracking verifier using Android UsageStatsManager.queryEvents().
@@ -52,7 +69,8 @@ data class EarlySleepAuditReport(
     val briefWakeupsCount: Int,
     val topOffenderPackage: String?,
     val violated: Boolean,
-    val summary: String
+    val summary: String,
+    val windowEndMs: Long? = null
 )
 
 object EarlySleepBacktrackVerifier {
@@ -102,17 +120,6 @@ object EarlySleepBacktrackVerifier {
             )
         }
 
-        val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
-            ?: return EarlySleepAuditReport(
-                permissionGranted = true,
-                checkedWindowLabel = windowLabel,
-                totalActiveSeconds = 0L,
-                briefWakeupsCount = 0,
-                topOffenderPackage = null,
-                violated = false,
-                summary = "设备不支持 UsageStatsManager 查询。"
-            )
-
         val now = Calendar.getInstance()
         val endCal = Calendar.getInstance().apply {
             set(Calendar.HOUR_OF_DAY, endHour)
@@ -124,42 +131,77 @@ object EarlySleepBacktrackVerifier {
             }
         }
         val startCal = (endCal.clone() as Calendar).apply {
-            if (cutoffHour >= endHour) add(Calendar.DAY_OF_YEAR, -1)
+            if (cutoffHour * 60 + cutoffMinute >= endHour * 60 + endMinute) add(Calendar.DAY_OF_YEAR, -1)
             set(Calendar.HOUR_OF_DAY, cutoffHour)
             set(Calendar.MINUTE, cutoffMinute)
             set(Calendar.SECOND, 0)
             set(Calendar.MILLISECOND, 0)
         }
 
-        val events = usm.queryEvents(startCal.timeInMillis, endCal.timeInMillis)
+        val usm = context.getSystemService(UsageStatsManager::class.java)
+        val events = usm?.queryEvents(startCal.timeInMillis - TimeUnit.HOURS.toMillis(6), endCal.timeInMillis)
+            ?: return EarlySleepAuditReport(
+                permissionGranted = true,
+                checkedWindowLabel = windowLabel,
+                totalActiveSeconds = 0L,
+                briefWakeupsCount = 0,
+                topOffenderPackage = null,
+                violated = false,
+                summary = "暂时无法读取应用使用记录，本次未结算。"
+            )
         val event = UsageEvents.Event()
+        val samples = buildList {
+            while (events.hasNextEvent()) {
+                events.getNextEvent(event)
+                val pkg = event.packageName ?: continue
+                add(UsageEventSample(pkg, event.eventType, event.timeStamp))
+            }
+        }
+        return computeSleepAuditFromSamples(
+            samples, startCal.timeInMillis, endCal.timeInMillis, context.packageName, maxAllowedMinutes, windowLabel
+        )
+    }
+
+    fun computeSleepAuditFromSamples(
+        samples: List<UsageEventSample>,
+        windowStartMs: Long,
+        windowEndMs: Long,
+        selfPackage: String,
+        maxAllowedMinutes: Int,
+        windowLabel: String
+    ): EarlySleepAuditReport {
         val activeStarts = mutableMapOf<String, Long>()
         val durationByPkg = mutableMapOf<String, Long>()
         var briefWakeups = 0
 
-        while (events.hasNextEvent()) {
-            events.getNextEvent(event)
-            val pkg = event.packageName ?: continue
-            if (pkg in IGNORED_PACKAGES || pkg == context.packageName) continue
-            when (event.eventType) {
-                UsageEvents.Event.ACTIVITY_RESUMED -> {
-                    activeStarts[pkg] = event.timeStamp
-                }
-                UsageEvents.Event.ACTIVITY_PAUSED -> {
-                    val started = activeStarts.remove(pkg) ?: continue
-                    val deltaMs = (event.timeStamp - started).coerceAtLeast(0L)
-                    if (deltaMs < 30_000L) {
-                        briefWakeups++
-                    } else {
-                        durationByPkg[pkg] = (durationByPkg[pkg] ?: 0L) + deltaMs
-                    }
-                }
+        fun recordSession(pkg: String, start: Long, end: Long) {
+            val duration = end - maxOf(start, windowStartMs)
+            if (duration <= 0L) return
+            if (duration < 30_000L) {
+                briefWakeups++
+            } else {
+                durationByPkg[pkg] = (durationByPkg[pkg] ?: 0L) + duration
             }
         }
 
-        val totalSeconds = durationByPkg.values.sum() / 1000L
+        for (event in samples.sortedBy { it.timeStamp }) {
+            if (event.timeStamp >= windowEndMs) break
+            val pkg = event.packageName
+            if (pkg in IGNORED_PACKAGES || pkg == selfPackage) continue
+            when (event.eventType) {
+                UsageEvents.Event.ACTIVITY_RESUMED -> activeStarts.putIfAbsent(pkg, event.timeStamp)
+                UsageEvents.Event.ACTIVITY_PAUSED, UsageEvents.Event.ACTIVITY_STOPPED -> {
+                    val started = activeStarts.remove(pkg) ?: continue
+                    recordSession(pkg, started, event.timeStamp)
+                }
+            }
+        }
+        for ((pkg, started) in activeStarts) recordSession(pkg, started, windowEndMs)
+
+        val totalMs = durationByPkg.values.sum()
+        val totalSeconds = totalMs / 1000L
         val topOffender = durationByPkg.maxByOrNull { it.value }?.key
-        val violated = totalSeconds > maxAllowedMinutes * 60L
+        val violated = totalMs > maxAllowedMinutes * 60_000L
 
         val summary = if (violated) {
             "昨晚 $windowLabel 检测到主动亮屏沉迷 ${totalSeconds / 60} 分 ${totalSeconds % 60} 秒" +
@@ -176,7 +218,8 @@ object EarlySleepBacktrackVerifier {
             briefWakeupsCount = briefWakeups,
             topOffenderPackage = topOffender,
             violated = violated,
-            summary = summary
+            summary = summary,
+            windowEndMs = windowEndMs
         )
     }
 }
@@ -187,24 +230,109 @@ object EarlySleepBacktrackVerifier {
  */
 class LocalPrivacySandbox(private val context: Context) {
 
-    private val sandboxDir: File
-        get() = File(context.filesDir, "qifei_private_sandbox").apply { if (!exists()) mkdirs() }
+    private companion object {
+        const val KEYSTORE = "AndroidKeyStore"
+        const val KEY_ALIAS = "qifei_damp_snap"
+        const val TRANSFORMATION = "AES/GCM/NoPadding"
+        const val IV_BYTES = 12
+        const val TAG_BITS = 128
+    }
 
-    fun snapFile(): File = File(sandboxDir, "damp_snap.jpg")
+    private val sandboxDir = File(context.filesDir, "qifei_private_sandbox")
+    private val encryptedSnap = File(sandboxDir, "damp_snap.enc")
+    private val legacySnap = File(sandboxDir, "damp_snap.jpg")
+    private val testKeyFile = File(sandboxDir, "damp_snap.key")
+    private val keyStore by lazy {
+        // Only host JVM tests may use a file key. A device keystore failure must not downgrade storage.
+        if (Security.getProvider(KEYSTORE) == null && System.getProperty("java.vm.name") != "Dalvik") {
+            null
+        } else {
+            KeyStore.getInstance(KEYSTORE).apply { load(null) }
+        }
+    }
 
-    fun hasSnap(): Boolean = snapFile().exists() && snapFile().length() > 0L
+    private fun existingKey(): SecretKey? {
+        val store = keyStore
+        if (store != null) return store.getKey(KEY_ALIAS, null) as SecretKey?
+        return if (testKeyFile.exists()) SecretKeySpec(testKeyFile.readBytes(), "AES") else null
+    }
+
+    fun hasSnap(): Boolean = encryptedSnap.isFile && encryptedSnap.length() > 0L
 
     fun saveSnapBitmap(bitmap: Bitmap): File {
-        val target = snapFile()
-        FileOutputStream(target).use { out ->
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
+        sandboxDir.mkdirs()
+        val key = existingKey() ?: if (keyStore != null) {
+            val spec = KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setKeySize(256)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build()
+            KeyGenerator.getInstance("AES", KEYSTORE).apply { init(spec) }.generateKey()
+        } else {
+            KeyGenerator.getInstance("AES").apply { init(256) }.generateKey().also { testKeyFile.writeBytes(it.encoded) }
         }
-        return target
+        val cipher = Cipher.getInstance(TRANSFORMATION).apply { init(Cipher.ENCRYPT_MODE, key) }
+        val jpeg = ByteArrayOutputStream()
+        if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 82, jpeg)) throw IOException("抓拍图片编码失败")
+        val ciphertext = cipher.doFinal(jpeg.toByteArray())
+        FileOutputStream(encryptedSnap).use { out ->
+            out.write(cipher.iv)
+            out.write(ciphertext)
+        }
+        if (!wipeAndDelete(legacySnap)) throw IOException("旧版抓拍文件清理失败")
+        return encryptedSnap
+    }
+
+    fun loadSnapBitmap(): Bitmap? {
+        if (!hasSnap()) return null
+        return try {
+            val bytes = encryptedSnap.readBytes()
+            if (bytes.size <= IV_BYTES + TAG_BITS / 8) return null
+            val key = existingKey() ?: return null
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, bytes, 0, IV_BYTES))
+            val jpeg = cipher.doFinal(bytes, IV_BYTES, bytes.size - IV_BYTES)
+            BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+        } catch (_: GeneralSecurityException) {
+            null
+        } catch (_: IOException) {
+            null
+        }
+    }
+
+    private fun wipeAndDelete(file: File): Boolean {
+        if (!file.exists()) return true
+        val overwritten = try {
+            RandomAccessFile(file, "rw").use { output ->
+                val zeros = ByteArray(DEFAULT_BUFFER_SIZE)
+                var remaining = output.length()
+                while (remaining > 0) {
+                    val size = minOf(remaining, zeros.size.toLong()).toInt()
+                    output.write(zeros, 0, size)
+                    remaining -= size
+                }
+                output.fd.sync()
+            }
+            true
+        } catch (e: IOException) {
+            Log.w("LocalPrivacySandbox", "无法覆盖抓拍文件，继续尝试删除", e)
+            false
+        }
+        return file.delete() && overwritten
     }
 
     fun destroyLocalSnap(): Boolean {
-        val target = snapFile()
-        return if (target.exists()) target.delete() else true
+        val files = listOf(encryptedSnap, legacySnap, testKeyFile)
+        if (files.none { it.exists() }) return true
+        val deleted = files.map(::wipeAndDelete)
+        return try {
+            keyStore?.deleteEntry(KEY_ALIAS)
+            deleted.all { it }
+        } catch (_: GeneralSecurityException) {
+            false
+        } catch (_: IOException) {
+            false
+        }
     }
 
     fun observeDripMuted(): Flow<Boolean> =
@@ -219,6 +347,12 @@ class LocalPrivacySandbox(private val context: Context) {
 
     suspend fun setGuestMode(enabled: Boolean) {
         context.qifeiPrefs.edit { it[KEY_GUEST_MODE_ENABLED] = enabled }
+    }
+
+    val lastSleepAuditDate: Flow<String?> = context.qifeiPrefs.data.map { it[KEY_LAST_SLEEP_AUDIT_DATE] }
+
+    suspend fun setLastSleepAuditDate(date: String) {
+        context.qifeiPrefs.edit { it[KEY_LAST_SLEEP_AUDIT_DATE] = date }
     }
 }
 

@@ -280,7 +280,7 @@ private fun QiFeiAuthenticatedShell(
             if (isDamp && profile != null) {
                 DampDarkBackgroundLayer(
                     backgroundPolicy = profile.resolvedBackgroundPolicy(),
-                    snapFile = vm.privacySandbox.snapFile(),
+                    privacySandbox = vm.privacySandbox,
                     snapVersion = feedback.snapVersion
                 )
             }
@@ -395,6 +395,7 @@ private fun QiFeiAuthenticatedShell(
                                             onToggleMentorStyle = vm::toggleMentorStyle,
                                             onStartSession = vm::startSocraticSession,
                                             onSaveDraft = vm::saveSessionDraft,
+                                            onSaveFeynmanDraft = vm::saveFeynmanDraft,
                                             onRequestHint = vm::requestNextSocraticHint,
                                             onDowngradeBaseline = vm::downgradeSessionToBaseline,
                                             onDismissCircuitBreaker = vm::dismissCircuitBreaker,

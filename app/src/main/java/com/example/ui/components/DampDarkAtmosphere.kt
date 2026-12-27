@@ -2,7 +2,6 @@ package com.example.ui.components
 
 import android.Manifest
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -59,6 +58,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -80,17 +80,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.data.LocalPrivacySandbox
 import com.example.domain.BackgroundPolicy
 import com.example.domain.DanmakuLevel
 import com.example.domain.RuleScoreEngine
 import com.example.ui.theme.LocalQiFeiColors
-import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 @Composable
 fun DampDarkBackgroundLayer(
     backgroundPolicy: BackgroundPolicy,
-    snapFile: File,
+    privacySandbox: LocalPrivacySandbox,
     snapVersion: Int,
     modifier: Modifier = Modifier
 ) {
@@ -125,9 +127,9 @@ fun DampDarkBackgroundLayer(
                     .alpha(0.30f)
             )
         } else {
-            val bitmap = remember(snapVersion, snapFile.absolutePath) {
-                if (snapFile.exists()) BitmapFactory.decodeFile(snapFile.absolutePath) else null
-            }
+            val bitmap = produceState<Bitmap?>(null, privacySandbox, snapVersion) {
+                value = withContext(Dispatchers.IO) { privacySandbox.loadSnapBitmap() }
+            }.value
             if (bitmap != null) {
                 Image(
                     bitmap = bitmap.asImageBitmap(),

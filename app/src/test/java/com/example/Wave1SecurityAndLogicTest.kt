@@ -1,0 +1,411 @@
+package com.example
+
+import android.app.AppOpsManager
+import android.app.usage.UsageEvents.Event
+import android.app.usage.UsageStatsManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.os.Process
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.lifecycle.viewModelScope
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.EarlySleepBacktrackVerifier
+import com.example.data.LocalGuestQiFeiRepository
+import com.example.data.LocalPrivacySandbox
+import com.example.data.QiFeiDataSource
+import com.example.data.UsageEventSample
+import com.example.domain.HabitModuleType
+import com.example.domain.HabitRule
+import com.example.domain.HabitStatus
+import com.example.domain.SocraticSession
+import com.example.domain.SocraticState
+import com.example.ui.screens.SocraticStudioScreen
+import com.example.viewmodel.DataState
+import com.example.viewmodel.QiFeiViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.shadows.ShadowUsageStatsManager.EventBuilder
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
+
+@RunWith(RobolectricTestRunner::class)
+@OptIn(ExperimentalCoroutinesApi::class)
+class Wave1SecurityAndLogicTest {
+    private val context = ApplicationProvider.getApplicationContext<Context>()
+    private val repository = LocalGuestQiFeiRepository(context)
+    private val viewModel = lazy { QiFeiViewModel(context, "游客", repository) }
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(Dispatchers.Unconfined)
+    }
+
+    @After
+    fun tearDown() {
+        if (viewModel.isInitialized()) viewModel.value.viewModelScope.cancel()
+        Dispatchers.resetMain()
+    }
+
+    @Test
+    fun snapIsEncryptedAndLegacyFileIsRemoved() {
+        val sandbox = LocalPrivacySandbox(context)
+        val directory = File(context.filesDir, "qifei_private_sandbox").apply { mkdirs() }
+        val legacy = File(directory, "damp_snap.jpg")
+        val jpegHeader = byteArrayOf(0xff.toByte(), 0xd8.toByte(), 0xff.toByte())
+        legacy.writeBytes(jpegHeader)
+        assertFalse(sandbox.hasSnap())
+        assertNull(sandbox.loadSnapBitmap())
+        val bitmap = Bitmap.createBitmap(32, 16, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.RED) }
+        val encrypted = sandbox.saveSnapBitmap(bitmap)
+        assertFalse(encrypted.readBytes().copyOf(3).contentEquals(jpegHeader))
+        assertEquals(File(directory, "damp_snap.enc"), encrypted)
+        assertTrue(sandbox.hasSnap())
+        assertFalse(legacy.exists())
+        assertEquals(32L, File(directory, "damp_snap.key").length())
+        val restored = requireNotNull(LocalPrivacySandbox(context).loadSnapBitmap())
+        assertEquals(bitmap.width, restored.width)
+        assertEquals(bitmap.height, restored.height)
+        assertTrue(Color.red(restored.getPixel(4, 4)) > 240)
+
+        legacy.writeBytes(jpegHeader)
+        encrypted.inputStream().use { ciphertext ->
+            legacy.inputStream().use { plaintext ->
+                assertTrue(sandbox.destroyLocalSnap())
+                assertTrue(ciphertext.readBytes().all { it == 0.toByte() })
+                assertTrue(plaintext.readBytes().contentEquals(ByteArray(jpegHeader.size)))
+            }
+        }
+        assertFalse(sandbox.hasSnap())
+        assertNull(sandbox.loadSnapBitmap())
+        assertTrue(directory.listFiles()!!.isEmpty())
+    }
+
+    @Test
+    fun everySnapUsesFreshEncryptionAndTamperingFailsClosed() {
+        val sandbox = LocalPrivacySandbox(context)
+        val bitmap = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        val first = sandbox.saveSnapBitmap(bitmap).readBytes()
+        val encrypted = sandbox.saveSnapBitmap(bitmap)
+        val second = encrypted.readBytes()
+        assertFalse(first.contentEquals(second))
+        second[second.lastIndex] = second.last().inc()
+        encrypted.writeBytes(second)
+        assertNull(sandbox.loadSnapBitmap())
+        encrypted.writeBytes(byteArrayOf())
+        assertFalse(sandbox.hasSnap())
+        assertTrue(sandbox.destroyLocalSnap())
+    }
+
+    private val bedtime = (23 * 60 + 30) * 60_000L
+    private val morning = bedtime + 7 * 60 * 60_000L
+
+    private fun audit(vararg events: UsageEventSample) = EarlySleepBacktrackVerifier.computeSleepAuditFromSamples(
+        events.toList(), bedtime, morning, context.packageName, 3, "23:30 – 06:30"
+    )
+
+    @Test
+    fun preWindowUseIsClippedAndStoppedClosesSessionWithoutPause() {
+        val report = audit(
+            UsageEventSample("app.earlier", Event.ACTIVITY_RESUMED, bedtime - 600_000),
+            UsageEventSample("app.earlier", Event.ACTIVITY_PAUSED, bedtime - 60_000),
+            UsageEventSample("app.video", Event.ACTIVITY_RESUMED, bedtime - 15_000),
+            UsageEventSample("app.video", Event.ACTIVITY_STOPPED, bedtime + 181_000)
+        )
+        assertEquals(181L, report.totalActiveSeconds)
+        assertEquals(0, report.briefWakeupsCount)
+        assertEquals("app.video", report.topOffenderPackage)
+        assertTrue(report.violated)
+    }
+
+    @Test
+    fun openSessionEndsAt0630AndExactlyThreeMinutesAreAllowed() {
+        val report = audit(
+            UsageEventSample("app.video", Event.ACTIVITY_RESUMED, morning - 180_000),
+            UsageEventSample("app.later", Event.ACTIVITY_RESUMED, morning)
+        )
+        assertEquals(180L, report.totalActiveSeconds)
+        assertFalse(report.violated)
+        assertEquals(0, report.briefWakeupsCount)
+    }
+
+    @Test
+    fun shortWakeupsSystemPackagesAndSelfDoNotIncreaseUsage() {
+        val report = audit(
+            UsageEventSample("com.android.systemui", Event.ACTIVITY_RESUMED, bedtime),
+            UsageEventSample("com.google.android.deskclock", Event.ACTIVITY_RESUMED, bedtime),
+            UsageEventSample(context.packageName, Event.ACTIVITY_RESUMED, bedtime),
+            UsageEventSample("app.clock", Event.ACTIVITY_RESUMED, bedtime),
+            UsageEventSample("app.clock", Event.ACTIVITY_PAUSED, bedtime + 29_999),
+            UsageEventSample("app.clock", Event.ACTIVITY_STOPPED, bedtime + 31_000),
+            UsageEventSample("app.chat", Event.ACTIVITY_RESUMED, morning - 30_000)
+        )
+        assertEquals(30L, report.totalActiveSeconds)
+        assertEquals(1, report.briefWakeupsCount)
+        assertEquals("app.chat", report.topOffenderPackage)
+        assertFalse(report.violated)
+    }
+
+    private fun recordUsage(start: Long, end: Long) {
+        val usage = shadowOf(context.getSystemService(UsageStatsManager::class.java))
+        usage.addEvent(EventBuilder.buildEvent().setPackage("app.video")
+            .setTimeStamp(start).setEventType(Event.ACTIVITY_RESUMED).build())
+        usage.addEvent(EventBuilder.buildEvent().setPackage("app.video")
+            .setTimeStamp(end).setEventType(Event.ACTIVITY_PAUSED).build())
+    }
+
+    @Test
+    fun repeatedAuditRefreshesReportWithoutSettlingTwice() = runBlocking {
+        shadowOf(context.getSystemService(AppOpsManager::class.java)).setMode(
+            AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName, AppOpsManager.MODE_ALLOWED
+        )
+        val end = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 6)
+            set(Calendar.MINUTE, 30)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            if (timeInMillis > System.currentTimeMillis()) add(Calendar.DAY_OF_YEAR, -1)
+        }
+        val start = (end.clone() as Calendar).apply {
+            add(Calendar.DAY_OF_YEAR, -1)
+            set(Calendar.HOUR_OF_DAY, 23)
+        }.timeInMillis
+        recordUsage(start - 5 * 3_600_000L, start + 240_000L)
+        repository.ensureUserProfileInitialized("游客").getOrThrow()
+        val habit = repository.observeHabits().first().single { it.resolvedModuleType() == HabitModuleType.EARLY_SLEEP }
+        val vm = viewModel.value
+        vm.privacySandbox.setLastSleepAuditDate("2000-01-01")
+        vm.profileState.first { it is DataState.Success && it.data != null }
+        vm.runEarlySleepBacktrack(habit)
+        vm.runEarlySleepBacktrack(habit)
+        val first = withTimeout(5_000) {
+            vm.feedback.first { it.bannerMessage?.contains("仅刷新报告") == true }
+        }
+        val report = requireNotNull(first.lastSleepAudit)
+        assertEquals(240L, report.totalActiveSeconds)
+        assertTrue(report.violated)
+        assertEquals(SimpleDateFormat("yyyy-MM-dd", Locale.US).format(end.time),
+            LocalPrivacySandbox(context).lastSleepAuditDate.first())
+        val settled = repository.loadSnapshotForMigration()
+        assertEquals(75, settled.profile!!.ruleScore)
+        assertEquals(1, settled.ledger.size)
+        assertEquals(1, settled.debts.size)
+        assertEquals(1, settled.habits.single { it.id == habit.id }.recentFailures)
+
+        recordUsage(start + 300_000L, start + 360_000L)
+        vm.clearMessages()
+        vm.runEarlySleepBacktrack(habit)
+        val refreshed = withTimeout(5_000) { vm.feedback.first { it.bannerMessage != null } }
+        assertEquals(300L, refreshed.lastSleepAudit!!.totalActiveSeconds)
+        assertEquals(settled, repository.loadSnapshotForMigration())
+    }
+
+    @Test
+    fun deniedUsageAccessDoesNotSettleAndGrantingAccessRewardsOnlyOnce() = runBlocking {
+        val access = shadowOf(context.getSystemService(AppOpsManager::class.java))
+        access.setMode(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName, AppOpsManager.MODE_IGNORED)
+        repository.ensureUserProfileInitialized("游客").getOrThrow()
+        val habit = repository.observeHabits().first().single { it.resolvedModuleType() == HabitModuleType.EARLY_SLEEP }
+        val vm = viewModel.value
+        val priorDate = "2000-01-01"
+        vm.privacySandbox.setLastSleepAuditDate(priorDate)
+        vm.profileState.first { it is DataState.Success && it.data != null }
+        vm.runEarlySleepBacktrack(habit)
+        withTimeout(5_000) { vm.feedback.first { it.errorMessage != null } }
+        assertEquals(priorDate, vm.privacySandbox.lastSleepAuditDate.first())
+        assertTrue(repository.observeLedger().first().isEmpty())
+
+        access.setMode(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName, AppOpsManager.MODE_ALLOWED)
+        vm.runEarlySleepBacktrack(habit)
+        withTimeout(5_000) { vm.feedback.first { it.bannerMessage != null } }
+        vm.viewModelScope.cancel()
+        val reopened = LocalGuestQiFeiRepository(context)
+        val next = QiFeiViewModel(context, "游客", reopened)
+        try {
+            next.profileState.first { it is DataState.Success && it.data != null }
+            next.runEarlySleepBacktrack(habit)
+            withTimeout(5_000) { next.feedback.first { it.bannerMessage?.contains("仅刷新报告") == true } }
+            val snapshot = reopened.loadSnapshotForMigration()
+            val profile = requireNotNull(snapshot.profile)
+            assertEquals(85, profile.ruleScore)
+            assertEquals(1, profile.streakDays)
+            assertEquals(1, snapshot.ledger.size)
+            assertEquals(1, snapshot.habits.single { it.id == habit.id }.recentSuccesses)
+            assertTrue(snapshot.debts.isEmpty())
+        } finally {
+            next.viewModelScope.cancel()
+        }
+    }
+
+    @Test
+    fun fourthActiveHabitStaysOnBench() = runBlocking {
+        repository.ensureUserProfileInitialized("游客").getOrThrow()
+        repository.createHabit(HabitRule(title = "第三项")).getOrThrow()
+        val benchId = repository.createHabit(HabitRule(title = "第四项", status = HabitStatus.BENCH_POOL.name)).getOrThrow()
+        val vm = viewModel.value
+        val habits = vm.habitsState.first { it is DataState.Success }
+        val bench = (habits as DataState.Success).data.single { it.id == benchId }
+        vm.setHabitStatus(bench, HabitStatus.ACTIVE)
+        val feedback = withTimeout(5_000) {
+            vm.feedback.first { it.errorMessage != null || it.bannerMessage != null }
+        }
+        val updated = repository.observeHabits().first()
+        assertEquals(3, updated.count { it.resolvedStatus() == HabitStatus.ACTIVE })
+        assertEquals(HabitStatus.BENCH_POOL, updated.single { it.id == benchId }.resolvedStatus())
+        assertEquals(
+            "防暴走初筛生效：同时最多保持 3 个活跃习惯，请先将其他习惯移入休眠态后再启用",
+            feedback.errorMessage ?: feedback.bannerMessage
+        )
+        vm.setHabitStatus(updated.first { it.resolvedStatus() == HabitStatus.ACTIVE }, HabitStatus.DORMANT)
+        withTimeout(5_000) {
+            vm.habitsState.first { state ->
+                state is DataState.Success && state.data.count { it.resolvedStatus() == HabitStatus.ACTIVE } == 2
+            }
+        }
+        vm.setHabitStatus(bench, HabitStatus.ACTIVE)
+        val promoted = withTimeout(5_000) {
+            repository.observeHabits().first { list -> list.single { it.id == benchId }.resolvedStatus() == HabitStatus.ACTIVE }
+        }
+        assertEquals(3, promoted.count { it.resolvedStatus() == HabitStatus.ACTIVE })
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun draftsSaveAfterIdleAndFlushOnLeavingWorkspace() = runComposeUiTest {
+        var session by mutableStateOf(SocraticSession(id = "thinking"))
+        var visible by mutableStateOf(true)
+        val drafts = mutableListOf<Pair<String, String>>()
+        val explanations = mutableListOf<String>()
+        setContent {
+            if (visible) {
+                SocraticStudioScreen(
+                    profile = null, sessions = listOf(session), clues = emptyList(), cards = emptyList(),
+                    aiBusy = false, busyMessage = "", circuitBreakerDialog = null,
+                    onToggleMentorStyle = {}, onStartSession = { _, _, _, _ -> },
+                    onSaveDraft = { _, draft, stuck -> drafts.add(draft to stuck) },
+                    onSaveFeynmanDraft = { _, text -> explanations.add(text) },
+                    onRequestHint = { _, _, _, _, _ -> }, onDowngradeBaseline = {},
+                    onDismissCircuitBreaker = {}, onEnterFeynman = { _, _, _ -> },
+                    onSubmitFeynman = { _, _, _ -> }
+                )
+            }
+        }
+        onNodeWithText("直接看答案").assertDoesNotExist()
+        mainClock.autoAdvance = false
+        onNodeWithTag("socratic_draft_input").performTextReplacement("尝试归纳")
+        mainClock.advanceTimeBy(600)
+        onNodeWithTag("socratic_stuck_input").performTextReplacement("边界条件")
+        mainClock.advanceTimeBy(600)
+        assertTrue(drafts.isEmpty())
+        mainClock.advanceTimeBy(300)
+        assertEquals(listOf("尝试归纳" to "边界条件"), drafts)
+        onNodeWithTag("socratic_draft_input").performTextReplacement("换用反证法")
+        visible = false
+        mainClock.advanceTimeByFrame()
+        assertEquals("换用反证法" to "边界条件", drafts.last())
+
+        mainClock.autoAdvance = true
+        session = session.copy(state = SocraticState.FEYNMAN_POLISH.name)
+        visible = true
+        waitForIdle()
+        mainClock.autoAdvance = false
+        onNodeWithTag("feynman_input").performTextReplacement("第一次复述")
+        mainClock.advanceTimeBy(900)
+        onNodeWithTag("feynman_input").performTextReplacement("补充说明")
+        visible = false
+        mainClock.advanceTimeByFrame()
+        assertEquals(listOf("第一次复述", "补充说明"), explanations)
+        assertEquals(2, drafts.size)
+    }
+
+    @Test
+    fun savedDraftsSurviveReopeningTheGuestRepository() = runBlocking {
+        repository.ensureUserProfileInitialized("游客").getOrThrow()
+        repository.createSession(SocraticSession()).getOrThrow()
+        val session = repository.observeSessions().first().single()
+        val vm = viewModel.value
+        vm.saveSessionDraft(session, "先验证最小的两个例子", "递推的起点")
+        repository.updateSession(session.id, mapOf("state" to SocraticState.FEYNMAN_POLISH.name)).getOrThrow()
+        val polishing = repository.observeSessions().first().single()
+        vm.saveFeynmanDraft(polishing, "每次多出一层，所以用上一层的结果推算")
+        val saved = repository.loadSnapshotForMigration().sessions.single()
+        assertEquals("先验证最小的两个例子", saved.draftText)
+        assertEquals("递推的起点", saved.stuckPoint)
+        assertEquals("每次多出一层，所以用上一层的结果推算", saved.feynmanDraft)
+        assertEquals(saved, LocalGuestQiFeiRepository(context).loadSnapshotForMigration().sessions.single())
+    }
+
+    @Test
+    fun interruptedAssessmentReturnsToPreviousHintWithoutLosingDraft() = runBlocking {
+        val vm = viewModel.value
+        repository.createSession(SocraticSession(state = SocraticState.HINT_L1.name)).getOrThrow()
+        val session = repository.observeSessions().first().single()
+        val draft = "我先按子问题分解题目，写出递推关系后发现有重复计数"
+        val interruption = launch(Dispatchers.Unconfined) {
+            repository.observeSessions().first { it.single().resolvedState() == SocraticState.ASSESSING_EFFORT }
+            vm.viewModelScope.cancel()
+        }
+        vm.requestNextSocraticHint(session, draft, "边界如何去重", null)
+        withTimeout(5_000) {
+            interruption.join()
+            vm.feedback.first { !it.aiBusy }
+        }
+        val restored = repository.observeSessions().first().single()
+        assertEquals(SocraticState.HINT_L1, restored.resolvedState())
+        assertEquals(draft, restored.draftText)
+        assertTrue(restored.hintL2.isEmpty())
+    }
+
+    @Test
+    fun disconnectedSessionWriteCannotLeaveAssessmentBusy() = runTest {
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+        val requestedStates = mutableListOf<String>()
+        val offline = object : QiFeiDataSource by repository {
+            override suspend fun updateSession(sessionId: String, fields: Map<String, Any>): Result<Unit> {
+                requestedStates.add(fields.getValue("state") as String)
+                awaitCancellation() // The device queued the write but the server never acknowledged it.
+            }
+        }
+        val vm = QiFeiViewModel(context, "游客", offline)
+        try {
+            vm.requestNextSocraticHint(
+                SocraticSession(id = "offline"), "按当前边界条件推导，我无法证明最后一步等价", "如何验证等价", null
+            )
+            testScheduler.advanceTimeBy(30_000)
+            assertEquals(listOf(SocraticState.ASSESSING_EFFORT.name, SocraticState.LOCKED.name), requestedStates)
+            assertFalse(vm.feedback.value.aiBusy)
+            assertTrue(vm.feedback.value.errorMessage.orEmpty().isNotBlank())
+        } finally {
+            vm.viewModelScope.cancel()
+        }
+    }
+}

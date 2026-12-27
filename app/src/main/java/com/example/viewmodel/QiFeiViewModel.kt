@@ -45,6 +45,8 @@ import com.example.domain.ThemeState
 import com.example.domain.UserProfile
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -52,10 +54,20 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
+import java.security.GeneralSecurityException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private const val TAG = "QiFeiViewModel"
 
@@ -86,6 +98,8 @@ class QiFeiViewModel(
 ) : ViewModel() {
 
     private val audioPlayer = DampAmbientAudioPlayer()
+    private val snapIo = Dispatchers.IO.limitedParallelism(1)
+    private val sleepAuditMutex = Mutex()
 
     private val _feedback = MutableStateFlow(TransientUiFeedback())
     val feedback: StateFlow<TransientUiFeedback> = _feedback.asStateFlow()
@@ -144,10 +158,7 @@ class QiFeiViewModel(
             profileState.collect { state ->
                 val profile = (state as? DataState.Success)?.data ?: return@collect
                 val isDamp = profile.resolvedThemeState() == ThemeState.DAMP_DARK
-                if (!isDamp && privacySandbox.hasSnap()) {
-                    privacySandbox.destroyLocalSnap()
-                    _feedback.update { it.copy(snapVersion = it.snapVersion + 1) }
-                }
+                if (!isDamp) clearLocalSnap()
                 syncAmbientAudio(isDamp, dripSoundMuted.value)
             }
         }
@@ -218,15 +229,24 @@ class QiFeiViewModel(
     }
 
     fun onLocalSelfieCaptured(bitmap: Bitmap) {
-        viewModelScope.launch {
-            runCatching {
+        viewModelScope.launch(snapIo) {
+            if (currentProfileOrNull()?.resolvedThemeState() != ThemeState.DAMP_DARK) return@launch
+            try {
                 privacySandbox.saveSnapBitmap(bitmap)
                 _feedback.update { it.copy(snapVersion = it.snapVersion + 1) }
                 postBanner("已将阴暗态背景定格于本地私密沙盒（永不上传，达标即毁）")
-            }.onFailure { e ->
+            } catch (e: GeneralSecurityException) {
+                postError("本地抓拍加密失败，未保存照片。")
+            } catch (e: IOException) {
                 postError("本地定格保存失败：${e.localizedMessage}")
             }
         }
+    }
+
+    private suspend fun clearLocalSnap(): Boolean {
+        val deleted = withContext(snapIo) { privacySandbox.destroyLocalSnap() }
+        if (!deleted) postError("本地抓拍清理失败，请检查设备存储。")
+        return deleted
     }
 
     fun toggleBackgroundPolicy() {
@@ -304,7 +324,15 @@ class QiFeiViewModel(
                     "draftText" to draftText.take(4000),
                     "stuckPoint" to stuckPoint.take(1000)
                 )
-            )
+            ).onFailure { postError("推演草稿保存失败，请重试。") }
+        }
+    }
+
+    fun saveFeynmanDraft(session: SocraticSession, feynmanText: String) {
+        if (session.id.isBlank() || session.resolvedState() != SocraticState.FEYNMAN_POLISH) return
+        viewModelScope.launch {
+            repository.updateSession(session.id, mapOf("feynmanDraft" to feynmanText.take(4000)))
+                .onFailure { postError("费曼草稿保存失败，请重试。") }
         }
     }
 
@@ -330,9 +358,22 @@ class QiFeiViewModel(
         val profile = currentProfileOrNull()
         val mentorStyle = profile?.resolvedMentorStyle() ?: session.resolvedMentorStyle()
 
+        // Firestore publishes local writes immediately but can wait for server acknowledgement while offline.
+        suspend fun writeAssessment(fields: Map<String, Any>): Result<Unit> =
+            withTimeoutOrNull(10_000L) { repository.updateSession(session.id, fields) }
+                ?: Result.failure(IOException("闭关进度同步超时，请检查网络后重试。"))
+
         viewModelScope.launch {
             _feedback.update { it.copy(aiBusy = true, busyMessage = "正在评估思考诚意并构造 ${targetHintLevel.name} 最小启发…") }
+            var restoreState = true
             try {
+                writeAssessment(
+                    mapOf(
+                        "state" to SocraticState.ASSESSING_EFFORT.name,
+                        "draftText" to draftText.take(4000),
+                        "stuckPoint" to stuckPoint.take(1000)
+                    )
+                ).getOrThrow()
                 val res = aiService.assessEffortAndGenerateHint(
                     promptTitle = session.promptTitle,
                     domain = session.domain,
@@ -345,15 +386,14 @@ class QiFeiViewModel(
                 if (!res.sincere) {
                     val nextFails = session.failCountAtLevel + 1
                     val tripBreaker = SocraticStateEngine.shouldTripCircuitBreaker(nextFails, res.frustrationDetected)
-                    repository.updateSession(
-                        session.id,
+                    writeAssessment(
                         mapOf(
-                            "draftText" to draftText.take(4000),
-                            "stuckPoint" to stuckPoint.take(1000),
+                            "state" to currentState.name,
                             "failCountAtLevel" to nextFails,
                             "circuitBreakerTripped" to tripBreaker
                         )
-                    )
+                    ).getOrThrow()
+                    restoreState = false
                     if (tripBreaker) {
                         _feedback.update {
                             it.copy(
@@ -371,8 +411,6 @@ class QiFeiViewModel(
                     }
                     val isL3 = targetHintLevel == SocraticState.HINT_L3
                     val updates = mutableMapOf<String, Any>(
-                        "draftText" to draftText.take(4000),
-                        "stuckPoint" to stuckPoint.take(1000),
                         "state" to targetHintLevel.name,
                         hintField to res.hintText.take(1500),
                         "failCountAtLevel" to 0
@@ -384,15 +422,13 @@ class QiFeiViewModel(
                             usedL3OrCircuitBreaker = true
                         )
                     }
-                    repository.updateSession(session.id, updates)
-                        .onSuccess {
-                            val extraNote = if (isL3) {
-                                if (overdraftPlankCompleted) "（已完成平板支撑透支密钥，已标记为未熟之果 3 日后变式重炼）"
-                                else "（已标记为「未熟之果」，将在 3 天后变式重炼）"
-                            } else ""
-                            postBanner("已解锁 ${targetHintLevel.name}！${res.feedback}$extraNote")
-                        }
-                        .onFailure { postError(it.localizedMessage ?: "保存启发状态失败") }
+                    writeAssessment(updates).getOrThrow()
+                    restoreState = false
+                    val extraNote = if (isL3) {
+                        if (overdraftPlankCompleted) "（已完成平板支撑透支密钥，已标记为未熟之果 3 日后变式重炼）"
+                        else "（已标记为「未熟之果」，将在 3 天后变式重炼）"
+                    } else ""
+                    postBanner("已解锁 ${targetHintLevel.name}！${res.feedback}$extraNote")
 
                     if (res.frustrationDetected) {
                         _feedback.update {
@@ -409,6 +445,12 @@ class QiFeiViewModel(
                 Log.e(TAG, "AI effort assessment failed", e)
                 postError(e.localizedMessage ?: "启发评估失败，请检查网络连接。")
             } finally {
+                if (restoreState) {
+                    withContext(NonCancellable) {
+                        writeAssessment(mapOf("state" to currentState.name))
+                            .onFailure { postError("评估已中断，原进度未收到同步确认，请检查网络后重试。") }
+                    }
+                }
                 _feedback.update { it.copy(aiBusy = false, busyMessage = "") }
             }
         }
@@ -515,9 +557,7 @@ class QiFeiViewModel(
                     )
                     scoreRes.onSuccess { shouldDestroySnap ->
                         if (shouldDestroySnap) {
-                            privacySandbox.destroyLocalSnap()
-                            _feedback.update { it.copy(snapVersion = it.snapVersion + 1) }
-                            postBanner("规则分重回安全线！霉斑已驱散，本地抓拍已物理销毁！")
+                            if (clearLocalSnap()) postBanner("规则分重回安全线！霉斑已驱散，本地抓拍已清除！")
                         } else {
                             postBanner("结晶蓄火成功！规则分 +5，已生成个人认知结晶卡与明日引子。")
                         }
@@ -641,47 +681,56 @@ class QiFeiViewModel(
     }
 
     fun runEarlySleepBacktrack(habit: HabitRule) {
-        val profile = currentProfileOrNull() ?: return
-        val report = EarlySleepBacktrackVerifier.auditLastNightSleep(
-            context = appContext,
-            cutoffHour = habit.sleepCutoffHour,
-            cutoffMinute = habit.sleepCutoffMinute,
-            maxAllowedMinutes = habit.targetValue.coerceIn(1, 30)
-        )
-        _feedback.update { it.copy(lastSleepAudit = report) }
-        if (!report.permissionGranted) {
-            postError(report.summary)
-            return
-        }
         viewModelScope.launch {
-            val delta = if (report.violated) -habit.penaltyPoints else habit.rewardPoints
-            val nextFailures = if (report.violated) habit.recentFailures + 1 else habit.recentFailures
-            val nextSuccesses = if (report.violated) habit.recentSuccesses else habit.recentSuccesses + 1
-            repository.updateHabit(
-                habit.id,
-                mapOf(
-                    "recentFailures" to nextFailures,
-                    "recentSuccesses" to nextSuccesses
+            val report = withContext(Dispatchers.IO) {
+                EarlySleepBacktrackVerifier.auditLastNightSleep(
+                    context = appContext,
+                    cutoffHour = habit.sleepCutoffHour,
+                    cutoffMinute = habit.sleepCutoffMinute,
+                    maxAllowedMinutes = habit.targetValue.coerceIn(1, 30)
                 )
-            )
-            val res = repository.applyRuleScoreChange(
-                currentProfile = profile,
-                delta = delta,
-                reason = if (report.violated) "早睡回溯违约：${habit.title}" else "早睡回溯守约：${habit.title}",
-                evidenceSummary = report.summary,
-                sourceModule = LedgerSourceModule.EARLY_SLEEP,
-                updateStreak = true,
-                succeededStreak = !report.violated,
-                spawnPhysicalDebtOnViolation = report.violated
-            )
-            res.onSuccess { destroyed ->
-                if (destroyed) {
-                    privacySandbox.destroyLocalSnap()
-                    _feedback.update { it.copy(snapVersion = it.snapVersion + 1) }
+            }
+            _feedback.update { it.copy(lastSleepAudit = report) }
+            val windowEnd = report.windowEndMs
+            if (windowEnd == null) {
+                postError(report.summary)
+                return@launch
+            }
+
+            // Before 06:30 the latest completed window still belongs to yesterday morning.
+            val auditDate = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(windowEnd))
+            sleepAuditMutex.withLock {
+                if (privacySandbox.lastSleepAuditDate.first() == auditDate) {
+                    postBanner("${auditDate} 清晨的早睡回溯已结算，本次仅刷新报告，不重复计分、调整连胜或生成债务。")
+                    return@launch
                 }
-                postBanner(report.summary)
-                checkHabitCalibration(habit.copy(recentFailures = nextFailures, recentSuccesses = nextSuccesses))
-            }.onFailure { postError(it.localizedMessage ?: "结算早睡记录失败") }
+                val profile = currentProfileOrNull() ?: return@launch
+                val destroyed = repository.applyRuleScoreChange(
+                    currentProfile = profile,
+                    delta = if (report.violated) -habit.penaltyPoints else habit.rewardPoints,
+                    reason = if (report.violated) "早睡回溯违约：${habit.title}" else "早睡回溯守约：${habit.title}",
+                    evidenceSummary = report.summary,
+                    sourceModule = LedgerSourceModule.EARLY_SLEEP,
+                    updateStreak = true,
+                    succeededStreak = !report.violated,
+                    spawnPhysicalDebtOnViolation = report.violated
+                ).getOrElse {
+                    postError(it.localizedMessage ?: "结算早睡记录失败")
+                    return@launch
+                }
+                privacySandbox.setLastSleepAuditDate(auditDate)
+                val snapCleared = !destroyed || clearLocalSnap()
+
+                val nextFailures = if (report.violated) habit.recentFailures + 1 else habit.recentFailures
+                val nextSuccesses = if (report.violated) habit.recentSuccesses else habit.recentSuccesses + 1
+                repository.updateHabit(
+                    habit.id,
+                    mapOf("recentFailures" to nextFailures, "recentSuccesses" to nextSuccesses)
+                ).onSuccess {
+                    if (snapCleared) postBanner(report.summary)
+                    checkHabitCalibration(habit.copy(recentFailures = nextFailures, recentSuccesses = nextSuccesses))
+                }.onFailure { postError("早睡回溯已结算，习惯统计保存失败。") }
+            }
         }
     }
 
@@ -751,11 +800,25 @@ class QiFeiViewModel(
 
     fun setHabitStatus(habit: HabitRule, status: HabitStatus) {
         viewModelScope.launch {
+            if (status == HabitStatus.ACTIVE) {
+                val current = habitsState.first { it !is DataState.Loading }
+                if (current !is DataState.Success) {
+                    postError("无法读取活跃习惯数量，请稍后再启用。")
+                    return@launch
+                }
+                val activeCount = current.data.count {
+                    it.id != habit.id && it.resolvedStatus() == HabitStatus.ACTIVE
+                }
+                if (activeCount >= 3) {
+                    postError("防暴走初筛生效：同时最多保持 3 个活跃习惯，请先将其他习惯移入休眠态后再启用")
+                    return@launch
+                }
+            }
             repository.updateHabit(habit.id, mapOf("status" to status.name))
                 .onSuccess {
                     dismissCalibrationDialog()
                     postBanner("契约「${habit.title}」状态已更新为 ${status.name}")
-                }
+                }.onFailure { postError(it.localizedMessage ?: "更新习惯状态失败") }
         }
     }
 
@@ -785,10 +848,7 @@ class QiFeiViewModel(
                         spawnPhysicalDebtOnViolation = delta < 0
                     )
                     settle.onSuccess { destroyed ->
-                        if (destroyed) {
-                            privacySandbox.destroyLocalSnap()
-                            _feedback.update { it.copy(snapVersion = it.snapVersion + 1) }
-                        }
+                        if (destroyed && !clearLocalSnap()) return@launch
                     }
                 }
                 postBanner(result.verdictMessage)
@@ -863,10 +923,7 @@ class QiFeiViewModel(
                     succeededStreak = grade.passed
                 )
                 res.onSuccess { destroyed ->
-                    if (destroyed) {
-                        privacySandbox.destroyLocalSnap()
-                        _feedback.update { it.copy(snapVersion = it.snapVersion + 1) }
-                    }
+                    if (destroyed && !clearLocalSnap()) return@launch
                 }
                 postBanner(if (grade.passed) "微抽查通过！剩余 +${item.provisionalPoints} 分已转正：${grade.feedback}" else "抽查未通过（-${item.provisionalPoints}）：${grade.feedback}")
             } catch (e: TimeoutCancellationException) {
@@ -902,9 +959,7 @@ class QiFeiViewModel(
                     )
                     res.onSuccess { destroyed ->
                         if (destroyed) {
-                            privacySandbox.destroyLocalSnap()
-                            _feedback.update { it.copy(snapVersion = it.snapVersion + 1) }
-                            postBanner("体能还债完成且规则分恢复！阴暗潮湿态已驱散！")
+                            if (clearLocalSnap()) postBanner("体能还债完成且规则分恢复！阴暗潮湿态已驱散！")
                         } else {
                             postBanner("体能还债清零！戴罪立功规则分 +5！")
                         }

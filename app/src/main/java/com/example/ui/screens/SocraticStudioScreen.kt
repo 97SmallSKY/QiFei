@@ -53,6 +53,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,6 +67,8 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.example.R
 import com.example.data.VoiceRecorderHelper
 import com.example.domain.CrystallizationCard
@@ -94,6 +97,7 @@ fun SocraticStudioScreen(
     onToggleMentorStyle: () -> Unit,
     onStartSession: (domain: String, title: String, track: DifficultyTrack, clueId: String) -> Unit,
     onSaveDraft: (SocraticSession, String, String) -> Unit,
+    onSaveFeynmanDraft: (SocraticSession, String) -> Unit,
     onRequestHint: (SocraticSession, String, String, MultimodalClue?, Boolean) -> Unit,
     onDowngradeBaseline: (SocraticSession) -> Unit,
     onDismissCircuitBreaker: () -> Unit,
@@ -190,6 +194,7 @@ fun SocraticStudioScreen(
                     linkedClue = linkedClue,
                     aiBusy = aiBusy,
                     onSaveDraft = onSaveDraft,
+                    onSaveFeynmanDraft = onSaveFeynmanDraft,
                     onRequestHint = { draft, stuck ->
                         val nextState = SocraticStateEngine.nextHintState(activeSession.resolvedState())
                         if (nextState == SocraticState.HINT_L3) {
@@ -471,6 +476,7 @@ private fun ActiveSocraticWorkspace(
     linkedClue: MultimodalClue?,
     aiBusy: Boolean,
     onSaveDraft: (SocraticSession, String, String) -> Unit,
+    onSaveFeynmanDraft: (SocraticSession, String) -> Unit,
     onRequestHint: (String, String) -> Unit,
     onEnterFeynman: (String, String) -> Unit,
     onSubmitFeynman: (String, ByteArray?) -> Unit
@@ -482,6 +488,24 @@ private fun ActiveSocraticWorkspace(
     var draftText by remember(session.id) { mutableStateOf(session.draftText) }
     var stuckPoint by remember(session.id) { mutableStateOf(session.stuckPoint) }
     var feynmanText by remember(session.id) { mutableStateOf(session.feynmanDraft) }
+    var draftChanged by remember(session.id) { mutableStateOf(false) }
+    var feynmanChanged by remember(session.id) { mutableStateOf(false) }
+
+    val savePendingDrafts by rememberUpdatedState {
+        if (draftChanged) {
+            onSaveDraft(session, draftText, stuckPoint)
+            draftChanged = false
+        }
+        if (feynmanChanged) {
+            onSaveFeynmanDraft(session, feynmanText)
+            feynmanChanged = false
+        }
+    }
+    LaunchedEffect(session.id, draftText, stuckPoint, feynmanText) {
+        delay(800L)
+        savePendingDrafts()
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { savePendingDrafts() }
 
     val voiceRecorder = remember { VoiceRecorderHelper(context) }
     var isRecording by remember { mutableStateOf(false) }
@@ -489,8 +513,11 @@ private fun ActiveSocraticWorkspace(
 
     var showMicDeniedDialog by remember { mutableStateOf(false) }
 
-    DisposableEffect(Unit) {
-        onDispose { voiceRecorder.stopAndDiscard() }
+    DisposableEffect(session.id) {
+        onDispose {
+            savePendingDrafts()
+            voiceRecorder.stopAndDiscard()
+        }
     }
 
     val micPermLauncher = rememberLauncherForActivityResult(
@@ -573,7 +600,10 @@ private fun ActiveSocraticWorkspace(
                 // Locked / Hinting draft pad (STRICTLY NO "Show Answer" button!)
                 OutlinedTextField(
                     value = draftText,
-                    onValueChange = { draftText = it },
+                    onValueChange = {
+                        draftText = it
+                        draftChanged = true
+                    },
                     label = { Text("独立推演草稿板（AI 缄默期）") },
                     placeholder = { Text("写下你的推演路径、错误猜想或尝试拆解的过程，敷衍输入“不会”会被退回…") },
                     minLines = 4,
@@ -581,7 +611,10 @@ private fun ActiveSocraticWorkspace(
                 )
                 OutlinedTextField(
                     value = stuckPoint,
-                    onValueChange = { stuckPoint = it },
+                    onValueChange = {
+                        stuckPoint = it
+                        draftChanged = true
+                    },
                     label = { Text("我目前卡在哪个具体转折点？") },
                     placeholder = { Text("例如：推到第二步时，不知道为什么局部最优不能合并…") },
                     minLines = 2,
@@ -608,7 +641,7 @@ private fun ActiveSocraticWorkspace(
 
                     Button(
                         onClick = {
-                            onSaveDraft(session, draftText, stuckPoint)
+                            savePendingDrafts()
                             onEnterFeynman(draftText, stuckPoint)
                         },
                         enabled = !aiBusy,
@@ -641,7 +674,10 @@ private fun ActiveSocraticWorkspace(
 
                 OutlinedTextField(
                     value = feynmanText,
-                    onValueChange = { feynmanText = it },
+                    onValueChange = {
+                        feynmanText = it
+                        feynmanChanged = true
+                    },
                     label = { Text("用你自己的话完整复述收获") },
                     minLines = 4,
                     modifier = Modifier.fillMaxWidth().testTag("feynman_input")
