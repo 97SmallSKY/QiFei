@@ -40,8 +40,10 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -85,6 +87,7 @@ import com.example.domain.CalibrationAction
 import com.example.domain.CrystallizationCard
 import com.example.domain.DifficultyTrack
 import com.example.domain.GoalCalibrationEngine
+import com.example.domain.HabitCadence
 import com.example.domain.SocraticState
 import com.example.domain.ThemeState
 import com.example.domain.reforgeId
@@ -107,9 +110,6 @@ import com.example.viewmodel.QiFeiViewModel
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -372,10 +372,25 @@ private fun QiFeiAuthenticatedShell(
             delay((nextDeadline ?: nextMinute) - value)
         }
     }
-    val day = remember(now) { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(now)) }
     val habitIds = remember(habits) { habits.map { it.id } }
-    val checkIns = remember(vm, habitIds, day) { vm.privacySandbox.completedHabitIds(habitIds, day) }
-    val completed by checkIns.collectAsStateWithLifecycle(initialValue = emptySet())
+    val histories = remember(vm, habitIds) { vm.privacySandbox.observeHabitCheckInHistory(habitIds) }
+    val times by histories.collectAsStateWithLifecycle(initialValue = emptyMap())
+    val actions by vm.privacySandbox.habitActions.collectAsStateWithLifecycle(initialValue = emptyList())
+    val progress = remember(habits, times, now) {
+        val current = System.currentTimeMillis()
+        habits.associate { habit ->
+            habit.id to HabitCadence.fromHabit(habit).progressInCurrentPeriod(times[habit.id].orEmpty(), current)
+        }
+    }
+    val completed = progress.filterValues { it.completed }.keys
+    val undoable = remember(habits, actions, progress, now) {
+        val last = actions.associateBy { it.habitId }
+        habits.filter { habit ->
+            if ((progress[habit.id]?.doneCount ?: 0) > 0) return@filter true
+            val time = last[habit.id]?.checkinTimestampMs ?: return@filter false
+            time >= HabitCadence.fromHabit(habit).currentWindowBounds(now).first
+        }.mapTo(mutableSetOf()) { it.id }
+    }
     fun practice(id: String? = null) {
         requestedSession = id
         materials = false
@@ -412,11 +427,14 @@ private fun QiFeiAuthenticatedShell(
         selectedTab = 0
     }
 
-    LaunchedEffect(feedback.bannerMessage, feedback.errorMessage) {
+    LaunchedEffect(feedback.bannerMessage, feedback.errorMessage, feedback.bannerUndo) {
         val msg = feedback.errorMessage ?: feedback.bannerMessage
         if (!msg.isNullOrBlank()) {
-            snackbarHostState.showSnackbar(msg.displayText())
+            val undo = feedback.bannerUndo
+            val result = if (undo == null) snackbarHostState.showSnackbar(msg.displayText())
+                else snackbarHostState.showSnackbar(msg.displayText(), actionLabel = "撤销", duration = SnackbarDuration.Long)
             vm.clearMessages()
+            if (result == SnackbarResult.ActionPerformed && undo != null) vm.undoLastHabitAction(undo.habitId)
         }
     }
 
@@ -517,6 +535,7 @@ private fun QiFeiAuthenticatedShell(
                                                 else scope.launch { snackbarHostState.showSnackbar(userEmail ?: "已登录 Google 账号") }
                                             },
                                             onThink = ::practice,
+                                            periodProgress = progress, undoableIds = undoable, onUndo = vm::undoLastHabitAction,
                                             onSuccess = vm::recordHabitSuccess,
                                             onSleep = {
                                                 if (EarlySleepBacktrackVerifier.hasUsageStatsPermission(context)) vm.runEarlySleepBacktrack(it)
@@ -590,6 +609,7 @@ private fun QiFeiAuthenticatedShell(
                                             requestedTool = requestedTool,
                                             onToolOpened = { requestedTool = null },
                                             completedIds = completed,
+                                            periodProgress = progress, undoableIds = undoable, onUndo = vm::undoLastHabitAction,
                                             requestedReviewId = requestedReviewId,
                                             onReviewOpened = { requestedReviewId = null },
                                             profile = profile,

@@ -99,15 +99,19 @@ import com.example.domain.DebtStatus
 import com.example.domain.DelayedReviewItem
 import com.example.domain.ExerciseType
 import com.example.domain.GoalCalibrationEngine
+import com.example.domain.HabitCadence
 import com.example.domain.HabitModuleType
 import com.example.domain.HabitRule
 import com.example.domain.HabitStatus
+import com.example.domain.PeriodProgress
 import com.example.domain.PhysicalDebt
 import com.example.domain.ReviewStatus
 import com.example.domain.RuleScoreEngine
 import com.example.domain.ScoreLedgerEntry
 import com.example.domain.ThemeState
 import com.example.domain.UserProfile
+import com.example.domain.sleepLimitMinutes
+import com.example.ui.components.HabitEditorSheet
 import com.example.ui.components.UsageAccessGuideDialog
 import com.example.ui.components.openUsageAccessSettings
 import com.example.ui.components.rememberLifecyclePermissionState
@@ -155,7 +159,10 @@ fun ContractsAndPetScreen(
     requestedTool: HabitTool? = null,
     onToolOpened: () -> Unit = {},
     completedIds: Set<String> = emptySet(),
-    fullLedger: StateFlow<DataState<List<ScoreLedgerEntry>>>? = null
+    fullLedger: StateFlow<DataState<List<ScoreLedgerEntry>>>? = null,
+    periodProgress: Map<String, PeriodProgress> = emptyMap(),
+    undoableIds: Set<String> = emptySet(),
+    onUndo: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val qiFeiColors = LocalQiFeiColors.current
@@ -249,11 +256,11 @@ fun ContractsAndPetScreen(
 
     val habitDraft = when (habitDraftId) {
         null -> null
-        "" -> HabitRule(domain = "自我约束", moduleType = HabitModuleType.EARLY_SLEEP.name, targetValue = 3, unit = "分钟")
+        "" -> HabitRule(domain = "自律", unit = "次/天")
         else -> habits.firstOrNull { it.id == habitDraftId }
     }
     habitDraft?.let { original ->
-        HabitContractDialog(
+        HabitEditorSheet(
             habit = original,
             activeCount = activeCount,
             onSave = { rule ->
@@ -266,7 +273,7 @@ fun ContractsAndPetScreen(
                     )
                 } else {
                     onEditHabit(
-                        original, rule.title, rule.targetDesc, rule.targetValue, rule.unit,
+                        rule, rule.title, rule.targetDesc, rule.targetValue, rule.unit,
                         rule.penaltyPoints, rule.sleepCutoffHour, rule.sleepCutoffMinute
                     )
                 }
@@ -337,7 +344,7 @@ fun ContractsAndPetScreen(
         item(key = "waterline") { MoLingPetCard(profile, ledger) }
         item(key = "contracts") {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("每日习惯（$activeCount/3）", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                Text("进行中习惯（$activeCount/3）", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
                 TextButton(onClick = { habitDraftId = "" }, modifier = Modifier.testTag("create_habit_button")) {
                     Text("+ 新建习惯")
                 }
@@ -364,8 +371,11 @@ fun ContractsAndPetScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text(habit.displayTitle, style = MaterialTheme.typography.titleMedium)
-                                Text(habit.displayTarget.ifBlank { "每日目标 ${habit.targetValue} ${habit.unit}" },
-                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (!complete && habit.displayTarget.isNotBlank()) {
+                                    Text(habit.displayTarget.removePrefix("${HabitCadence.fromHabit(habit).formatSummary()} · "),
+                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                periodProgress[habit.id]?.let { HabitProgress(habit, it) }
                             }
                             Box {
                                 IconButton(onClick = { menu = true }, modifier = Modifier.testTag("habit_menu_${habit.id}")) {
@@ -388,19 +398,21 @@ fun ContractsAndPetScreen(
                                 }
                             }
                         }
-                        if (active) {
+                        if (active || habit.id in undoableIds) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
-                                    Text("近期完成率 $rate%", style = MaterialTheme.typography.bodySmall)
-                                    if (diagnosis.action != CalibrationAction.NONE) {
+                                    if (!complete) Text("近期完成率 $rate%", style = MaterialTheme.typography.bodySmall)
+                                    if (!complete && diagnosis.action != CalibrationAction.NONE) {
                                         TextButton(onClick = { onCheckHabitCalibration(habit) },
                                             modifier = Modifier.testTag("calibrate_habit_${habit.id}")) { Text("调整建议") }
                                     }
                                 }
-                                Button(onClick = { onRecordHabitSuccess(habit) }, enabled = !complete,
+                                if (habit.id in undoableIds) TextButton(onClick = { onUndo(habit.id) },
+                                    modifier = Modifier.testTag("habit_undo_${habit.id}")) { Text("撤销") }
+                                if (active && !complete) Button(onClick = { onRecordHabitSuccess(habit) },
                                     shape = MaterialTheme.shapes.small,
                                     modifier = Modifier.heightIn(min = 48.dp).testTag("habit_success_button_${habit.id}")) {
-                                    Text(if (complete) "已完成" else "完成打卡 (+${habit.rewardPoints})")
+                                    Text("完成打卡 (+${habit.rewardPoints})")
                                 }
                             }
                         } else Text(if (habit.resolvedStatus() == HabitStatus.DORMANT) "休眠" else "备选列表")
@@ -478,7 +490,7 @@ fun ContractsAndPetScreen(
                                 Text(
                                     text = if (sleepHabit != null) {
                                         val cutoff = "%02d:%02d".format(sleepHabit.sleepCutoffHour, sleepHabit.sleepCutoffMinute)
-                                        "核对「${sleepHabit.displayTitle}」从 $cutoff 到清晨 06:30 的使用记录。忽略不足 30 秒的使用，累计超过 ${sleepHabit.targetValue.coerceIn(1, 30)} 分钟算未达标。"
+                                        "核对「${sleepHabit.displayTitle}」从 $cutoff 到清晨 06:30 的使用记录。忽略不足 30 秒的使用，累计超过 ${sleepHabit.sleepLimitMinutes} 分钟算未达标。"
                                     } else "启用早睡习惯后，可以在清晨核对昨晚的手机使用记录。",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -831,136 +843,6 @@ private fun MoLingPetCard(profile: UserProfile?, ledger: List<ScoreLedgerEntry>)
             }
         }
     }
-}
-
-@Composable
-private fun HabitContractDialog(
-    habit: HabitRule,
-    activeCount: Int,
-    onSave: (HabitRule) -> Unit,
-    onDismiss: () -> Unit
-) {
-    val editing = habit.id.isNotEmpty()
-    val cap = GoalCalibrationEngine.checkParallelHabitCap(activeCount)
-    val bench = !editing && cap.action == CalibrationAction.MOVE_TO_BENCH_POOL
-    var title by rememberSaveable { mutableStateOf(habit.displayTitle) }
-    var description by rememberSaveable { mutableStateOf(habit.displayTarget) }
-    var module by rememberSaveable { mutableStateOf(habit.resolvedModuleType()) }
-    var target by rememberSaveable { mutableStateOf(habit.targetValue.toString()) }
-    var unit by rememberSaveable { mutableStateOf(habit.unit) }
-    var penalty by rememberSaveable { mutableStateOf(habit.penaltyPoints.toString()) }
-    var hour by rememberSaveable { mutableStateOf(habit.sleepCutoffHour.toString()) }
-    var minute by rememberSaveable { mutableStateOf(habit.sleepCutoffMinute.toString()) }
-    val numberKeys = KeyboardOptions(keyboardType = KeyboardType.Number)
-    val isSleep = module == HabitModuleType.EARLY_SLEEP
-    val targetValue = target.toIntOrNull() ?: 0
-    val penaltyPoints = penalty.toIntOrNull() ?: 0
-    val cutoffHour = if (isSleep) hour.toIntOrNull() ?: -1 else habit.sleepCutoffHour
-    val cutoffMinute = if (isSleep) minute.toIntOrNull() ?: -1 else habit.sleepCutoffMinute
-    val maxPenalty = if (editing) 50 else 30
-    val valid = title.isNotBlank() && unit.isNotBlank() && (!editing || description.isNotBlank()) &&
-        targetValue in 1..100000 && penaltyPoints in 1..maxPenalty && cutoffHour in 0..23 && cutoffMinute in 0..59
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(if (editing) "编辑习惯" else "新建习惯") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (bench) {
-                    Surface(color = LocalQiFeiColors.current.sealContainer, shape = MaterialTheme.shapes.small) {
-                        Text("最多同时 3 个习惯，新习惯会放入备选列表。", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(8.dp))
-                    }
-                }
-                OutlinedTextField(
-                    value = title, onValueChange = { title = it.take(80) },
-                    label = { Text("习惯名称") }, singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("habit_title_input")
-                )
-                if (!editing) {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        for (type in HabitModuleType.entries) {
-                            val (name, amount, measure) = when (type) {
-                                HabitModuleType.EARLY_SLEEP -> Triple("早睡", "3", "分钟")
-                                HabitModuleType.DELAYED_REVIEW -> Triple("延迟复查", "20", "词")
-                                HabitModuleType.SPENDING_BUDGET -> Triple("预算", "200", "元")
-                                HabitModuleType.DEEP_THINKING -> Triple("深度思考", "1", "题")
-                                HabitModuleType.PHYSICAL_DEBT -> Triple("体能", "20", "次")
-                            }
-                            FilterChip(
-                                selected = module == type,
-                                onClick = { module = type; unit = measure; target = amount },
-                                label = { Text(name) }
-                            )
-                        }
-                    }
-                }
-                OutlinedTextField(
-                    value = description, onValueChange = { description = it.take(120) },
-                    label = { Text(if (editing) "目标说明" else "目标说明（选填）") },
-                    maxLines = 3, modifier = Modifier.fillMaxWidth().testTag("habit_description_input")
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = target, onValueChange = { target = it.filter(Char::isDigit) },
-                        label = { Text("目标值") }, keyboardOptions = numberKeys, singleLine = true,
-                        isError = targetValue !in 1..100000,
-                        modifier = Modifier.weight(1f).testTag("habit_target_input")
-                    )
-                    OutlinedTextField(
-                        value = unit, onValueChange = { unit = it.take(20) },
-                        label = { Text("单位") }, singleLine = true, modifier = Modifier.weight(1f)
-                    )
-                }
-                OutlinedTextField(
-                    value = penalty, onValueChange = { penalty = it.filter(Char::isDigit) },
-                    label = { Text("未达标扣分（1 到 $maxPenalty）") }, keyboardOptions = numberKeys, singleLine = true,
-                    isError = penaltyPoints !in 1..maxPenalty,
-                    modifier = Modifier.fillMaxWidth().testTag("habit_penalty_input")
-                )
-                if (isSleep) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = hour, onValueChange = { hour = it.filter(Char::isDigit).take(2) },
-                            label = { Text("早睡时") }, keyboardOptions = numberKeys, singleLine = true,
-                            isError = cutoffHour !in 0..23, modifier = Modifier.weight(1f)
-                        )
-                        OutlinedTextField(
-                            value = minute, onValueChange = { minute = it.filter(Char::isDigit).take(2) },
-                            label = { Text("早睡分") }, keyboardOptions = numberKeys, singleLine = true,
-                            isError = cutoffMinute !in 0..59, modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    onSave(habit.copy(
-                        title = if (title == habit.displayTitle) habit.title else title.trim(),
-                        moduleType = module.name,
-                        status = if (bench) HabitStatus.BENCH_POOL.name else habit.status,
-                        targetDesc = if (editing && description == habit.displayTarget) habit.targetDesc
-                            else description.trim().ifBlank { "每日目标 $targetValue ${unit.trim()}" },
-                        targetValue = targetValue,
-                        unit = unit.trim(),
-                        penaltyPoints = penaltyPoints,
-                        sleepCutoffHour = cutoffHour,
-                        sleepCutoffMinute = cutoffMinute
-                    ))
-                },
-                enabled = valid,
-                modifier = Modifier.testTag("save_habit_button")
-            ) {
-                Text(when {
-                    editing -> "保存修改"
-                    bench -> "放入备选列表"
-                    else -> "新建习惯"
-                })
-            }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
-    )
 }
 
 @Composable

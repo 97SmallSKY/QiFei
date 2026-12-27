@@ -48,7 +48,10 @@ internal fun TodayDashboardScreen(
     onSync: () -> Unit, onThink: (String?) -> Unit, onSuccess: (HabitRule) -> Unit,
     onSleep: (HabitRule) -> Unit, onSlip: (HabitRule) -> Unit, onCalibrate: (HabitRule) -> Unit,
     onLaunchReforge: (CrystallizationCard) -> Unit, onOpenReview: (DelayedReviewItem) -> Unit,
-    onExercise: () -> Unit, lastSessionId: String? = null, focusSeconds: Int = 0
+    onExercise: () -> Unit, lastSessionId: String? = null, focusSeconds: Int = 0,
+    periodProgress: Map<String, PeriodProgress> = emptyMap(),
+    undoableIds: Set<String> = emptySet(),
+    onUndo: (String) -> Unit = {}
 ) {
     val midnight = Calendar.getInstance().apply {
         timeInMillis = now
@@ -72,7 +75,7 @@ internal fun TodayDashboardScreen(
     val exercises = debts.count { it.resolvedStatus() == DebtStatus.PENDING }
     // 复习和运动完成后隐藏任务行，进度条仍保留今天已完成的数量。
     val finishedExtras = debts.count {
-        it.resolvedStatus() == DebtStatus.REDEEMED && (it.updatedAt?.toDate()?.time ?: 0L) in start..now
+        it.resolvedStatus() == DebtStatus.REDEEMED && it.completedAmount > 0 && (it.updatedAt?.toDate()?.time ?: 0L) in start..now
     } + reviews.count {
         it.resolvedStatus() == ReviewStatus.PASSED && (it.updatedAt?.toDate()?.time ?: 0L) in start..now
     } + cards.count {
@@ -157,13 +160,14 @@ internal fun TodayDashboardScreen(
                     }
                     Column(Modifier.weight(1f)) {
                         Text(habit.displayTitle, style = type.titleMedium)
-                        Text(if (sleep) "%02d:%02d 前入睡".format(habit.sleepCutoffHour, habit.sleepCutoffMinute)
-                            else "${habit.targetValue} ${habit.unit} · +${habit.rewardPoints} 分",
+                        if (sleep && !complete) Text("%02d:%02d 前入睡".format(habit.sleepCutoffHour, habit.sleepCutoffMinute),
                             style = type.bodySmall, color = colors.onSurfaceVariant)
+                        periodProgress[habit.id]?.let { HabitProgress(habit, it) }
                     }
-                    if (complete) Text("已完成", Modifier.padding(end = 8.dp), color = colors.primary, style = type.labelLarge)
-                    else if (sleep) TextButton(onClick = { onSleep(habit) }) { Text("核验昨晚") }
-                    else Box {
+                    if (habit.id in undoableIds) TextButton(onClick = { onUndo(habit.id) },
+                        modifier = Modifier.testTag("today_undo_${habit.id}")) { Text("撤销") }
+                    if (!complete && sleep) TextButton(onClick = { onSleep(habit) }) { Text("核验昨晚") }
+                    else if (!complete) Box {
                         IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreHoriz, "习惯操作") }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                             DropdownMenuItem(text = { Text("今天没做到 (-${habit.penaltyPoints})") },
@@ -198,4 +202,28 @@ internal fun TodayDashboardScreen(
             Text("今天的事都做完了，安心休息吧。", color = colors.primary, style = type.titleMedium)
         }
     }
+}
+
+@Composable
+internal fun HabitProgress(habit: HabitRule, progress: PeriodProgress) {
+    val cadence = HabitCadence.fromHabit(habit)
+    val colors = MaterialTheme.colorScheme
+    val daily = cadence.periodType == HabitPeriodType.DAILY
+    val custom = cadence.periodType == HabitPeriodType.CUSTOM_DAYS
+    val label = when {
+        daily && progress.completed -> "今日已完成"
+        daily -> progress.label
+        custom && !progress.completed -> "${progress.label} · 剩余 ${progress.remainingDays} 天"
+        custom -> progress.label
+        else -> "${cadence.formatSummary()} · ${progress.label}"
+    }
+    Surface(shape = MaterialTheme.shapes.small,
+        color = if (progress.completed) colors.surfaceContainer else colors.secondaryContainer) {
+        Text(label, Modifier.padding(horizontal = 8.dp, vertical = 4.dp), style = MaterialTheme.typography.labelMedium,
+            color = if (progress.completed) colors.onSurfaceVariant else colors.onSecondaryContainer)
+    }
+    if (!daily && !progress.completed) LinearProgressIndicator(
+        progress = { progress.doneCount.toFloat() / progress.targetCount },
+        modifier = Modifier.fillMaxWidth().padding(top = 6.dp).height(3.dp)
+    )
 }

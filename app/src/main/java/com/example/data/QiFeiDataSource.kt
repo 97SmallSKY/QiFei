@@ -11,6 +11,7 @@ import com.example.domain.MAX_EPIPHANIES
 import com.example.domain.MAX_THINK_MINUTES
 import com.example.domain.MentorStyle
 import com.example.domain.MultimodalClue
+import com.example.domain.PetUpdateSnapshot
 import com.example.domain.PhysicalDebt
 import com.example.domain.ReviewStatus
 import com.example.domain.RuleScoreEngine
@@ -25,18 +26,76 @@ import kotlinx.coroutines.flow.Flow
 internal val starterHabits = listOf(
     HabitRule(
         title = "子时前收心早睡", domain = "作息节律", moduleType = HabitModuleType.EARLY_SLEEP.name,
-        targetDesc = "23:30 - 06:30 娱乐应用累计不超 3 分钟", targetValue = 3, unit = "分钟"
+        targetDesc = "23:30 - 06:30 娱乐应用累计不超 3 分钟", targetValue = 1, unit = "次/天"
     ),
     HabitRule(
-        title = "每日深度闭关一题", domain = "深度思考",
-        targetDesc = "完成独立草稿推演与费曼复述结晶", unit = "题"
+        title = "深度思考", domain = "深度思考",
+        targetDesc = "每周 2 次 · 独立推演并完成复述整理", targetValue = 2, unit = "题/周"
     )
 )
 
 // 业务记录与账本必须一起保存，避免断网后只留下已完成的题目或已还清的债务。
 sealed interface ScoreAction
 data class SessionCompletion(val session: SocraticSession, val card: CrystallizationCard) : ScoreAction
-data class HabitCheckIn(val habitId: String) : ScoreAction
+class HabitCheckIn(val habitId: String, val timestampMs: Long = System.currentTimeMillis()) : ScoreAction {
+    // 使用事务实际读到的分数和次数，避免连点时界面还停留在上一笔。
+    lateinit var receipt: LastHabitActionUndo
+        private set
+
+    internal fun record(habit: HabitRule, base: UserProfile, delta: Int, entryId: String, debtId: String?) {
+        receipt = LastHabitActionUndo(
+            habitId, habit.title, delta > 0, (base.ruleScore + delta).coerceIn(0, 200) - base.ruleScore,
+            base.ruleScore, base.streakDays, base.emberCount,
+            PetUpdateSnapshot(base.petHealth, base.petLevel, base.petLazyStreak, base.petRecoveryStreak,
+                base.petRunaway, base.petNote),
+            timestampMs, debtId, habit.recentSuccesses, habit.recentFailures, entryId
+        )
+    }
+}
+
+data class LastHabitActionUndo(
+    val habitId: String, val habitTitle: String, val wasSuccess: Boolean, val deltaApplied: Int,
+    val previousScore: Int, val previousStreak: Int, val previousEmbers: Int,
+    val previousPetState: PetUpdateSnapshot, val checkinTimestampMs: Long, val spawnedDebtId: String?,
+    val previousRecentSuccesses: Int, val previousRecentFailures: Int, val entryId: String,
+    val auditDate: String? = null,
+    val streakEntryId: String? = entryId.takeIf { it.streakDay() != null },
+    val nextSameDay: LastHabitActionUndo? = null
+) : ScoreAction {
+    // 同一天先完成阅读、再运动，单独撤销阅读时由运动继续占用当天的连胜名额。
+    val reversalId get() = if (nextSameDay != null) "transfer_$entryId" else "undo_${streakEntryId ?: entryId}"
+
+    internal fun reverseCount(habit: HabitRule): HabitRule = if (wasSuccess) {
+        habit.copy(recentSuccesses = if (previousRecentSuccesses == 1000) habit.recentSuccesses
+            else (habit.recentSuccesses - 1).coerceAtLeast(0))
+    } else {
+        habit.copy(recentFailures = if (previousRecentFailures == 1000) habit.recentFailures
+            else (habit.recentFailures - 1).coerceAtLeast(0))
+    }
+
+    internal fun reverseProfile(base: UserProfile, latestDay: Int?): Pair<UserProfile, Boolean> {
+        val (settled, destroy) = base.settle(-deltaApplied, 0, 0, false, false, 0)
+        // 只恢复本次打卡推进的连胜。跨天撤销不能覆盖后来日期的墨灵状态。
+        if (latestDay != null && latestDay > ledgerDay(checkinTimestampMs)) return settled to destroy
+        val pet = previousPetState
+        val restored = settled.copy(
+            streakDays = previousStreak, emberCount = previousEmbers,
+            petHealth = if (settled.ruleScore == previousScore) pet.petHealth else settled.petHealth,
+            petLevel = pet.petLevel, petLazyStreak = pet.petLazyStreak,
+            petRecoveryStreak = pet.petRecoveryStreak, petRunaway = pet.petRunaway, petNote = pet.petNote
+        )
+        if (nextSameDay == null) return restored to destroy
+        val (replayed, _) = restored.copy(ruleScore = previousScore).settle(
+            nextSameDay.deltaApplied, 0, 0, true, nextSameDay.wasSuccess, 1
+        )
+        return restored.copy(
+            streakDays = replayed.streakDays, emberCount = replayed.emberCount,
+            petLevel = replayed.petLevel, petLazyStreak = replayed.petLazyStreak,
+            petRecoveryStreak = replayed.petRecoveryStreak, petRunaway = replayed.petRunaway, petNote = replayed.petNote
+        ) to destroy
+    }
+}
+
 data class DebtRedemption(val debtId: String, val completedAmount: Int) : ScoreAction
 data class NewReview(val item: DelayedReviewItem) : ScoreAction
 data class GradedReview(

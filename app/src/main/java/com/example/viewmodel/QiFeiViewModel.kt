@@ -8,14 +8,15 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.DampAmbientAudioPlayer
 import com.example.data.DebtRedemption
-import com.example.data.GradedReview
-import com.example.data.HabitCheckIn
-import com.example.data.NewReview
 import com.example.data.EarlySleepAuditReport
 import com.example.data.EarlySleepBacktrackVerifier
+import com.example.data.GradedReview
+import com.example.data.HabitCheckIn
 import com.example.data.IngestedClueResult
+import com.example.data.LastHabitActionUndo
 import com.example.data.LocalGuestQiFeiRepository
 import com.example.data.LocalPrivacySandbox
+import com.example.data.NewReview
 import com.example.data.QiFeiDataSource
 import com.example.data.QiFeiRepository
 import com.example.data.ReceiptAuditResult
@@ -23,6 +24,8 @@ import com.example.data.SessionCompletion
 import com.example.data.SocraticAiService
 import com.example.data.WebPageExtractor
 import com.example.data.decodeScaledBitmapFromUri
+import com.example.data.ledgerDay
+import com.example.data.streakDay
 import com.example.domain.BackgroundPolicy
 import com.example.domain.CARD_LINK
 import com.example.domain.CalibrationAction
@@ -34,7 +37,9 @@ import com.example.domain.DifficultyTrack
 import com.example.domain.EffortGateResult
 import com.example.domain.ExerciseType
 import com.example.domain.GoalCalibrationEngine
+import com.example.domain.HabitCadence
 import com.example.domain.HabitModuleType
+import com.example.domain.HabitPeriodType
 import com.example.domain.HabitRule
 import com.example.domain.HabitStatus
 import com.example.domain.LedgerSourceModule
@@ -50,6 +55,7 @@ import com.example.domain.SocraticStateEngine
 import com.example.domain.ThemeState
 import com.example.domain.UserProfile
 import com.example.domain.reforgeId
+import com.example.domain.sleepLimitMinutes
 import com.google.firebase.ai.type.FirebaseAIException
 import com.google.firebase.firestore.FirebaseFirestoreException
 import java.io.IOException
@@ -90,6 +96,7 @@ sealed interface DataState<out T> {
 data class TransientUiFeedback(
     val aiBusy: Boolean = false,
     val busyMessage: String = "",
+    val bannerUndo: LastHabitActionUndo? = null,
     val bannerMessage: String? = null,
     val errorMessage: String? = null,
     val circuitBreakerDialog: String? = null,
@@ -219,7 +226,7 @@ class QiFeiViewModel(
         (profileState.value as? DataState.Success)?.data
 
     fun clearMessages() {
-        _feedback.update { it.copy(bannerMessage = null, errorMessage = null) }
+        _feedback.update { it.copy(bannerMessage = null, errorMessage = null, bannerUndo = null) }
     }
 
     fun dismissCircuitBreaker() {
@@ -230,12 +237,12 @@ class QiFeiViewModel(
         _feedback.update { it.copy(calibrationDialog = null) }
     }
 
-    private fun postBanner(msg: String) {
-        _feedback.update { it.copy(bannerMessage = msg, errorMessage = null) }
+    private fun postBanner(msg: String, undo: LastHabitActionUndo? = null) {
+        _feedback.update { it.copy(bannerMessage = msg, errorMessage = null, bannerUndo = undo) }
     }
 
     private fun postError(msg: String) {
-        _feedback.update { it.copy(errorMessage = msg, bannerMessage = null) }
+        _feedback.update { it.copy(errorMessage = msg, bannerMessage = null, bannerUndo = null) }
     }
 
     // 同一按钮连续点击只提交一次。主线程启动后再检查，覆盖排队等待执行的点击。
@@ -751,11 +758,11 @@ class QiFeiViewModel(
             title = title.trim(),
             domain = domain.ifBlank { "自律契约" },
             moduleType = moduleType.name,
-            targetDesc = targetDesc.ifBlank { "每日守约 $targetValue $unit" },
+            targetDesc = targetDesc.ifBlank { "目标 $targetValue $unit" },
             targetValue = targetValue.coerceIn(1, 100000),
             unit = unit.ifBlank { "次" },
-            penaltyPoints = penaltyPoints.coerceIn(1, 30),
-            rewardPoints = penaltyPoints.coerceIn(1, 30),
+            penaltyPoints = penaltyPoints.coerceIn(1, 50),
+            rewardPoints = penaltyPoints.coerceIn(1, 50),
             sleepCutoffHour = sleepCutoffHour.coerceIn(0, 23),
             sleepCutoffMinute = sleepCutoffMinute.coerceIn(0, 59)
         )
@@ -811,6 +818,7 @@ class QiFeiViewModel(
                     "targetValue" to targetValue,
                     "unit" to measure,
                     "penaltyPoints" to penaltyPoints,
+                    "rewardPoints" to habit.rewardPoints,
                     "sleepCutoffHour" to sleepCutoffHour,
                     "sleepCutoffMinute" to sleepCutoffMinute
                 )
@@ -830,49 +838,11 @@ class QiFeiViewModel(
     private fun habitDateKey(date: Date = Date()): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(date)
 
     fun recordHabitSuccess(habit: HabitRule) {
-        if (habit.resolvedStatus() != HabitStatus.ACTIVE) {
-            postError("请先启用契约「${habit.title}」再打卡。")
-            return
-        }
-        viewModelScope.launch {
-            // 快速连点与早睡回溯共用同一段结算，后一笔读取前一笔保存的日期。
-            habitCheckInMutex.withLock {
-                val today = habitDateKey()
-                if (privacySandbox.getHabitSuccessDate(habit.id) == today) {
-                    postBanner("今日已完成「${habit.title}」守约打卡，明天继续保持！")
-                    return@launch
-                }
-                val profile = currentProfileOrNull() ?: return@launch postError("书院档案尚未加载，请稍后重试。")
-                val updated = habit.copy(recentSuccesses = (habit.recentSuccesses + 1).coerceAtMost(1000))
-                val source = when (habit.resolvedModuleType()) {
-                    HabitModuleType.EARLY_SLEEP -> LedgerSourceModule.EARLY_SLEEP
-                    HabitModuleType.DELAYED_REVIEW -> LedgerSourceModule.DELAYED_REVIEW
-                    HabitModuleType.PHYSICAL_DEBT -> LedgerSourceModule.PHYSICAL_DEBT
-                    HabitModuleType.SPENDING_BUDGET -> LedgerSourceModule.SPENDING_BUDGET
-                    HabitModuleType.DEEP_THINKING -> LedgerSourceModule.SOCRATIC
-                }
-                val recovered = repository.applyRuleScoreChange(
-                    currentProfile = profile,
-                    delta = habit.rewardPoints,
-                    reason = "契约守约打卡：${habit.title}",
-                    evidenceSummary = "$today 主动确认完成 ${habit.targetValue} ${habit.unit} · ${habit.targetDesc}",
-                    sourceModule = source,
-                    updateStreak = true,
-                    succeededStreak = true,
-                    action = HabitCheckIn(habit.id)
-                ).getOrElse {
-                    postError(it.localizedMessage ?: "守约打卡失败，请重试。")
-                    return@launch
-                }
-                privacySandbox.markHabitSuccessToday(habit.id, today)
-                val cleared = !recovered || clearLocalSnap()
-                checkHabitCalibration(updated)
-                if (cleared) {
-                    val message = if (recovered) "，已重回安全线并清除本地抓拍" else ""
-                    postBanner("「${habit.title}」守约成功，规则分 +${habit.rewardPoints}$message！")
-                }
-            }
-        }
+        viewModelScope.launch { settleHabit(habit, true) }
+    }
+
+    fun recordHonestSlip(habit: HabitRule) {
+        submitOnce("slip:${habit.id}") { settleHabit(habit, false) }
     }
 
     fun runEarlySleepBacktrack(habit: HabitRule) {
@@ -882,72 +852,116 @@ class QiFeiViewModel(
                     context = appContext,
                     cutoffHour = habit.sleepCutoffHour,
                     cutoffMinute = habit.sleepCutoffMinute,
-                    maxAllowedMinutes = habit.targetValue.coerceIn(1, 30)
+                    maxAllowedMinutes = habit.sleepLimitMinutes
                 )
             }
             _feedback.update { it.copy(lastSleepAudit = report) }
-            val windowEnd = report.windowEndMs
-            if (windowEnd == null) {
-                postError(report.summary)
-                return@launch
-            }
-
-            // 06:30 前回溯的是昨天的窗口，窗口日期和今天领取守约奖励的日期分开记。
-            val auditDate = habitDateKey(Date(windowEnd))
-            habitCheckInMutex.withLock {
-                val today = habitDateKey()
-                if (privacySandbox.lastSleepAuditDate.first() == auditDate ||
-                    (!report.violated && privacySandbox.getHabitSuccessDate(habit.id).orEmpty() >= auditDate)
-                ) {
-                    postBanner("${auditDate} 的早睡记录已结算，本次仅刷新报告。")
-                    return@launch
-                }
-                val profile = currentProfileOrNull() ?: return@launch postError("书院档案尚未加载，请稍后重试。")
-                val updated = if (report.violated) {
-                    habit.copy(recentFailures = (habit.recentFailures + 1).coerceAtMost(1000))
-                } else {
-                    habit.copy(recentSuccesses = (habit.recentSuccesses + 1).coerceAtMost(1000))
-                }
-                val destroyed = repository.applyRuleScoreChange(
-                    currentProfile = profile,
-                    delta = if (report.violated) -habit.penaltyPoints else habit.rewardPoints,
-                    reason = if (report.violated) "早睡回溯违约：${habit.title}" else "早睡回溯守约：${habit.title}",
-                    evidenceSummary = report.summary,
-                    sourceModule = LedgerSourceModule.EARLY_SLEEP,
-                    updateStreak = true,
-                    succeededStreak = !report.violated,
-                    spawnPhysicalDebtOnViolation = report.violated,
-                    action = HabitCheckIn(habit.id)
-                ).getOrElse {
-                    postError(it.localizedMessage ?: "结算早睡记录失败")
-                    return@launch
-                }
-                privacySandbox.setLastSleepAuditDate(auditDate)
-                if (!report.violated) privacySandbox.markHabitSuccessToday(habit.id, today)
-                checkHabitCalibration(updated)
-                if (!destroyed || clearLocalSnap()) postBanner(report.summary)
-            }
+            if (report.windowEndMs == null) return@launch postError(report.summary)
+            settleHabit(habit, !report.violated, report)
         }
     }
 
-    fun recordHonestSlip(habit: HabitRule) {
-        val profile = currentProfileOrNull() ?: return postError("书院档案尚未加载，请稍后重试。")
-        submitOnce("slip:${habit.id}") {
-            val updated = habit.copy(recentFailures = (habit.recentFailures + 1).coerceAtMost(1000))
-            repository.applyRuleScoreChange(
+    private suspend fun settleHabit(habit: HabitRule, success: Boolean, report: EarlySleepAuditReport? = null) {
+        if (habit.resolvedStatus() != HabitStatus.ACTIVE) return postError("请先启用习惯「${habit.title}」再打卡。")
+        habitCheckInMutex.withLock {
+            val now = System.currentTimeMillis()
+            val auditDate = report?.windowEndMs?.let { habitDateKey(Date(it)) }
+            val cadence = HabitCadence.fromHabit(habit)
+            val times = privacySandbox.observeHabitCheckInHistory(habit.id).first()
+            val completed = cadence.progressInCurrentPeriod(times, now).completed
+            if (auditDate != null && (privacySandbox.lastSleepAuditDate.first() == auditDate ||
+                    (success && (completed || privacySandbox.getHabitSuccessDate(habit.id).orEmpty() >= auditDate)))) {
+                return postBanner("$auditDate 的早睡记录已结算，本次仅刷新报告。")
+            }
+            if (success && completed) {
+                return postBanner(if (cadence.periodType == HabitPeriodType.DAILY)
+                    "今日已完成「${habit.title}」守约打卡，明天继续保持！" else "本周期目标已全部完成！")
+            }
+            val profile = currentProfileOrNull() ?: return postError("档案尚未加载，请稍后重试。")
+            val source = if (!success && report == null) LedgerSourceModule.MANUAL_PLEDGE else when (habit.resolvedModuleType()) {
+                HabitModuleType.EARLY_SLEEP -> LedgerSourceModule.EARLY_SLEEP
+                HabitModuleType.DELAYED_REVIEW -> LedgerSourceModule.DELAYED_REVIEW
+                HabitModuleType.PHYSICAL_DEBT -> LedgerSourceModule.PHYSICAL_DEBT
+                HabitModuleType.SPENDING_BUDGET -> LedgerSourceModule.SPENDING_BUDGET
+                HabitModuleType.DEEP_THINKING -> LedgerSourceModule.SOCRATIC
+            }
+            val reason = when {
+                report != null -> if (success) "早睡回溯守约" else "早睡回溯违约"
+                success -> "契约守约打卡"
+                else -> "契约违约自报"
+            }
+            val action = HabitCheckIn(habit.id, now)
+            val recovered = repository.applyRuleScoreChange(
                 currentProfile = profile,
-                delta = -habit.penaltyPoints,
-                reason = "契约违约自报：${habit.title}",
-                evidenceSummary = "主动诚实记录违约，扣除 ${habit.penaltyPoints} 分并生成 20 个深蹲赎罪债。",
-                sourceModule = LedgerSourceModule.MANUAL_PLEDGE,
-                updateStreak = true,
-                succeededStreak = false,
-                spawnPhysicalDebtOnViolation = true,
-                action = HabitCheckIn(habit.id)
-            ).onSuccess {
-                postBanner("已记账 -${habit.penaltyPoints} 分（含 48 小时体能赎罪窗口）")
-                checkHabitCalibration(updated)
-            }.onFailure { postError(it.localizedMessage ?: "记账失败") }
+                delta = if (success) habit.rewardPoints else -habit.penaltyPoints,
+                reason = "$reason：${habit.title}",
+                evidenceSummary = report?.summary ?: if (success) "完成 1 次 · ${cadence.formatSummary()} · ${habit.targetDesc}"
+                    else "主动记录未完成，生成 20 个深蹲的运动补打卡。",
+                sourceModule = source, updateStreak = true, succeededStreak = success,
+                spawnPhysicalDebtOnViolation = !success, action = action
+            ).getOrElse { return postError(it.localizedMessage ?: "打卡未保存，请重试。") }
+            val undo = action.receipt.copy(auditDate = auditDate)
+            privacySandbox.appendHabitCheckIn(habit.id, now, undo)
+            if (recovered && !clearLocalSnap()) return
+            checkHabitCalibration(habit.copy(
+                recentSuccesses = (undo.previousRecentSuccesses + if (success) 1 else 0).coerceAtMost(1000),
+                recentFailures = (undo.previousRecentFailures + if (success) 0 else 1).coerceAtMost(1000)
+            ))
+            val message = report?.summary ?: if (success) {
+                "「${habit.title}」打卡成功，规则分 +${undo.deltaApplied}" + if (recovered) "，已重回安全线并清除本地抓拍" else ""
+            } else "已记账 ${undo.deltaApplied} 分（含 48 小时体能赎罪窗口）"
+            postBanner(message, undo)
+        }
+    }
+
+    fun undoLastHabitAction(habitId: String? = null) {
+        submitOnce("undoHabit") {
+            habitCheckInMutex.withLock {
+                val profile = currentProfileOrNull() ?: return@submitOnce postError("档案尚未加载，请稍后重试。")
+                val actions = privacySandbox.habitActions.first()
+                val original = actions.lastOrNull { habitId == null || it.habitId == habitId } ?: run {
+                    // 旧版只存日期。必须找到同日、同名且唯一的原账，不能按现在的奖励猜分数。
+                    if (habitId == null) return@submitOnce postError("没有可撤销的记录。")
+                    val time = privacySandbox.observeHabitCheckInHistory(habitId).first().lastOrNull()
+                        ?: return@submitOnce postError("没有可撤销的记录。")
+                    val habit = (habitsState.value as? DataState.Success)?.data?.find { it.id == habitId }
+                        ?: return@submitOnce postError("请等待习惯加载完成。")
+                    val entries = repository.observeLedger(limit = null).catch {
+                        postError("无法读取旧账本，请联网后重试。")
+                    }.firstOrNull() ?: return@submitOnce
+                    val credit = entries.singleOrNull { entry ->
+                        entry.reason in listOf("契约守约打卡：${habit.title}", "早睡回溯守约：${habit.title}") &&
+                            entry.createdAt?.let { ledgerDay(it.toDate().time) } == ledgerDay(time) &&
+                            entries.none { it.id == "undo_${entry.id}" }
+                    } ?: return@submitOnce postError("旧版只保存了打卡日期，未找到唯一对应的加分记录。")
+                    val firstToday = credit.id.streakDay() != null
+                    val earned = firstToday && profile.streakDays > 0 && profile.streakDays % 5 == 0
+                    val prior = profile.copy(
+                        ruleScore = credit.scoreBefore, petHealth = credit.scoreBefore.coerceAtMost(100),
+                        streakDays = if (firstToday) (profile.streakDays - 1).coerceAtLeast(0) else profile.streakDays,
+                        emberCount = if (earned) (profile.emberCount - 1).coerceAtLeast(0) else profile.emberCount
+                    )
+                    val action = HabitCheckIn(habit.id, time)
+                    action.record(habit.copy(recentSuccesses = (habit.recentSuccesses - 1).coerceAtLeast(0)),
+                        prior, credit.delta, credit.id, null)
+                    action.receipt
+                }
+                val next = if (original.streakEntryId == null) null else actions.getOrNull(actions.indexOf(original) + 1)
+                val undo = original.copy(nextSameDay = next?.takeIf {
+                    ledgerDay(it.checkinTimestampMs) == ledgerDay(original.checkinTimestampMs)
+                })
+                val reason = if (undo.wasSuccess) "撤销误打卡" else "撤销误记未完成"
+                val recovered = repository.applyRuleScoreChange(
+                    currentProfile = profile, delta = -undo.deltaApplied,
+                    reason = "$reason：${undo.habitTitle}", evidenceSummary = "冲正原记录 ${undo.entryId}",
+                    sourceModule = LedgerSourceModule.MANUAL_PLEDGE,
+                    spawnPhysicalDebtOnViolation = false, action = undo
+                ).getOrElse { return@submitOnce postError(it.localizedMessage ?: "撤销失败，请重试。") }
+                privacySandbox.removeLastHabitCheckIn(undo.habitId, undo)
+                if (recovered && !clearLocalSnap()) return@submitOnce
+                if (feedback.value.calibrationDialog?.first?.id == undo.habitId) dismissCalibrationDialog()
+                postBanner("已撤销「${undo.habitTitle}」的记录")
+            }
         }
     }
 
@@ -964,7 +978,7 @@ class QiFeiViewModel(
                 habit.id,
                 mapOf(
                     "targetValue" to newValue.coerceAtLeast(1),
-                    "targetDesc" to "已动态校准为每日 $newValue ${habit.unit}",
+                    "targetDesc" to "目标已调整为 $newValue ${habit.unit}",
                     "recentFailures" to 0,
                     "recentSuccesses" to 0,
                     "calibrationStep" to (habit.calibrationStep + 1).coerceAtMost(20)

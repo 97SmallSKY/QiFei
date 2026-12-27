@@ -160,6 +160,11 @@ class LocalGuestQiFeiRepository(
         persistToDiskLocked(copy(profile = checkNotNull(profile).copy(backgroundPolicy = policy.name, updatedAt = nowTs())))
     }
 
+    private fun GuestDataSnapshot.lastStreakDay(): Int? {
+        val reversed = ledger.mapTo(mutableSetOf()) { it.id }
+        return ledger.firstNotNullOfOrNull { if ("undo_${it.id}" in reversed) null else it.id.streakDay() }
+    }
+
     override suspend fun applyRuleScoreChange(
         currentProfile: UserProfile,
         delta: Int,
@@ -177,13 +182,15 @@ class LocalGuestQiFeiRepository(
         val base = checkNotNull(profile) { "请等待游客档案加载完成。" }
         val now = nowTs()
         val today = ledgerDay(now.toDate().time)
-        val previous = if (updateStreak) ledger.firstNotNullOfOrNull { it.id.streakDay() } else null
+        val previous = if (updateStreak || action is LastHabitActionUndo) lastStreakDay() else null
         val daysSinceLast = if (provisional) 0 else previous?.let { today - it } ?: 1
-        val (settled, destroySnap) = base.settle(
+        val (settled, destroySnap) = if (action is LastHabitActionUndo) action.reverseProfile(base, previous)
+        else base.settle(
             delta, addedThinkMinutes, addedEpiphanies, updateStreak, succeededStreak, daysSinceLast
         )
         val entry = ScoreLedgerEntry(
-            id = if (updateStreak && daysSinceLast > 0) "${dailyLedgerId(today)}_${newId()}" else newId(),
+            id = if (action is LastHabitActionUndo) action.reversalId
+                else if (updateStreak && daysSinceLast > 0) "${dailyLedgerId(today)}_${newId()}" else newId(),
             userId = GUEST_UID, delta = delta,
             scoreBefore = base.ruleScore, scoreAfter = settled.ruleScore,
             reason = reason, evidenceSummary = evidenceSummary,
@@ -191,9 +198,10 @@ class LocalGuestQiFeiRepository(
             createdAt = now, updatedAt = now
         ).normalized()
         var next = copy(profile = settled.copy(updatedAt = now), ledger = listOf(entry) + ledger)
-        if (delta < 0 && spawnPhysicalDebtOnViolation) {
+        val debtId = if (delta < 0 && spawnPhysicalDebtOnViolation) newId() else null
+        if (debtId != null) {
             val debt = PhysicalDebt(
-                id = newId(), userId = GUEST_UID, reason = reason.take(180),
+                id = debtId, userId = GUEST_UID, reason = reason.take(180),
                 dueEpochMs = System.currentTimeMillis() + 48L * 3_600_000L,
                 createdAt = now, updatedAt = now
             ).normalized()
@@ -202,9 +210,20 @@ class LocalGuestQiFeiRepository(
         when (action) {
             is HabitCheckIn -> {
                 val habit = checkNotNull(habits.find { it.id == action.habitId }) { "习惯已删除，未记账。" }
+                action.record(habit, base, delta, entry.id, debtId)
                 val updated = if (delta < 0) habit.copy(recentFailures = (habit.recentFailures + 1).coerceAtMost(1000))
                     else habit.copy(recentSuccesses = (habit.recentSuccesses + 1).coerceAtMost(1000))
                 next = next.copy(habits = listOf(updated.copy(updatedAt = now)) + (habits - habit))
+            }
+            is LastHabitActionUndo -> {
+                check(ledger.none { it.id == action.reversalId }) { "已撤销这次记录。" }
+                val habit = checkNotNull(habits.find { it.id == action.habitId }) { "习惯已删除，无法撤销。" }
+                val updated = action.reverseCount(habit).copy(updatedAt = now)
+                next = next.copy(habits = listOf(updated) + (habits - habit), debts = debts.map { debt ->
+                    if (debt.id == action.spawnedDebtId && debt.resolvedStatus() == DebtStatus.PENDING)
+                        debt.copy(status = DebtStatus.REDEEMED.name, updatedAt = now)
+                    else debt
+                })
             }
             is SessionCompletion -> {
                 val submitted = action.session
@@ -325,7 +344,7 @@ class LocalGuestQiFeiRepository(
         val next = copy(sessions = listOf(updated) + (sessions - s))
         if (updated.resolvedState() == SocraticState.COMPLETED) {
             val today = ledgerDay()
-            val daysSinceLast = ledger.firstNotNullOfOrNull { it.id.streakDay() }?.let { today - it } ?: 1
+            val daysSinceLast = lastStreakDay()?.let { today - it } ?: 1
             val (settled, entry) = checkNotNull(profile).settleAbandonment(s, updated.durationMinutes, daysSinceLast)
             val id = if (daysSinceLast > 0) "${dailyLedgerId(today)}_${newId()}" else newId()
             val saved = entry.copy(id = id, userId = GUEST_UID, createdAt = updated.updatedAt, updatedAt = updated.updatedAt)

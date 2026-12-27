@@ -2,8 +2,11 @@ package com.example.auth
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
@@ -27,6 +30,8 @@ import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.OAuthProvider
 import com.google.firebase.auth.auth
+import java.security.MessageDigest
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
@@ -52,10 +57,29 @@ internal fun shouldUseBrowser(error: GetCredentialException): Boolean {
 
 private const val NO_BROWSER = "未找到可用浏览器，请安装或启用浏览器后重试。"
 
+@Suppress("DEPRECATION")
+fun getCurrentAppSigningSha1(context: Context): String? {
+    val manager = context.packageManager
+    val signature = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            manager.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                .signingInfo?.apkContentsSigners?.firstOrNull()
+        } else {
+            manager.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES).signatures?.firstOrNull()
+        }
+    } catch (_: PackageManager.NameNotFoundException) {
+        null
+    } ?: return null
+    return MessageDigest.getInstance("SHA-1").digest(signature.toByteArray())
+        .joinToString(":") { "%02X".format(Locale.ROOT, it) }
+}
+
 internal fun googleLoginError(error: Exception): String {
     val code = (error as? FirebaseAuthException)?.errorCode.orEmpty()
     val detail = "$code ${error.message}".lowercase()
     return when {
+        "invalid_cert_hash" in detail ->
+            "当前安装包的签名指纹未在 Firebase 云端登记（ERROR_INVALID_CERT_HASH），导致原生和浏览器 Google 登录均被服务端拦截。请将本机 APK 的 SHA-1 补登至 Firebase 控制台，或先使用游客模式。"
         error is FirebaseNetworkException || "network" in detail ->
             "无法连接 Google 登录服务，请检查网络后重试。"
         code == "ERROR_WEB_CONTEXT_CANCELED" -> "浏览器登录已关闭，可以重新选择 Google 账号。"
@@ -65,7 +89,7 @@ internal fun googleLoginError(error: Exception): String {
         code == "ERROR_OPERATION_NOT_ALLOWED" -> "项目未开启 Google 登录，请联系开发者启用。"
         code == "ERROR_USER_DISABLED" -> "账号已停用，请更换 Google 账号或联系管理员。"
         "not_authorized" in detail || "sha-1" in detail || "sha1" in detail || "certificate" in detail ||
-            "signature" in detail || "developer_error" in detail || "invalid_cert_hash" in detail ->
+            "signature" in detail || "developer_error" in detail ->
             "安装包未获授权，请开发者在 Firebase 核对包名和签名指纹。"
         "browser" in detail || "web_internal_error" in detail -> "登录网页无法打开，请检查默认浏览器和网络。"
         else -> "Google 验证失败（${code.ifBlank { error.javaClass.simpleName }}），请重试或联系开发者核对登录配置。"

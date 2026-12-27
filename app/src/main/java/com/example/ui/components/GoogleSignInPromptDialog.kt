@@ -1,5 +1,7 @@
 package com.example.ui.components
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -16,6 +18,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import com.example.auth.GoogleLoginRoute
+import com.example.auth.getCurrentAppSigningSha1
 import com.example.auth.signInWithGoogle
 import kotlinx.coroutines.launch
 
@@ -45,7 +48,7 @@ internal fun GoogleLoginActions(
             val failure = signInWithGoogle(activity, manager, route) { activeRoute = GoogleLoginRoute.BROWSER }
             activeRoute = null
             if (failure == null) onAuthSuccess()
-            else if (route != GoogleLoginRoute.AUTO) message = failure
+            else if (route != GoogleLoginRoute.AUTO || "ERROR_INVALID_CERT_HASH" in failure) message = failure
         }
     }
 
@@ -58,8 +61,24 @@ internal fun GoogleLoginActions(
     val idle = activeRoute == null && !checkAccount
     val action = Modifier.fillMaxWidth().heightIn(min = 48.dp)
     message?.let {
-        Text(it, Modifier.testTag("auth_error_banner").semantics { liveRegion = LiveRegionMode.Polite },
-            color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+        Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.medium) {
+            Text(it, Modifier.padding(12.dp).testTag("auth_error_banner").semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.bodyMedium)
+        }
+        if ("ERROR_INVALID_CERT_HASH" in it) {
+            val fingerprint = remember(context) { getCurrentAppSigningSha1(context) }
+            if (fingerprint == null) {
+                Text("无法读取当前安装包的签名指纹。")
+            } else {
+                var copied by remember { mutableStateOf(false) }
+                Text("当前 APK 的 SHA-1\n$fingerprint", style = MaterialTheme.typography.bodySmall)
+                OutlinedButton(onClick = {
+                    context.getSystemService(ClipboardManager::class.java)
+                        .setPrimaryClip(ClipData.newPlainText("SHA-1", fingerprint))
+                    copied = true
+                }) { Text(if (copied) "已复制 SHA-1" else "复制 SHA-1") }
+            }
+        }
     }
     Button(
         onClick = { startLogin(GoogleLoginRoute.NATIVE) },

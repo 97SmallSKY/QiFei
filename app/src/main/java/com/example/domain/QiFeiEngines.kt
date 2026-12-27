@@ -1,6 +1,107 @@
 package com.example.domain
 
+import java.util.Calendar
+import java.util.TimeZone
 import kotlin.math.roundToInt
+
+enum class HabitPeriodType { DAILY, WEEKLY, MONTHLY, CUSTOM_DAYS }
+
+data class PeriodProgress(
+    val doneCount: Int, val targetCount: Int, val completed: Boolean,
+    val remainingDays: Int, val label: String
+)
+
+data class HabitCadence(
+    val periodType: HabitPeriodType,
+    val periodDays: Int = 1,
+    val timesPerPeriod: Int = 1,
+    val actionUnit: String = "次",
+    private val createdAtMs: Long = 0L
+) {
+    init {
+        require(periodType != HabitPeriodType.CUSTOM_DAYS || periodDays in 2..365)
+        require(timesPerPeriod in 1..100000)
+    }
+
+    companion object {
+        fun fromHabit(habit: HabitRule): HabitCadence {
+            val suffix = habit.unit.substringAfterLast('/', "")
+            val days = suffix.removeSuffix("天").toIntOrNull()
+            val type = when {
+                suffix == "天" -> HabitPeriodType.DAILY
+                suffix == "周" -> HabitPeriodType.WEEKLY
+                suffix == "月" -> HabitPeriodType.MONTHLY
+                suffix.endsWith("天") && days != null && days in 2..365 -> HabitPeriodType.CUSTOM_DAYS
+                // 旧版的 20 词、3 分钟是一次打卡的工作量。
+                else -> return HabitCadence(HabitPeriodType.DAILY, actionUnit = habit.unit.ifBlank { "次" })
+            }
+            return HabitCadence(type, days ?: 1, habit.targetValue.coerceIn(1, 100000),
+                habit.unit.substringBeforeLast('/').ifBlank { "次" },
+                if (type == HabitPeriodType.CUSTOM_DAYS) habit.createdAt?.toDate()?.time ?: 0L else 0L)
+        }
+    }
+
+    val periodName: String get() = when (periodType) {
+        HabitPeriodType.DAILY -> "每天"
+        HabitPeriodType.WEEKLY -> "每周"
+        HabitPeriodType.MONTHLY -> "每月"
+        HabitPeriodType.CUSTOM_DAYS -> "每 $periodDays 天"
+    }
+
+    fun encodeUnit(): String {
+        val suffix = "/" + periodName.removePrefix("每").replace(" ", "")
+        return actionUnit.trim().ifBlank { "次" }.take(20 - suffix.length) + suffix
+    }
+
+    fun formatSummary() = "$periodName $timesPerPeriod 次"
+
+    // 本地自然日，左闭右开。按日历加天，夏令时切换日也从零点开始。
+    fun currentWindowBounds(nowMs: Long): Pair<Long, Long> {
+        val date = Calendar.getInstance().apply {
+            timeInMillis = nowMs
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        when (periodType) {
+            HabitPeriodType.WEEKLY -> date.add(Calendar.DATE, -(date.get(Calendar.DAY_OF_WEEK) + 5).rem(7))
+            HabitPeriodType.MONTHLY -> date.set(Calendar.DAY_OF_MONTH, 1)
+            HabitPeriodType.CUSTOM_DAYS -> {
+                val elapsed = localDay(nowMs) - localDay(createdAtMs)
+                date.add(Calendar.DATE, -Math.floorMod(elapsed, periodDays))
+            }
+            HabitPeriodType.DAILY -> Unit
+        }
+        val start = date.timeInMillis
+        when (periodType) {
+            HabitPeriodType.DAILY -> date.add(Calendar.DATE, 1)
+            HabitPeriodType.WEEKLY -> date.add(Calendar.DATE, 7)
+            HabitPeriodType.MONTHLY -> date.add(Calendar.MONTH, 1)
+            HabitPeriodType.CUSTOM_DAYS -> date.add(Calendar.DATE, periodDays)
+        }
+        return start to date.timeInMillis
+    }
+
+    fun progressInCurrentPeriod(timestamps: List<Long>, nowMs: Long): PeriodProgress {
+        val (start, end) = currentWindowBounds(nowMs)
+        val done = timestamps.count { it in start..nowMs }
+        val complete = done >= timesPerPeriod
+        val name = when (periodType) {
+            HabitPeriodType.DAILY -> "今日"
+            HabitPeriodType.WEEKLY -> "本周"
+            HabitPeriodType.MONTHLY -> "本月"
+            HabitPeriodType.CUSTOM_DAYS -> periodName
+        }
+        val label = "$name $done/$timesPerPeriod 次" + if (complete) " · 已达标" else ""
+        return PeriodProgress(done, timesPerPeriod, complete, localDay(end) - localDay(nowMs), label)
+    }
+}
+
+private fun localDay(ms: Long) = Math.floorDiv(ms + TimeZone.getDefault().getOffset(ms), 86_400_000L).toInt()
+
+val HabitRule.sleepLimitMinutes: Int
+    get() = if (unit == "分钟") targetValue.coerceIn(1, 30) else 3
 
 /**
  * Pure deterministic domain engines locking QiFei's hard state machine,
@@ -342,7 +443,7 @@ object GoalCalibrationEngine {
             return CalibrationDiagnosis(
                 action = CalibrationAction.SUGGEST_RATCHET_UP,
                 title = "棘轮爬坡建议：${habit.title}",
-                message = "14 天目标检查 · 近期 $total 次记录的完成率为 ${(completionRate * 100).roundToInt()}%，超过 85%。试试把每日目标从 ${habit.targetValue} 提到 $increasedValue ${habit.unit}。",
+                message = "14 天目标检查 · 近期 $total 次记录的完成率为 ${(completionRate * 100).roundToInt()}%，超过 85%。试试把目标从 ${habit.targetValue} 提到 $increasedValue ${habit.unit}。",
                 cutScaleTarget = increasedValue
             )
         }

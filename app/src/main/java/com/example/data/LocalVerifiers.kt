@@ -18,6 +18,7 @@ import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Log
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -27,6 +28,7 @@ import com.example.data.DiagnosticEvent.SLEEP_MISSED
 import com.example.data.DiagnosticEvent.SLEEP_NO_ACCESS
 import com.example.data.DiagnosticEvent.SLEEP_PASS
 import com.example.data.DiagnosticEvent.SLEEP_UNAVAILABLE
+import com.example.domain.PetUpdateSnapshot
 import com.example.domain.SharedContentParser
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -36,7 +38,11 @@ import java.io.RandomAccessFile
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.Security
+import java.text.ParsePosition
+import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -64,6 +70,8 @@ import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.ResponseBody
+import org.json.JSONArray
+import org.json.JSONObject
 
 private val Context.qifeiPrefs by preferencesDataStore(name = "qifei_local_prefs")
 private val KEY_DRIP_MUTED = booleanPreferencesKey("damp_drip_sound_muted")
@@ -377,6 +385,88 @@ class LocalPrivacySandbox(private val context: Context, ownerId: String? = null)
 
     private fun habitSuccessKey(habitId: String) = stringPreferencesKey("${prefix}habit_success_date_$habitId")
 
+    private fun historyKey(id: String) = stringPreferencesKey("${prefix}habit_checkins_$id")
+    private val undoKey = stringPreferencesKey("${prefix}habit_undo")
+
+    private fun history(prefs: Preferences, id: String): List<Long> {
+        val saved = prefs[historyKey(id)]
+        if (saved != null) return saved.split(',').mapNotNull(String::toLongOrNull)
+        val date = prefs[habitSuccessKey(id)] ?: return emptyList()
+        return listOfNotNull(SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(date, ParsePosition(0))?.time)
+    }
+
+    fun observeHabitCheckInHistory(habitId: String): Flow<List<Long>> =
+        context.qifeiPrefs.data.map { history(it, habitId) }
+
+    fun observeHabitCheckInHistory(ids: List<String>): Flow<Map<String, List<Long>>> =
+        context.qifeiPrefs.data.map { prefs -> ids.associateWith { history(prefs, it) } }
+
+    private fun saveHistory(prefs: MutablePreferences, id: String, times: List<Long>) {
+        prefs[historyKey(id)] = times.joinToString(",")
+        if (times.isEmpty()) prefs.remove(habitSuccessKey(id))
+        else prefs[habitSuccessKey(id)] = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(times.last()))
+    }
+
+    // 只在本机保存撤销所需的原始值，云端账本和习惯文档不增加字段。
+    private fun actions(prefs: Preferences): List<LastHabitActionUndo> {
+        val records = JSONArray(prefs[undoKey] ?: "[]")
+        return List(records.length()) { index ->
+            val item = records.getJSONObject(index)
+            LastHabitActionUndo(
+                item.getString("habit"), item.getString("title"), item.getBoolean("success"),
+                item.getInt("delta"), item.getInt("score"), item.getInt("streak"), item.getInt("embers"),
+                PetUpdateSnapshot(item.getInt("health"), item.getInt("level"), item.getInt("lazy"),
+                    item.getInt("recovery"), item.getBoolean("away"), item.getString("note")),
+                item.getLong("time"), item.opt("debt") as? String, item.getInt("successes"),
+                item.getInt("failures"), item.getString("entry"), item.opt("audit") as? String, item.opt("dayEntry") as? String
+            )
+        }
+    }
+
+    private fun encodeActions(actions: List<LastHabitActionUndo>): String = JSONArray().apply {
+        actions.forEach { action ->
+            val pet = action.previousPetState
+            put(JSONObject().put("habit", action.habitId).put("title", action.habitTitle)
+                .put("success", action.wasSuccess).put("delta", action.deltaApplied)
+                .put("score", action.previousScore).put("streak", action.previousStreak).put("embers", action.previousEmbers)
+                .put("health", pet.petHealth).put("level", pet.petLevel).put("lazy", pet.petLazyStreak)
+                .put("recovery", pet.petRecoveryStreak).put("away", pet.petRunaway).put("note", pet.petNote)
+                .put("time", action.checkinTimestampMs).put("debt", action.spawnedDebtId)
+                .put("successes", action.previousRecentSuccesses).put("failures", action.previousRecentFailures)
+                .put("entry", action.entryId).put("audit", action.auditDate).put("dayEntry", action.streakEntryId))
+        }
+    }.toString()
+
+    val habitActions = context.qifeiPrefs.data.map(::actions)
+
+    suspend fun appendHabitCheckIn(habitId: String, epochMs: Long, action: LastHabitActionUndo? = null) {
+        context.qifeiPrefs.edit { prefs ->
+            if (action?.wasSuccess != false) saveHistory(prefs, habitId, history(prefs, habitId) + epochMs)
+            if (action != null) {
+                val recent = actions(prefs).filter { ledgerDay(epochMs) - ledgerDay(it.checkinTimestampMs) < 365 }
+                prefs[undoKey] = encodeActions(recent + action)
+                action.auditDate?.let { prefs[sleepAuditKey] = it }
+            }
+        }
+    }
+
+    suspend fun removeLastHabitCheckIn(habitId: String, action: LastHabitActionUndo? = null) {
+        context.qifeiPrefs.edit { prefs ->
+            if (action?.wasSuccess != false) saveHistory(prefs, habitId, history(prefs, habitId).dropLast(1))
+            if (action != null) {
+                val remaining = actions(prefs).filterNot { it.entryId == action.entryId }
+                prefs[undoKey] = encodeActions(remaining.map { record ->
+                    if (record.entryId != action.nextSameDay?.entryId) record else record.copy(
+                        previousScore = action.previousScore, previousStreak = action.previousStreak,
+                        previousEmbers = action.previousEmbers, previousPetState = action.previousPetState,
+                        streakEntryId = action.streakEntryId
+                    )
+                })
+                if (action.auditDate != null && action.auditDate == prefs[sleepAuditKey]) prefs.remove(sleepAuditKey)
+            }
+        }
+    }
+
     fun completedHabitIds(ids: List<String>, day: String): Flow<Set<String>> =
         context.qifeiPrefs.data.map { prefs ->
             ids.filterTo(mutableSetOf()) { prefs[habitSuccessKey(it)] == day }
@@ -399,7 +489,17 @@ class LocalPrivacySandbox(private val context: Context, ownerId: String? = null)
                 if (date > prefs[target].orEmpty()) prefs[target] = date
             }
             moveDate(guest.sleepAuditKey, sleepAuditKey)
-            habitIds.forEach { (source, target) -> moveDate(guest.habitSuccessKey(source), habitSuccessKey(target)) }
+            habitIds.forEach { (source, target) ->
+                val times = guest.history(prefs, source)
+                if (times.isNotEmpty()) saveHistory(prefs, target, (history(prefs, target) + times).sorted())
+                prefs.remove(guest.historyKey(source))
+                prefs.remove(guest.habitSuccessKey(source))
+            }
+            val imported = guest.actions(prefs).mapNotNull { action ->
+                habitIds[action.habitId]?.let { action.copy(habitId = it) }
+            }
+            prefs[undoKey] = encodeActions(actions(prefs) + imported)
+            prefs.remove(guest.undoKey)
         }
     }
 }

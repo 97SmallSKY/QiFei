@@ -235,10 +235,24 @@ class QiFeiRepository(
         it.update("backgroundPolicy", policy.name, "updatedAt", FieldValue.serverTimestamp()).await()
     }
 
-    private suspend fun CollectionReference.lastStreakDay(): Int? =
-        orderBy(FieldPath.documentId(), Query.Direction.DESCENDING)
-            .startAt("day_99999999").endAt("day_00000000").limit(1)
-            .get(Source.SERVER).await().documents.firstOrNull()?.id?.streakDay()
+    // 账本只追加。已撤销的首笔不能占住当天连胜，再次打卡时使用新的日账编号。
+    private suspend fun CollectionReference.streakWindow(today: Int): Pair<Int?, DocumentReference> {
+        val dailyId = dailyLedgerId(today)
+        var daily = document(dailyId)
+        val ordered = orderBy(FieldPath.documentId(), Query.Direction.DESCENDING)
+            .endAt("day_00000000").limit(1)
+        var query = ordered.startAt("day_99999999")
+        while (true) {
+            val last = query.get(Source.SERVER).await().documents.firstOrNull() ?: return null to daily
+            val day = last.id.streakDay()
+            if (!document("undo_${last.id}").get(Source.SERVER).await().exists()) return day to daily
+            if (day == today && daily.id == dailyId) {
+                val sequence = (last.id.substringAfter("_redo_", "0").toIntOrNull() ?: 0) + 1
+                daily = document("${dailyId}_redo_" + sequence.toString().padStart(8, '0'))
+            }
+            query = ordered.startAfter(last)
+        }
+    }
 
     override suspend fun applyRuleScoreChange(
         currentProfile: UserProfile,
@@ -257,20 +271,42 @@ class QiFeiRepository(
         val uid = user.id
         val ledger = user.collection("scoreLedger")
         val today = ledgerDay()
-        val daily = ledger.document(dailyLedgerId(today))
-        val previous = if (updateStreak) ledger.lastStreakDay() else null
+        val (previous, daily) = if (updateStreak || action is LastHabitActionUndo) ledger.streakWindow(today)
+            else null to ledger.document(dailyLedgerId(today))
+        val debtRef = if (delta < 0 && spawnPhysicalDebtOnViolation) user.collection("debts").document() else null
         db.runTransaction { transaction ->
             // 两台设备在同日首次记分时，第二笔事务重读当天账目，只增加分数。
             val daysSinceLast = if (provisional || (updateStreak && transaction.get(daily).exists())) 0
                 else previous?.let { today - it } ?: 1
             val base = checkNotNull(transaction.get(user).toObject(UserProfile::class.java)) { "书院档案尚未加载。" }
             val now = FieldValue.serverTimestamp()
+            val entryRef = when {
+                action is LastHabitActionUndo -> ledger.document(action.reversalId)
+                updateStreak && daysSinceLast > 0 -> daily
+                else -> ledger.document()
+            }
             when (action) {
                 is HabitCheckIn -> {
                     val ref = user.collection("habits").document(action.habitId)
                     val field = if (delta < 0) "recentFailures" else "recentSuccesses"
-                    val count = checkNotNull(transaction.get(ref).getLong(field)) { "习惯已删除，未记账。" }
-                    transaction.update(ref, field, (count + 1).coerceAtMost(1000L), "updatedAt", now)
+                    val habit = checkNotNull(transaction.get(ref).toObject(HabitRule::class.java)) { "习惯已删除，未记账。" }
+                    action.record(habit, base, delta, entryRef.id, debtRef?.id)
+                    val count = if (delta < 0) habit.recentFailures else habit.recentSuccesses
+                    transaction.update(ref, field, (count + 1).coerceAtMost(1000), "updatedAt", now)
+                }
+                is LastHabitActionUndo -> {
+                    check(!transaction.get(entryRef).exists()) { "已撤销这次记录。" }
+                    val ref = user.collection("habits").document(action.habitId)
+                    val habit = checkNotNull(transaction.get(ref).toObject(HabitRule::class.java)) { "习惯已删除，无法撤销。" }
+                    val updated = action.reverseCount(habit)
+                    action.spawnedDebtId?.let { id ->
+                        val debt = user.collection("debts").document(id)
+                        if (transaction.get(debt).getString("status") == DebtStatus.PENDING.name) {
+                            transaction.update(debt, "status", DebtStatus.REDEEMED.name, "updatedAt", now)
+                        }
+                    }
+                    transaction.update(ref, "recentFailures", updated.recentFailures,
+                        "recentSuccesses", updated.recentSuccesses, "updatedAt", now)
                 }
                 is SessionCompletion -> {
                     val submitted = action.session
@@ -315,7 +351,8 @@ class QiFeiRepository(
                 }
                 null -> Unit
             }
-            val (settled, destroySnap) = base.settle(
+            val (settled, destroySnap) = if (action is LastHabitActionUndo) action.reverseProfile(base, previous)
+            else base.settle(
                 delta, addedThinkMinutes, addedEpiphanies, updateStreak, succeededStreak, daysSinceLast
             )
             transaction.update(user, settled.toCreateMap(uid) - "createdAt" - "userId")
@@ -324,12 +361,11 @@ class QiFeiRepository(
                 reason = reason, evidenceSummary = evidenceSummary, sourceModule = sourceModule.name,
                 provisional = provisional
             )
-            val entryRef = if (updateStreak && daysSinceLast > 0) daily else ledger.document()
             transaction.set(entryRef, entry.toCreateMap(uid))
 
-            if (delta < 0 && spawnPhysicalDebtOnViolation) {
+            if (debtRef != null) {
                 val debt = PhysicalDebt(reason = reason.take(180), dueEpochMs = System.currentTimeMillis() + 48L * 3_600_000L)
-                transaction.set(user.collection("debts").document(), debt.toCreateMap(uid))
+                transaction.set(debtRef, debt.toCreateMap(uid))
             }
             destroySnap
         }.await()
@@ -368,14 +404,13 @@ class QiFeiRepository(
                 val abandoning = fields["state"] == SocraticState.COMPLETED.name
                 val ledger = user.collection("scoreLedger")
                 val today = ledgerDay()
-                val previous = if (abandoning) ledger.lastStreakDay() else null
+                val (previous, daily) = if (abandoning) ledger.streakWindow(today) else null to ledger.document()
                 db.runTransaction { transaction ->
                     val stored = checkNotNull(transaction.get(ref).toObject(SocraticSession::class.java)) { "未找到闭关记录。" }
                     stored.checkUpdate(fields)
                     if (abandoning) {
                         val profile = checkNotNull(transaction.get(user).toObject(UserProfile::class.java)) { "书院档案尚未加载。" }
                         val minutes = (fields["durationMinutes"] as? Number)?.toInt() ?: stored.durationMinutes
-                        val daily = ledger.document(dailyLedgerId(today))
                         val daysSinceLast = if (transaction.get(daily).exists()) 0 else previous?.let { today - it } ?: 1
                         val (settled, entry) = profile.settleAbandonment(stored, minutes, daysSinceLast)
                         transaction.update(user, settled.toCreateMap(user.id) - "createdAt" - "userId")
