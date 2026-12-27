@@ -91,6 +91,12 @@ import com.example.domain.HabitCadence
 import com.example.domain.SocraticState
 import com.example.domain.ThemeState
 import com.example.domain.reforgeId
+import com.example.notify.QiFeiNotificationManager
+import com.example.notify.Reminder
+import com.example.notify.ReminderKind
+import com.example.notify.ReminderPermissions
+import com.example.notify.ReminderScheduler
+import com.example.notify.reminderPermissions
 import com.example.ui.components.DampCleansingValveBanner
 import com.example.ui.components.DampDarkBackgroundLayer
 import com.example.ui.components.FrontCameraSnapCaptureDialog
@@ -160,12 +166,37 @@ internal fun ThinkingSegments(materials: Boolean, onSelect: (Boolean) -> Unit) {
 class MainActivity : ComponentActivity() {
     private var pendingShare by mutableStateOf<String?>(null)
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        takeShare(intent)
+    private var pendingReminder by mutableStateOf<Intent?>(null)
+    private var permissions: ReminderPermissions? = null
+
+    override fun onResume() {
+        super.onResume()
+        val current = reminderPermissions(this)
+        val old = permissions
+        if (old?.notifications != current.notifications) {
+            AppDiagnosticLogger.info(if (current.notifications) DiagnosticEvent.NOTIFICATIONS_ON else DiagnosticEvent.NOTIFICATIONS_OFF)
+        }
+        if (old?.exact != current.exact) {
+            AppDiagnosticLogger.info(if (current.exact) DiagnosticEvent.EXACT_ON else DiagnosticEvent.EXACT_OFF)
+            if (old != null) lifecycleScope.launch { ReminderScheduler(applicationContext).restore() }
+        }
+        if (old?.fullScreen != current.fullScreen) {
+            AppDiagnosticLogger.info(if (current.fullScreen) DiagnosticEvent.FULL_SCREEN_ON else DiagnosticEvent.FULL_SCREEN_OFF)
+        }
+        permissions = current
     }
 
-    private fun takeShare(incoming: Intent) {
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        takeIncoming(intent)
+    }
+
+    private fun takeIncoming(incoming: Intent) {
+        if (incoming.action == Reminder.OPEN) {
+            pendingReminder = incoming
+            setIntent(Intent(this, MainActivity::class.java))
+            return
+        }
         if (incoming.action != Intent.ACTION_SEND || incoming.type != "text/plain") return
         pendingShare = incoming.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim()
             ?.takeIf { it.isNotEmpty() }?.take(16000)
@@ -180,9 +211,10 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppDiagnosticLogger.installCrashHandler(applicationContext)
+        QiFeiNotificationManager.createChannels(this)
         lifecycleScope.launch { DiagnosticLogUploader(applicationContext).monitor() }
         if (savedInstanceState == null) {
-            takeShare(intent)
+            takeIncoming(intent)
         } else {
             pendingShare = savedInstanceState.getString("pendingShare")
             if (intent.action == Intent.ACTION_SEND) setIntent(Intent(this, MainActivity::class.java))
@@ -191,7 +223,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         setContent {
-            QiFeiRoot(pendingShare) { pendingShare = null }
+            QiFeiRoot(pendingShare, { pendingShare = null }, pendingReminder) { pendingReminder = null }
         }
     }
 }
@@ -212,7 +244,9 @@ internal class SessionStore : ViewModel(), ViewModelStoreOwner {
 }
 
 @Composable
-private fun QiFeiRoot(sharedText: String?, consumeShare: () -> Unit) {
+private fun QiFeiRoot(
+    sharedText: String?, consumeShare: () -> Unit, reminder: Intent?, consumeReminder: () -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val privacySandbox = remember(context) { LocalPrivacySandbox(context.applicationContext) }
@@ -236,6 +270,9 @@ private fun QiFeiRoot(sharedText: String?, consumeShare: () -> Unit) {
         // 主动退出后留在登录页。Firebase 的账号监听可能比登录回调更早切换页面。
         if (user != null || isGuestMode == true) allowAutoSignIn = false
         if (user != null && isGuestMode == true) privacySandbox.setGuestMode(false)
+        if (user == null && isGuestMode == false) {
+            ReminderScheduler(context).updateReminders(null, null, emptySet(), null)
+        }
     }
     val sessions = viewModel<SessionStore>()
     if (user != null || isGuestMode != null) {
@@ -247,6 +284,8 @@ private fun QiFeiRoot(sharedText: String?, consumeShare: () -> Unit) {
                 QiFeiAuthenticatedShell(
                     sharedText = sharedText,
                     consumeShare = consumeShare,
+                    reminder = reminder,
+                    consumeReminder = consumeReminder,
                     sessionStore = sessions,
                     ownerId = user.uid,
                     displayName = user.displayName,
@@ -272,6 +311,8 @@ private fun QiFeiRoot(sharedText: String?, consumeShare: () -> Unit) {
                 QiFeiAuthenticatedShell(
                     sharedText = sharedText,
                     consumeShare = consumeShare,
+                    reminder = reminder,
+                    consumeReminder = consumeReminder,
                     sessionStore = sessions,
                     ownerId = null,
                     displayName = "游客",
@@ -301,6 +342,8 @@ private fun QiFeiRoot(sharedText: String?, consumeShare: () -> Unit) {
 private fun QiFeiAuthenticatedShell(
     sharedText: String?,
     consumeShare: () -> Unit,
+    reminder: Intent?,
+    consumeReminder: () -> Unit,
     sessionStore: SessionStore,
     ownerId: String?,
     displayName: String?,
@@ -383,6 +426,24 @@ private fun QiFeiAuthenticatedShell(
         }
     }
     val completed = progress.filterValues { it.completed }.keys
+    LaunchedEffect(vm, habitsState, completed, reviewsState) {
+        ReminderScheduler(context).updateReminders(
+            ownerId ?: "guest_local", (habitsState as? DataState.Success)?.data,
+            completed, (reviewsState as? DataState.Success)?.data
+        )
+    }
+    LaunchedEffect(reminder) {
+        if (reminder != null) {
+            val kind = reminder.getStringExtra("kind")
+            selectedTab = 2
+            requestedTool = when (kind) {
+                ReminderKind.BEDTIME.name -> HabitTool.SLEEP
+                else -> null
+            }
+            requestedReviewId = if (kind == ReminderKind.REVIEW.name) reminder.getStringExtra("id") else null
+            consumeReminder()
+        }
+    }
     val undoable = remember(habits, actions, progress, now) {
         val last = actions.associateBy { it.habitId }
         habits.filter { habit ->
@@ -635,6 +696,9 @@ private fun QiFeiAuthenticatedShell(
                                             onLogDebtProgress = vm::logPhysicalDebtProgress,
                                             onCreateDelayedReview = { topic, question, concept, delayHours ->
                                                 vm.createDelayedReviewCheckIn(topic, question, concept, delayHours = delayHours)
+                                            },
+                                            onCreateReviewWithAlarm = { topic, question, concept, delayHours ->
+                                                vm.createDelayedReviewCheckIn(topic, question, concept, delayHours = delayHours, writeAlarm = true)
                                             },
                                             onSubmitReviewAnswer = vm::submitDelayedReviewResponse,
                                             onApplyCutScale = vm::applyCalibrationCutScale,

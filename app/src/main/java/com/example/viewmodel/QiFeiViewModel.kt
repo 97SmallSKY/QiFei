@@ -57,6 +57,7 @@ import com.example.domain.UserProfile
 import com.example.domain.reforgeId
 import com.example.domain.sleepLimitMinutes
 import com.google.firebase.ai.type.FirebaseAIException
+import com.example.notify.ReminderScheduler
 import com.google.firebase.firestore.FirebaseFirestoreException
 import java.io.IOException
 import java.security.GeneralSecurityException
@@ -1072,7 +1073,8 @@ class QiFeiViewModel(
         question: String,
         expectedConcept: String,
         fullPoints: Int = 6,
-        delayHours: Int = 0
+        delayHours: Int = 0,
+        writeAlarm: Boolean = false
     ) {
         val profile = currentProfileOrNull() ?: return postError("书院档案尚未加载，请稍后重试。")
         if (topic.isBlank() || question.isBlank()) {
@@ -1089,6 +1091,7 @@ class QiFeiViewModel(
                 unlockEpochMs = System.currentTimeMillis() + delayHours.coerceAtLeast(0) * 3_600_000L,
                 status = if (delayHours > 0) ReviewStatus.WAITING.name else ReviewStatus.READY.name
             )
+            val review = NewReview(item)
             repository.applyRuleScoreChange(
                 currentProfile = profile,
                 delta = half,
@@ -1096,11 +1099,14 @@ class QiFeiViewModel(
                 evidenceSummary = "已入账 +$half 暂定分，完成 30 秒微抽查后转正剩余 +$half 分。",
                 sourceModule = LedgerSourceModule.DELAYED_REVIEW,
                 provisional = true,
-                action = NewReview(item)
+                action = review
             ).onSuccess { recovered ->
                 if (recovered && !clearLocalSnap()) return@submitOnce
                 val schedule = if (delayHours > 0) "$delayHours 小时后解锁" else "可立即自测"
-                postBanner("已记 50% 暂定分（+$half），$schedule。")
+                val alarm = if (delayHours > 0) {
+                    ReminderScheduler(appContext).reviewSaved(review.savedId, item.unlockEpochMs, writeAlarm)
+                } else ""
+                postBanner("已记 50% 暂定分（+$half），$schedule。$alarm")
             }.onFailure { postError("复查题和暂定分未能保存，请重试。") }
         }
     }

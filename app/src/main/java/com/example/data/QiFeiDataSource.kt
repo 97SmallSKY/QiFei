@@ -97,7 +97,10 @@ data class LastHabitActionUndo(
 }
 
 data class DebtRedemption(val debtId: String, val completedAmount: Int) : ScoreAction
-data class NewReview(val item: DelayedReviewItem) : ScoreAction
+data class NewReview(val item: DelayedReviewItem) : ScoreAction {
+    // 保存成功后用真实记录编号预约抽查，跳转系统时钟前就能完成本机预约。
+    internal lateinit var savedId: String
+}
 data class GradedReview(
     val reviewId: String,
     val status: ReviewStatus,

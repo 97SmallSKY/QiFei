@@ -22,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.IosShare
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Troubleshoot
 import androidx.compose.material3.AlertDialog
@@ -47,6 +48,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -57,6 +59,7 @@ import androidx.core.content.FileProvider
 import com.example.domain.CrystalArchiveEngine
 import com.example.domain.CrystallizationCard
 import com.example.domain.UserProfile
+import com.example.notify.ReminderSettingsPanel
 import com.example.ui.components.PermissionCenterCard
 import com.example.ui.theme.LocalQiFeiColors
 import java.io.File
@@ -101,8 +104,11 @@ fun CrystalArchiveScreen(
 
     var settings by rememberSaveable { mutableStateOf(false) }
     var diagnostics by rememberSaveable { mutableStateOf(false) }
+    var reminders by rememberSaveable { mutableStateOf(false) }
     var export by rememberSaveable { mutableStateOf(false) }
-    if (diagnostics) {
+    if (reminders) {
+        ReminderSettingsPanel(onDismiss = { reminders = false })
+    } else if (diagnostics) {
         DiagnosticLogDialog(onDismiss = { diagnostics = false })
     } else if (settings) AlertDialog(
         onDismissRequest = { settings = false },
@@ -121,18 +127,8 @@ fun CrystalArchiveScreen(
                         OutlinedButton(onClick = onSignOut, modifier = Modifier.testTag("sign_out_button")) { Text("退出登录") }
                     }
                 }
-                Surface(
-                    onClick = { diagnostics = true },
-                    shape = MaterialTheme.shapes.large,
-                    modifier = Modifier.fillMaxWidth().testTag("archive_diagnostics")
-                ) {
-                    Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Filled.Troubleshoot, null, tint = MaterialTheme.colorScheme.primary)
-                        Text("排错日志与远程上报", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                        Icon(Icons.Filled.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
+                SettingsEntry("提醒与强制通知", Icons.Filled.Notifications, "archive_reminders") { reminders = true }
+                SettingsEntry("排错日志与远程上报", Icons.Filled.Troubleshoot, "archive_diagnostics") { diagnostics = true }
                 PermissionCenterCard()
             }
         },
@@ -236,6 +232,18 @@ fun CrystalArchiveScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SettingsEntry(title: String, icon: ImageVector, tag: String, onClick: () -> Unit) {
+    Surface(onClick = onClick, shape = MaterialTheme.shapes.large, modifier = Modifier.fillMaxWidth().testTag(tag)) {
+        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(icon, null, tint = MaterialTheme.colorScheme.primary)
+            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            Icon(Icons.Filled.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

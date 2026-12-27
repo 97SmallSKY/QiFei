@@ -162,7 +162,8 @@ fun ContractsAndPetScreen(
     fullLedger: StateFlow<DataState<List<ScoreLedgerEntry>>>? = null,
     periodProgress: Map<String, PeriodProgress> = emptyMap(),
     undoableIds: Set<String> = emptySet(),
-    onUndo: (String) -> Unit = {}
+    onUndo: (String) -> Unit = {},
+    onCreateReviewWithAlarm: (String, String, String, Int) -> Unit = onCreateDelayedReview
 ) {
     val context = LocalContext.current
     val qiFeiColors = LocalQiFeiColors.current
@@ -309,9 +310,10 @@ fun ContractsAndPetScreen(
 
     if (showCreateReviewDialog) {
         CreateDelayedReviewDialog(
-            onCreate = { topic, question, concept, delayHours ->
+            onCreate = { topic, question, concept, delayHours, writeAlarm ->
                 showCreateReviewDialog = false
-                onCreateDelayedReview(topic, question, concept, delayHours)
+                val createReview = if (writeAlarm) onCreateReviewWithAlarm else onCreateDelayedReview
+                createReview(topic, question, concept, delayHours)
             },
             onDismiss = { showCreateReviewDialog = false }
         )
@@ -847,13 +849,14 @@ private fun MoLingPetCard(profile: UserProfile?, ledger: List<ScoreLedgerEntry>)
 
 @Composable
 private fun CreateDelayedReviewDialog(
-    onCreate: (String, String, String, Int) -> Unit,
+    onCreate: (String, String, String, Int, Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     var topic by rememberSaveable { mutableStateOf("") }
     var question by rememberSaveable { mutableStateOf("") }
     var concept by rememberSaveable { mutableStateOf("") }
     var delayHours by rememberSaveable { mutableIntStateOf(0) }
+    val canCreate = topic.isNotBlank() && question.isNotBlank()
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -884,10 +887,18 @@ private fun CreateDelayedReviewDialog(
                         )
                     }
                 }
+                if (delayHours > 0) {
+                    OutlinedButton(
+                        onClick = { onCreate(topic, question, concept, delayHours, true) },
+                        enabled = canCreate,
+                        modifier = Modifier.fillMaxWidth().testTag("create_review_with_alarm")
+                    ) { Text("写入系统闹钟") }
+                    Text("同时记入 50% 暂定分，保存成功后再创建解锁闹钟。", style = MaterialTheme.typography.bodySmall)
+                }
             }
         },
         confirmButton = {
-            Button(onClick = { onCreate(topic, question, concept, delayHours) }, enabled = topic.isNotBlank() && question.isNotBlank()) {
+            Button(onClick = { onCreate(topic, question, concept, delayHours, false) }, enabled = canCreate) {
                 Text("记入 50% 暂定分")
             }
         },

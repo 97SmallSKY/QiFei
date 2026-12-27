@@ -337,7 +337,11 @@ class QiFeiRepository(
                         "completedAmount" to action.completedAmount, "status" to DebtStatus.REDEEMED.name, "updatedAt" to now
                     ))
                 }
-                is NewReview -> transaction.set(user.collection("reviews").document(), action.item.toCreateMap(uid))
+                is NewReview -> {
+                    val ref = user.collection("reviews").document()
+                    transaction.set(ref, action.item.toCreateMap(uid))
+                    action.savedId = ref.id
+                }
                 is GradedReview -> {
                     val ref = user.collection("reviews").document(action.reviewId)
                     val previous = transaction.get(ref).getString("status")

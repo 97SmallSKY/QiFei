@@ -6,6 +6,7 @@
         <exclude domain="file" path="qifei_logs" />
         <exclude domain="file" path="qifei_logs/" />
         <exclude domain="file" path="datastore/qifei_diagnostics.preferences_pb" />
+        <exclude domain="file" path="datastore/qifei_reminders.preferences_pb" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="qifei_private_sandbox" />
@@ -13,5 +14,6 @@
         <exclude domain="file" path="qifei_logs" />
         <exclude domain="file" path="qifei_logs/" />
         <exclude domain="file" path="datastore/qifei_diagnostics.preferences_pb" />
+        <exclude domain="file" path="datastore/qifei_reminders.preferences_pb" />
     </device-transfer>
 </data-extraction-rules>

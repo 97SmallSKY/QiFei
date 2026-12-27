@@ -256,6 +256,7 @@ class LocalGuestQiFeiRepository(
             }
             is NewReview -> {
                 val item = action.item.normalized().copy(id = newId(), userId = GUEST_UID, createdAt = now, updatedAt = now)
+                action.savedId = item.id
                 next = next.copy(reviews = listOf(item) + reviews)
             }
             is GradedReview -> {

@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -11,6 +12,7 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -28,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.CameraFront
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Settings
@@ -52,6 +55,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -59,10 +63,12 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.EarlySleepBacktrackVerifier
 import com.example.data.VoiceRecorderHelper
+import com.example.notify.reminderPermissions
 import com.example.ui.theme.LocalQiFeiColors
 
 fun hasRuntimePermission(context: Context, permission: String): Boolean =
@@ -392,6 +398,8 @@ fun PermissionCenterCard(
                 }
             }
 
+            ReminderPermissionRows()
+
             PermissionStatusRow(
                 icon = Icons.Filled.Bedtime,
                 title = "使用情况访问",
@@ -444,6 +452,77 @@ fun PermissionCenterCard(
                 Spacer(Modifier.width(6.dp))
                 Text("打开系统权限设置")
             }
+        }
+    }
+}
+
+@Composable
+internal fun ReminderPermissionRows() {
+    val context = LocalContext.current
+    var permissions by remember { mutableStateOf(reminderPermissions(context)) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        permissions = reminderPermissions(context)
+    }
+    var requested by rememberSaveable { mutableStateOf(false) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        permissions = reminderPermissions(context)
+    }
+    val packageUri = Uri.fromParts("package", context.packageName, null)
+    fun openSettings(intent: Intent) {
+        try {
+            context.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            openAppPermissionSettings(context)
+        } catch (_: SecurityException) {
+            openAppPermissionSettings(context)
+        }
+    }
+
+    Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceVariant) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+            ReminderPermissionRow("通知权限", permissions.notifications, "perm_row_notifications") {
+                when {
+                    Build.VERSION.SDK_INT >= 33 && !permissions.notifications && !requested -> {
+                        requested = true
+                        launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                    Build.VERSION.SDK_INT >= 26 -> openSettings(
+                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                    )
+                    else -> openAppPermissionSettings(context)
+                }
+            }
+            ReminderPermissionRow("精准闹钟", permissions.exact, "perm_row_exact", Build.VERSION.SDK_INT >= 31) {
+                openSettings(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, packageUri))
+            }
+            ReminderPermissionRow("锁屏全屏强提醒", permissions.fullScreen, "perm_row_full_screen", Build.VERSION.SDK_INT >= 34) {
+                openSettings(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, packageUri))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReminderPermissionRow(title: String, granted: Boolean, tag: String, configurable: Boolean = true, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().testTag(tag)
+            .clickable(enabled = configurable, role = Role.Button, onClick = onClick)
+            .heightIn(min = 48.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+        Text(
+            when {
+                !configurable -> "无需授权"
+                granted -> "已开启"
+                else -> "未开启 · 去授权"
+            },
+            color = if (granted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary,
+            style = MaterialTheme.typography.labelLarge
+        )
+        if (configurable) {
+            Icon(Icons.Filled.ChevronRight, null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
