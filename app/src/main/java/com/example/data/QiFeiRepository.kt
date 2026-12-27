@@ -298,7 +298,8 @@ class QiFeiRepository(private val db: FirebaseFirestore) : QiFeiDataSource {
         addedEpiphanies: Int,
         updateStreak: Boolean,
         succeededStreak: Boolean,
-        spawnPhysicalDebtOnViolation: Boolean
+        spawnPhysicalDebtOnViolation: Boolean,
+        successfulHabit: HabitRule?
     ): Result<Boolean> {
         var path = "users"
         return try {
@@ -313,7 +314,8 @@ class QiFeiRepository(private val db: FirebaseFirestore) : QiFeiDataSource {
                 preferredDampBackground = currentProfile.resolvedBackgroundPolicy()
             )
             val isViolation = delta < 0
-            val pet = RuleScoreEngine.updatePet(currentProfile, settled.newScore, isViolation)
+            val epiphanies = currentProfile.totalEpiphanies + addedEpiphanies.coerceAtLeast(0)
+            val pet = RuleScoreEngine.updatePet(currentProfile, settled.newScore, isViolation, epiphanies)
             val streak = if (updateStreak) {
                 RuleScoreEngine.updateStreakAndEmbers(
                     currentStreak = currentProfile.streakDays,
@@ -334,7 +336,7 @@ class QiFeiRepository(private val db: FirebaseFirestore) : QiFeiDataSource {
                 "petRunaway" to pet.petRunaway,
                 "petNote" to pet.petNote.take(300),
                 "totalThinkMinutes" to (currentProfile.totalThinkMinutes + addedThinkMinutes.coerceAtLeast(0)),
-                "totalEpiphanies" to (currentProfile.totalEpiphanies + addedEpiphanies.coerceAtLeast(0)),
+                "totalEpiphanies" to epiphanies,
                 "updatedAt" to FieldValue.serverTimestamp()
             )
             if (streak != null) {
@@ -357,6 +359,14 @@ class QiFeiRepository(private val db: FirebaseFirestore) : QiFeiDataSource {
             batch.update(uRef, updates)
             val ledgerRef = uRef.collection("scoreLedger").document()
             batch.set(ledgerRef, ledgerEntry.toCreateMap(uid))
+
+            if (successfulHabit != null) {
+                batch.update(
+                    uRef.collection("habits").document(successfulHabit.id),
+                    "recentSuccesses", successfulHabit.recentSuccesses,
+                    "updatedAt", FieldValue.serverTimestamp()
+                )
+            }
 
             if (isViolation && spawnPhysicalDebtOnViolation) {
                 val debt = PhysicalDebt(

@@ -1,5 +1,7 @@
 package com.example.domain
 
+import kotlin.math.roundToInt
+
 /**
  * Pure deterministic domain engines locking QiFei's hard state machine,
  * rule-score / DAMP_DARK punishment policy, MoLing virtual pet rules,
@@ -31,6 +33,22 @@ data class StreakUpdateSnapshot(
 )
 
 object RuleScoreEngine {
+    const val EPIPHANIES_PER_LEVEL = 3
+    const val LEVEL_UP_SCORE = 95
+
+    /** 账本从新到旧，每笔结算保留一个点。时间轴从左往右读，最右侧为当前分。 */
+    fun buildScoreTimeline(
+        ledger: List<ScoreLedgerEntry>,
+        currentScore: Int,
+        maxPoints: Int = 14
+    ): List<Int> {
+        if (ledger.isEmpty() || maxPoints <= 1) return listOf(currentScore)
+        val points = ledger.take(maxPoints).asReversed().map { it.scoreAfter }
+        return if (points.last() == currentScore) points else (points + currentScore).takeLast(maxPoints)
+    }
+
+    fun safetyMargin(currentScore: Int, punishmentThreshold: Int = 60): Int =
+        currentScore - punishmentThreshold
 
     val MOCKERY_POOL_LEVEL_1: List<String> = listOf(
         "昨天立的 Flag，今天已经长霉了。",
@@ -54,8 +72,9 @@ object RuleScoreEngine {
         preferredDampBackground: BackgroundPolicy = BackgroundPolicy.FRONT_CAMERA_SNAP
     ): PunishmentSnapshot {
         val clamped = (currentScore + delta).coerceIn(0, 200)
-        val inDampDark = clamped < punishmentThreshold
-        val deficit = (punishmentThreshold - clamped).coerceAtLeast(0)
+        val margin = safetyMargin(clamped, punishmentThreshold)
+        val inDampDark = margin < 0
+        val deficit = (-margin).coerceAtLeast(0)
         val themeState = if (inDampDark) ThemeState.DAMP_DARK else ThemeState.SCHOLAR_PAPER
         val bgPolicy = if (inDampDark) {
             if (preferredDampBackground == BackgroundPolicy.NONE) BackgroundPolicy.FRONT_CAMERA_SNAP else preferredDampBackground
@@ -84,14 +103,19 @@ object RuleScoreEngine {
         DanmakuLevel.MOCKERY_LEVEL_2 -> MOCKERY_POOL_LEVEL_2 + MOCKERY_POOL_LEVEL_1
     }
 
-    fun updatePet(profile: UserProfile, newScore: Int, isViolation: Boolean): PetUpdateSnapshot {
+    fun updatePet(
+        profile: UserProfile,
+        newScore: Int,
+        isViolation: Boolean,
+        totalEpiphanies: Int = profile.totalEpiphanies
+    ): PetUpdateSnapshot {
         val health = newScore.coerceIn(0, 100)
         return if (isViolation) {
             val lazy = profile.petLazyStreak + 1
             val runaway = profile.petRunaway || lazy >= 3
             val note = when {
                 runaway && !profile.petRunaway -> "「纸条」连续偷懒 3 次，墨灵收拾灯笼离家出走了。连续达标 2 次方可找回。"
-                runaway -> "墨灵仍在外漂泊，还需连续达标 ${2 - profile.petRecoveryStreak.coerceAtMost(2)} 次才能寻回。"
+                runaway -> "墨灵还在外面。再连续达标 2 次，灯光就能引墨灵回家。"
                 lazy == 2 -> "墨灵饿得蜷缩在墨砚旁，再偷懒一次它就要出走了！"
                 else -> "墨灵有些沮丧，火光微弱，快通过思考或还债安抚它。"
             }
@@ -116,7 +140,9 @@ object RuleScoreEngine {
                     petNote = if (recovered) "墨灵嗅着新点亮的烛火回来了！正欢喜地摇着尾巴。" else "寻回进度 $rec/2：再达标 1 次，墨灵就会回到书案旁。"
                 )
             } else {
-                val levelUp = newScore >= 95 && profile.totalEpiphanies > 0 && (profile.totalEpiphanies % 3 == 0)
+                // 每级消耗一组顿悟。后续守约加分不能反复使用同一组顿悟升级。
+                val levelUp = newScore >= LEVEL_UP_SCORE && profile.petLevel < 999 &&
+                    totalEpiphanies >= profile.petLevel * EPIPHANIES_PER_LEVEL
                 val nextLevel = if (levelUp) profile.petLevel + 1 else profile.petLevel
                 PetUpdateSnapshot(
                     petHealth = health,
@@ -271,6 +297,11 @@ data class CalibrationDiagnosis(
 
 object GoalCalibrationEngine {
 
+    fun completionRate(habit: HabitRule): Float {
+        val total = habit.recentFailures + habit.recentSuccesses
+        return if (total == 0) 0f else habit.recentSuccesses.toFloat() / total
+    }
+
     fun checkParallelHabitCap(activeHabitsCount: Int): CalibrationDiagnosis {
         return if (activeHabitsCount >= 3) {
             CalibrationDiagnosis(
@@ -285,7 +316,7 @@ object GoalCalibrationEngine {
 
     fun evaluateHabit(habit: HabitRule): CalibrationDiagnosis {
         val total = habit.recentFailures + habit.recentSuccesses
-        val completionRate = if (total == 0) 1f else habit.recentSuccesses.toFloat() / total.toFloat()
+        val completionRate = completionRate(habit)
 
         // Stage 2: Auto downgrade if >= 3 consecutive/recent failures or 7-day window rate < 40%
         if ((habit.recentFailures >= 3 || total >= 7) && completionRate < 0.40f) {
@@ -294,7 +325,7 @@ object GoalCalibrationEngine {
             return CalibrationDiagnosis(
                 action = CalibrationAction.TRIGGER_DOWNGRADE_DIAGNOSIS,
                 title = "目标减压诊断：${habit.title}",
-                message = "近期完成率 ${(completionRate * 100).toInt()}%（低于 40%），系统暂不加码惩罚。建议一键降阶保住火种：砍规模至 $reducedValue ${habit.unit}、微调基线或移入休眠态。",
+                message = "近期完成率 ${(completionRate * 100).roundToInt()}%，低于 40%。可以把目标降至 $reducedValue ${habit.unit}，也可以先让契约休眠。",
                 cutScaleTarget = reducedValue,
                 shiftedSleepHour = shiftedMinutesTotal / 60,
                 shiftedSleepMinute = shiftedMinutesTotal % 60
@@ -303,11 +334,11 @@ object GoalCalibrationEngine {
 
         // Stage 3: Ratchet up after 14 days > 85% completion
         if (total >= 14 && completionRate > 0.85f) {
-            val increasedValue = ((habit.targetValue * 1.2f).toInt()).coerceAtLeast(habit.targetValue + 1)
+            val increasedValue = (habit.targetValue * 1.2f).toInt().coerceAtLeast(habit.targetValue + 1).coerceAtMost(100000)
             return CalibrationDiagnosis(
                 action = CalibrationAction.SUGGEST_RATCHET_UP,
                 title = "棘轮爬坡建议：${habit.title}",
-                message = "连续 14 天完成率高达 ${(completionRate * 100).toInt()}%！已进入稳态，建议将目标小幅上调约 +20%（至 $increasedValue ${habit.unit}）。",
+                message = "14 天目标检查 · 近期 $total 次记录的完成率为 ${(completionRate * 100).roundToInt()}%，超过 85%。试试把每日目标从 ${habit.targetValue} 提到 $increasedValue ${habit.unit}。",
                 cutScaleTarget = increasedValue
             )
         }

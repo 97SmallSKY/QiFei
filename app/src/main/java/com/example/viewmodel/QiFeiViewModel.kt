@@ -99,7 +99,7 @@ class QiFeiViewModel(
 
     private val audioPlayer = DampAmbientAudioPlayer()
     private val snapIo = Dispatchers.IO.limitedParallelism(1)
-    private val sleepAuditMutex = Mutex()
+    private val habitCheckInMutex = Mutex()
 
     private val _feedback = MutableStateFlow(TransientUiFeedback())
     val feedback: StateFlow<TransientUiFeedback> = _feedback.asStateFlow()
@@ -684,17 +684,12 @@ class QiFeiViewModel(
         sleepCutoffMinute: Int,
         forceBenchPool: Boolean = false
     ) {
-        val currentHabits = (habitsState.value as? DataState.Success)?.data.orEmpty()
-        val activeCount = currentHabits.count { it.resolvedStatus() == HabitStatus.ACTIVE }
-        val status = if (forceBenchPool || activeCount >= 3) HabitStatus.BENCH_POOL else HabitStatus.ACTIVE
-
         val rule = HabitRule(
             title = title.trim(),
             domain = domain.ifBlank { "自律契约" },
             moduleType = moduleType.name,
-            status = status.name,
             targetDesc = targetDesc.ifBlank { "每日守约 $targetValue $unit" },
-            targetValue = targetValue.coerceAtLeast(1),
+            targetValue = targetValue.coerceIn(1, 100000),
             unit = unit.ifBlank { "次" },
             penaltyPoints = penaltyPoints.coerceIn(1, 30),
             rewardPoints = penaltyPoints.coerceIn(1, 30),
@@ -702,7 +697,14 @@ class QiFeiViewModel(
             sleepCutoffMinute = sleepCutoffMinute.coerceIn(0, 59)
         )
         viewModelScope.launch {
-            repository.createHabit(rule)
+            val current = habitsState.first { it !is DataState.Loading }
+            if (current !is DataState.Success) {
+                postError("无法读取活跃习惯数量，请稍后再创建。")
+                return@launch
+            }
+            val activeCount = current.data.count { it.resolvedStatus() == HabitStatus.ACTIVE }
+            val status = if (forceBenchPool || activeCount >= 3) HabitStatus.BENCH_POOL else HabitStatus.ACTIVE
+            repository.createHabit(rule.copy(status = status.name))
                 .onSuccess {
                     if (status == HabitStatus.BENCH_POOL) {
                         postBanner("防暴走初筛生效：已有 $activeCount 个活跃习惯，新契约已放入「候补池」！")
@@ -711,6 +713,105 @@ class QiFeiViewModel(
                     }
                 }
                 .onFailure { postError(it.localizedMessage ?: "创建契约失败") }
+        }
+    }
+
+    fun editHabitRule(
+        habit: HabitRule,
+        title: String,
+        targetDesc: String,
+        targetValue: Int,
+        unit: String,
+        penaltyPoints: Int,
+        sleepCutoffHour: Int,
+        sleepCutoffMinute: Int
+    ) {
+        val name = title.trim()
+        val description = targetDesc.trim()
+        val measure = unit.trim()
+        val error = when {
+            name.length !in 1..80 -> "契约名称请填写 1 到 80 个字"
+            description.length !in 1..120 -> "目标说明请填写 1 到 120 个字"
+            targetValue !in 1..100000 -> "目标值应在 1 到 100000 之间"
+            measure.length !in 1..20 -> "单位请填写 1 到 20 个字"
+            penaltyPoints !in 1..50 -> "违约扣分应在 1 到 50 之间"
+            sleepCutoffHour !in 0..23 || sleepCutoffMinute !in 0..59 -> "早睡时间应在 00:00 到 23:59 之间"
+            else -> null
+        }
+        if (error != null) {
+            postError(error)
+            return
+        }
+        viewModelScope.launch {
+            repository.updateHabit(
+                habit.id,
+                mapOf(
+                    "title" to name,
+                    "targetDesc" to description,
+                    "targetValue" to targetValue,
+                    "unit" to measure,
+                    "penaltyPoints" to penaltyPoints,
+                    "sleepCutoffHour" to sleepCutoffHour,
+                    "sleepCutoffMinute" to sleepCutoffMinute
+                )
+            ).onSuccess { postBanner("已更新契约「$name」") }
+                .onFailure { postError(it.localizedMessage ?: "更新契约失败") }
+        }
+    }
+
+    fun deleteHabitRule(habitId: String) {
+        viewModelScope.launch {
+            repository.deleteHabit(habitId)
+                .onSuccess { postBanner("已删除契约，历史账本保留。") }
+                .onFailure { postError(it.localizedMessage ?: "删除契约失败") }
+        }
+    }
+
+    private fun habitDateKey(date: Date = Date()): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(date)
+
+    fun recordHabitSuccess(habit: HabitRule) {
+        if (habit.resolvedStatus() != HabitStatus.ACTIVE) {
+            postError("请先启用契约「${habit.title}」再打卡。")
+            return
+        }
+        viewModelScope.launch {
+            // 快速连点与早睡回溯共用同一段结算，后一笔读取前一笔保存的日期。
+            habitCheckInMutex.withLock {
+                val today = habitDateKey()
+                if (privacySandbox.getHabitSuccessDate(habit.id) == today) {
+                    postBanner("今日已完成「${habit.title}」守约打卡，明天继续保持！")
+                    return@launch
+                }
+                val profile = currentProfileOrNull() ?: return@launch
+                val updated = habit.copy(recentSuccesses = (habit.recentSuccesses + 1).coerceAtMost(1000))
+                val source = when (habit.resolvedModuleType()) {
+                    HabitModuleType.EARLY_SLEEP -> LedgerSourceModule.EARLY_SLEEP
+                    HabitModuleType.DELAYED_REVIEW -> LedgerSourceModule.DELAYED_REVIEW
+                    HabitModuleType.PHYSICAL_DEBT -> LedgerSourceModule.PHYSICAL_DEBT
+                    HabitModuleType.SPENDING_BUDGET -> LedgerSourceModule.SPENDING_BUDGET
+                    HabitModuleType.DEEP_THINKING -> LedgerSourceModule.SOCRATIC
+                }
+                val recovered = repository.applyRuleScoreChange(
+                    currentProfile = profile,
+                    delta = habit.rewardPoints,
+                    reason = "契约守约打卡：${habit.title}",
+                    evidenceSummary = "$today 主动确认完成 ${habit.targetValue} ${habit.unit} · ${habit.targetDesc}",
+                    sourceModule = source,
+                    updateStreak = true,
+                    succeededStreak = true,
+                    successfulHabit = updated
+                ).getOrElse {
+                    postError(it.localizedMessage ?: "守约打卡失败，请重试。")
+                    return@launch
+                }
+                privacySandbox.markHabitSuccessToday(habit.id, today)
+                val cleared = !recovered || clearLocalSnap()
+                checkHabitCalibration(updated)
+                if (cleared) {
+                    val message = if (recovered) "，已重回安全线并清除本地抓拍" else ""
+                    postBanner("「${habit.title}」守约成功，规则分 +${habit.rewardPoints}$message！")
+                }
+            }
         }
     }
 
@@ -731,14 +832,22 @@ class QiFeiViewModel(
                 return@launch
             }
 
-            // Before 06:30 the latest completed window still belongs to yesterday morning.
-            val auditDate = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(windowEnd))
-            sleepAuditMutex.withLock {
-                if (privacySandbox.lastSleepAuditDate.first() == auditDate) {
+            // 06:30 前回溯的是昨天的窗口，窗口日期和今天领取守约奖励的日期分开记。
+            val auditDate = habitDateKey(Date(windowEnd))
+            habitCheckInMutex.withLock {
+                val today = habitDateKey()
+                if (privacySandbox.lastSleepAuditDate.first() == auditDate ||
+                    (!report.violated && privacySandbox.getHabitSuccessDate(habit.id).orEmpty() >= auditDate)
+                ) {
                     postBanner("${auditDate} 清晨的早睡回溯已结算，本次仅刷新报告，不重复计分、调整连胜或生成债务。")
                     return@launch
                 }
                 val profile = currentProfileOrNull() ?: return@launch
+                val updated = if (report.violated) {
+                    habit.copy(recentFailures = habit.recentFailures + 1)
+                } else {
+                    habit.copy(recentSuccesses = (habit.recentSuccesses + 1).coerceAtMost(1000))
+                }
                 val destroyed = repository.applyRuleScoreChange(
                     currentProfile = profile,
                     delta = if (report.violated) -habit.penaltyPoints else habit.rewardPoints,
@@ -747,23 +856,24 @@ class QiFeiViewModel(
                     sourceModule = LedgerSourceModule.EARLY_SLEEP,
                     updateStreak = true,
                     succeededStreak = !report.violated,
-                    spawnPhysicalDebtOnViolation = report.violated
+                    spawnPhysicalDebtOnViolation = report.violated,
+                    successfulHabit = updated.takeUnless { report.violated }
                 ).getOrElse {
                     postError(it.localizedMessage ?: "结算早睡记录失败")
                     return@launch
                 }
                 privacySandbox.setLastSleepAuditDate(auditDate)
-                val snapCleared = !destroyed || clearLocalSnap()
-
-                val nextFailures = if (report.violated) habit.recentFailures + 1 else habit.recentFailures
-                val nextSuccesses = if (report.violated) habit.recentSuccesses else habit.recentSuccesses + 1
-                repository.updateHabit(
-                    habit.id,
-                    mapOf("recentFailures" to nextFailures, "recentSuccesses" to nextSuccesses)
-                ).onSuccess {
-                    if (snapCleared) postBanner(report.summary)
-                    checkHabitCalibration(habit.copy(recentFailures = nextFailures, recentSuccesses = nextSuccesses))
-                }.onFailure { postError("早睡回溯已结算，习惯统计保存失败。") }
+                if (report.violated) {
+                    repository.updateHabit(habit.id, mapOf("recentFailures" to updated.recentFailures))
+                        .onFailure {
+                            postError("早睡回溯已结算，习惯统计保存失败。")
+                            return@launch
+                        }
+                } else {
+                    privacySandbox.markHabitSuccessToday(habit.id, today)
+                }
+                checkHabitCalibration(updated)
+                if (!destroyed || clearLocalSnap()) postBanner(report.summary)
             }
         }
     }
@@ -789,7 +899,7 @@ class QiFeiViewModel(
         }
     }
 
-    private fun checkHabitCalibration(updatedHabit: HabitRule) {
+    fun checkHabitCalibration(updatedHabit: HabitRule) {
         val diagnosis = GoalCalibrationEngine.evaluateHabit(updatedHabit)
         if (diagnosis.action != CalibrationAction.NONE) {
             _feedback.update { it.copy(calibrationDialog = updatedHabit to diagnosis) }
@@ -809,8 +919,9 @@ class QiFeiViewModel(
                 )
             ).onSuccess {
                 dismissCalibrationDialog()
-                postBanner("已采纳减压校准：目标调整为 $newValue ${habit.unit}")
-            }
+                val action = if (newValue > habit.targetValue) "棘轮爬坡" else "减压校准"
+                postBanner("已采纳$action，目标调整为 $newValue ${habit.unit}")
+            }.onFailure { postError(it.localizedMessage ?: "保存目标调整失败") }
         }
     }
 
@@ -899,23 +1010,32 @@ class QiFeiViewModel(
         }
     }
 
-    fun createDelayedReviewCheckIn(topic: String, question: String, expectedConcept: String, fullPoints: Int = 6) {
+    fun createDelayedReviewCheckIn(
+        topic: String,
+        question: String,
+        expectedConcept: String,
+        fullPoints: Int = 6,
+        delayHours: Int = 0
+    ) {
         val profile = currentProfileOrNull() ?: return
         if (topic.isBlank() || question.isBlank()) {
             postError("请填写复查主题与抽查问题")
             return
         }
-        val half = (fullPoints / 2).coerceAtLeast(1)
+        val half = (fullPoints / 2).coerceIn(1, 50)
         viewModelScope.launch {
             val item = DelayedReviewItem(
-                topic = topic.trim(),
-                promptQuestion = question.trim(),
-                expectedConcept = expectedConcept.trim(),
+                topic = topic.trim().take(160),
+                promptQuestion = question.trim().take(800),
+                expectedConcept = expectedConcept.trim().take(800),
                 provisionalPoints = half,
-                unlockEpochMs = System.currentTimeMillis(), // Ready for immediate or delayed 30s drill
-                status = ReviewStatus.READY.name
+                unlockEpochMs = System.currentTimeMillis() + delayHours.coerceAtLeast(0) * 3_600_000L,
+                status = if (delayHours > 0) ReviewStatus.WAITING.name else ReviewStatus.READY.name
             )
-            repository.createDelayedReview(item)
+            repository.createDelayedReview(item).onFailure {
+                postError(it.localizedMessage ?: "保存复查题失败，未计入暂定分。")
+                return@launch
+            }
             repository.applyRuleScoreChange(
                 currentProfile = profile,
                 delta = half,
@@ -923,13 +1043,15 @@ class QiFeiViewModel(
                 evidenceSummary = "已入账 +$half 暂定分，完成 30 秒微抽查后转正剩余 +$half 分。",
                 sourceModule = LedgerSourceModule.DELAYED_REVIEW,
                 provisional = true
-            ).onSuccess {
-                postBanner("已记 50% 暂定分（+$half），请在「延迟微抽查」完成 30 秒核验转正！")
-            }
+            ).onSuccess { recovered ->
+                if (recovered && !clearLocalSnap()) return@launch
+                val schedule = if (delayHours > 0) "$delayHours 小时后解锁" else "可立即自测"
+                postBanner("已记 50% 暂定分（+$half），$schedule。")
+            }.onFailure { postError("复查题已保存，暂定分入账失败。") }
         }
     }
 
-    fun submitDelayedReviewResponse(item: DelayedReviewItem, userResponse: String) {
+    fun submitDelayedReviewResponse(item: DelayedReviewItem, userResponse: String, timedOut: Boolean = false) {
         val profile = currentProfileOrNull() ?: return
         if (userResponse.trim().length < 4) {
             postError("请认真作答后再提交核验")
@@ -946,19 +1068,25 @@ class QiFeiViewModel(
                 )
                 val newStatus = if (grade.passed) ReviewStatus.PASSED else ReviewStatus.FAILED
                 repository.updateDelayedReview(item.id, newStatus, userResponse.trim(), grade.feedback)
+                    .onFailure {
+                        postError(it.localizedMessage ?: "保存抽查结果失败，未结算规则分。")
+                        return@launch
+                    }
                 val delta = if (grade.passed) item.provisionalPoints else -item.provisionalPoints
                 val res = repository.applyRuleScoreChange(
                     currentProfile = profile,
                     delta = delta,
                     reason = if (grade.passed) "延迟微抽查通过转正：${item.topic}" else "延迟微抽查未通过撤回：${item.topic}",
-                    evidenceSummary = grade.feedback,
+                    evidenceSummary = if (timedOut) "超过 30 秒快答窗口后提交 · ${grade.feedback}" else grade.feedback,
                     sourceModule = LedgerSourceModule.DELAYED_REVIEW,
                     updateStreak = true,
                     succeededStreak = grade.passed
                 )
-                res.onSuccess { destroyed ->
-                    if (destroyed && !clearLocalSnap()) return@launch
+                val recovered = res.getOrElse {
+                    postError("抽查结果已保存，规则分结算失败。")
+                    return@launch
                 }
+                if (recovered && !clearLocalSnap()) return@launch
                 postBanner(if (grade.passed) "微抽查通过！剩余 +${item.provisionalPoints} 分已转正：${grade.feedback}" else "抽查未通过（-${item.provisionalPoints}）：${grade.feedback}")
             } catch (e: TimeoutCancellationException) {
                 postError("微抽查批改超时，请重试。")
@@ -969,6 +1097,24 @@ class QiFeiViewModel(
             } finally {
                 _feedback.update { it.copy(aiBusy = false, busyMessage = "") }
             }
+        }
+    }
+
+    fun createPhysicalDebt(exerciseType: ExerciseType, amount: Int) {
+        if (amount !in 1..500) {
+            postError("体能债数量应在 1 到 500 之间。")
+            return
+        }
+        val debt = PhysicalDebt(
+            exerciseType = exerciseType.name,
+            baseAmount = amount,
+            reason = "主动记入的体能债",
+            dueEpochMs = System.currentTimeMillis() + 48L * 3_600_000L
+        )
+        viewModelScope.launch {
+            repository.createDebt(debt)
+                .onSuccess { postBanner("体能债已记入，48 小时内免息。") }
+                .onFailure { postError(it.localizedMessage ?: "体能债保存失败") }
         }
     }
 

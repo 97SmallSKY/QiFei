@@ -27,6 +27,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -353,6 +354,15 @@ class LocalPrivacySandbox(private val context: Context) {
 
     suspend fun setLastSleepAuditDate(date: String) {
         context.qifeiPrefs.edit { it[KEY_LAST_SLEEP_AUDIT_DATE] = date }
+    }
+
+    private fun habitSuccessKey(habitId: String) = stringPreferencesKey("habit_success_date_$habitId")
+
+    suspend fun getHabitSuccessDate(habitId: String): String? =
+        context.qifeiPrefs.data.first()[habitSuccessKey(habitId)]
+
+    suspend fun markHabitSuccessToday(habitId: String, dateKey: String) {
+        context.qifeiPrefs.edit { it[habitSuccessKey(habitId)] = dateKey }
     }
 }
 

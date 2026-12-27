@@ -430,13 +430,15 @@ data class PhysicalDebt(
     fun resolvedExerciseType(): ExerciseType = ExerciseType.fromWire(exerciseType)
     fun resolvedStatus(): DebtStatus = DebtStatus.fromWire(status)
 
-    fun totalRequired(nowEpochMs: Long = System.currentTimeMillis()): Int {
-        val overdueDays = if (dueEpochMs > 0L && nowEpochMs > dueEpochMs) {
-            ((nowEpochMs - dueEpochMs) / 86_400_000L).toInt().coerceAtLeast(1)
-        } else 0
-        val effectiveInterest = (interestPercent + overdueDays * 10).coerceAtMost(200)
-        return (baseAmount * (100 + effectiveInterest) + 99) / 100
-    }
+    fun overdueDays(nowEpochMs: Long): Int = if (dueEpochMs > 0L && nowEpochMs > dueEpochMs) {
+        ((nowEpochMs - dueEpochMs) / 86_400_000L).toInt().coerceAtLeast(1)
+    } else 0
+
+    fun effectiveInterestPercent(nowEpochMs: Long): Int =
+        (interestPercent + overdueDays(nowEpochMs) * 10).coerceAtMost(200)
+
+    fun totalRequired(nowEpochMs: Long = System.currentTimeMillis()): Int =
+        (baseAmount * (100 + effectiveInterestPercent(nowEpochMs)) + 99) / 100
 
     fun toCreateMap(uid: String): Map<String, Any> = mapOf(
         "userId" to uid,

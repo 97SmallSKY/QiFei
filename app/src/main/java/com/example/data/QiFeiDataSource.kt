@@ -41,7 +41,8 @@ interface QiFeiDataSource {
         addedEpiphanies: Int = 0,
         updateStreak: Boolean = false,
         succeededStreak: Boolean = true,
-        spawnPhysicalDebtOnViolation: Boolean = false
+        spawnPhysicalDebtOnViolation: Boolean = false,
+        successfulHabit: HabitRule? = null
     ): Result<Boolean>
 
     suspend fun createHabit(habit: HabitRule): Result<String>

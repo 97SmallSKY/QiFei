@@ -204,7 +204,8 @@ class LocalGuestQiFeiRepository(
         addedEpiphanies: Int,
         updateStreak: Boolean,
         succeededStreak: Boolean,
-        spawnPhysicalDebtOnViolation: Boolean
+        spawnPhysicalDebtOnViolation: Boolean,
+        successfulHabit: HabitRule?
     ): Result<Boolean> = runCatching {
         mutex.withLock {
             val base = profileFlow.value ?: currentProfile
@@ -215,7 +216,8 @@ class LocalGuestQiFeiRepository(
                 preferredDampBackground = base.resolvedBackgroundPolicy()
             )
             val isViolation = delta < 0
-            val pet = RuleScoreEngine.updatePet(base, settled.newScore, isViolation)
+            val epiphanies = base.totalEpiphanies + addedEpiphanies.coerceAtLeast(0)
+            val pet = RuleScoreEngine.updatePet(base, settled.newScore, isViolation, epiphanies)
             val streak = if (updateStreak) {
                 RuleScoreEngine.updateStreakAndEmbers(
                     currentStreak = base.streakDays,
@@ -237,7 +239,7 @@ class LocalGuestQiFeiRepository(
                 petRunaway = pet.petRunaway,
                 petNote = pet.petNote.take(300),
                 totalThinkMinutes = base.totalThinkMinutes + addedThinkMinutes.coerceAtLeast(0),
-                totalEpiphanies = base.totalEpiphanies + addedEpiphanies.coerceAtLeast(0),
+                totalEpiphanies = epiphanies,
                 streakDays = streak?.streakDays ?: base.streakDays,
                 emberCount = streak?.emberCount ?: base.emberCount,
                 updatedAt = now
@@ -257,6 +259,13 @@ class LocalGuestQiFeiRepository(
                 updatedAt = now
             )
             ledgerFlow.value = (listOf(entry) + ledgerFlow.value).take(40)
+
+            if (successfulHabit != null) {
+                habitsFlow.value = habitsFlow.value.map { habit ->
+                    if (habit.id != successfulHabit.id) habit
+                    else habit.copy(recentSuccesses = successfulHabit.recentSuccesses, updatedAt = now)
+                }
+            }
 
             if (isViolation && spawnPhysicalDebtOnViolation) {
                 val debt = PhysicalDebt(
@@ -307,6 +316,7 @@ class LocalGuestQiFeiRepository(
                     targetDesc = (fields["targetDesc"] as? String) ?: h.targetDesc,
                     targetValue = (fields["targetValue"] as? Number)?.toInt() ?: h.targetValue,
                     unit = (fields["unit"] as? String) ?: h.unit,
+                    penaltyPoints = (fields["penaltyPoints"] as? Number)?.toInt() ?: h.penaltyPoints,
                     sleepCutoffHour = (fields["sleepCutoffHour"] as? Number)?.toInt() ?: h.sleepCutoffHour,
                     sleepCutoffMinute = (fields["sleepCutoffMinute"] as? Number)?.toInt() ?: h.sleepCutoffMinute,
                     recentFailures = (fields["recentFailures"] as? Number)?.toInt() ?: h.recentFailures,
