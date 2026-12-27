@@ -46,6 +46,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -231,6 +232,7 @@ private fun QiFeiAuthenticatedShell(
     val isDamp = themeState == ThemeState.DAMP_DARK
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    val studioState = rememberSaveableStateHolder()
     var showSelfieCaptureDialog by remember { mutableStateOf(false) }
     var googlePromptFeature by remember { mutableStateOf<String?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -384,24 +386,28 @@ private fun QiFeiAuthenticatedShell(
 
                                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                                     when (selectedTab) {
-                                        0 -> SocraticStudioScreen(
-                                            profile = profile,
-                                            sessions = sessions,
-                                            clues = clues,
-                                            cards = cards,
-                                            aiBusy = feedback.aiBusy,
-                                            busyMessage = feedback.busyMessage,
-                                            circuitBreakerDialog = feedback.circuitBreakerDialog,
-                                            onToggleMentorStyle = vm::toggleMentorStyle,
-                                            onStartSession = vm::startSocraticSession,
-                                            onSaveDraft = vm::saveSessionDraft,
-                                            onSaveFeynmanDraft = vm::saveFeynmanDraft,
-                                            onRequestHint = vm::requestNextSocraticHint,
-                                            onDowngradeBaseline = vm::downgradeSessionToBaseline,
-                                            onDismissCircuitBreaker = vm::dismissCircuitBreaker,
-                                            onEnterFeynman = vm::enterFeynmanPolish,
-                                            onSubmitFeynman = vm::submitFeynmanArticulation
-                                        )
+                                        0 -> studioState.SaveableStateProvider(sessionKey) {
+                                            SocraticStudioScreen(
+                                                profile = profile,
+                                                sessions = sessions,
+                                                clues = clues,
+                                                cards = cards,
+                                                aiBusy = feedback.aiBusy,
+                                                busyMessage = feedback.busyMessage,
+                                                circuitBreakerDialog = feedback.circuitBreakerDialog,
+                                                onToggleMentorStyle = vm::toggleMentorStyle,
+                                                onStartSession = vm::startSocraticSession,
+                                                onSaveDraft = vm::saveSessionDraft,
+                                                onSaveFeynmanDraft = vm::saveFeynmanDraft,
+                                                onRequestHint = vm::requestNextSocraticHint,
+                                                onDowngradeBaseline = vm::downgradeSessionToBaseline,
+                                                onDismissCircuitBreaker = vm::dismissCircuitBreaker,
+                                                onEnterFeynman = vm::enterFeynmanPolish,
+                                                onSubmitFeynman = vm::submitFeynmanArticulation,
+                                                onSubmitFeynmanWithFocus = vm::submitFeynmanArticulation,
+                                                onAbandonSession = vm::abandonSocraticSession
+                                            )
+                                        }
 
                                         1 -> MultimodalVaultScreen(
                                             clues = clues,

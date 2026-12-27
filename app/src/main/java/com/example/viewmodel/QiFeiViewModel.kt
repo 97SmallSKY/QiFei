@@ -493,11 +493,44 @@ class QiFeiViewModel(
         }
     }
 
+    fun abandonSocraticSession(session: SocraticSession, elapsedFocusSeconds: Int = 0) {
+        if (session.resolvedState() == SocraticState.COMPLETED || feedback.value.aiBusy) return
+        val profile = currentProfileOrNull() ?: return postError("书院档案还未加载，请稍后再退堂。")
+        val minutes = focusMinutes(elapsedFocusSeconds)
+        viewModelScope.launch {
+            repository.updateSession(
+                session.id,
+                mapOf(
+                    "state" to SocraticState.COMPLETED.name,
+                    "unripeFruit" to true,
+                    "durationMinutes" to minutes
+                )
+            ).getOrElse {
+                postError("退堂未能保存，本次未扣分。")
+                return@launch
+            }
+            repository.applyRuleScoreChange(
+                currentProfile = profile,
+                delta = -3,
+                reason = "主动退堂：${session.promptTitle.take(40)}",
+                evidenceSummary = "本题专注 $minutes 分钟，未生成结晶卡。",
+                sourceModule = LedgerSourceModule.SOCRATIC,
+                addedThinkMinutes = minutes
+            ).onSuccess {
+                postBanner("已退堂，规则分 −3。本题记为未熟之果。")
+            }.onFailure {
+                postError("本题已退堂，但规则分与思考时长未能入账。")
+            }
+        }
+    }
+
     fun submitFeynmanArticulation(
         session: SocraticSession,
         feynmanText: String,
-        audioBytes: ByteArray? = null
+        audioBytes: ByteArray? = null,
+        elapsedFocusSeconds: Int = 0
     ) {
+        if (session.resolvedState() != SocraticState.FEYNMAN_POLISH) return
         if (feynmanText.trim().length < 10 && audioBytes == null) {
             postError("请至少输入 10 字费曼复述，或录制一段口述思考。")
             return
@@ -523,7 +556,7 @@ class QiFeiViewModel(
                     )
                     postBanner("AI 捕捉到一处含糊点，请补充回应后即可凝结结晶卡！")
                 } else {
-                    val thinkMins = if (session.resolvedTrack() == DifficultyTrack.REGULAR) 15 else 5
+                    val thinkMins = focusMinutes(elapsedFocusSeconds, session.resolvedTrack())
                     val card = CrystallizationCard(
                         domain = session.domain,
                         title = session.promptTitle,
@@ -542,8 +575,8 @@ class QiFeiViewModel(
                             "feynmanProbe" to res.probeQuestion.take(1500),
                             "durationMinutes" to thinkMins
                         )
-                    )
-                    repository.createCard(card)
+                    ).getOrThrow()
+                    repository.createCard(card).getOrThrow()
                     val scoreRes = repository.applyRuleScoreChange(
                         currentProfile = profile,
                         delta = 5,
@@ -555,6 +588,7 @@ class QiFeiViewModel(
                         updateStreak = true,
                         succeededStreak = true
                     )
+                    scoreRes.onFailure { postError("已生成结晶卡，但本次规则分与思考时长未能入账。") }
                     scoreRes.onSuccess { shouldDestroySnap ->
                         if (shouldDestroySnap) {
                             if (clearLocalSnap()) postBanner("规则分重回安全线！霉斑已驱散，本地抓拍已清除！")
@@ -989,6 +1023,13 @@ class QiFeiViewModel(
     }
 
     companion object {
+        internal fun focusMinutes(elapsedFocusSeconds: Int, fallbackTrack: DifficultyTrack? = null): Int = when {
+            elapsedFocusSeconds > 0 -> ((elapsedFocusSeconds + 59L) / 60).coerceIn(1, 600).toInt()
+            fallbackTrack == DifficultyTrack.REGULAR -> 15
+            fallbackTrack == DifficultyTrack.BASELINE -> 5
+            else -> 0
+        }
+
         fun factory(
             appContext: Context,
             displayName: String?,

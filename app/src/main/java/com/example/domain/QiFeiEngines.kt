@@ -164,11 +164,47 @@ sealed interface EffortGateResult {
     data class RejectedLocally(val gentleFeedback: String) : EffortGateResult
 }
 
+data class EffortProgress(
+    val currentChars: Int,
+    val minChars: Int,
+    val isPerfunctory: Boolean
+) {
+    val ready: Boolean get() = !isPerfunctory && currentChars >= minChars
+}
+
+object SocraticStarterPrompts {
+    val byDomain = mapOf(
+        "深度思考" to listOf(
+            "两位同学看完同一组实验数据，却得出相反结论，你会怎样找出分歧从哪里开始？",
+            "怎样设计一次小实验，分清自己真的学会了，还是只记住了例题？",
+            "如果只能收集一条新证据，你会选什么来检验自己最确信的判断？"
+        ),
+        "算法与系统" to listOf(
+            "抢票时两个人同时选中最后一个座位，怎样判断一次分配是否公平且正确？",
+            "怎样构造一个尽量小的迷宫，让每一步都朝出口走的人反而绕远路？",
+            "网络中断后，两个设备分别改了同一段笔记，重新联网时怎样处理两份修改？"
+        ),
+        "语言与表达" to listOf(
+            "同一句“我没说他迟到了”，重音放在不同位置会传达哪些意思？",
+            "怎样向从没见过海的孩子描述潮汐，并确认孩子理解了你的描述？",
+            "把同一条建议分别写给好友和陌生人，你会改动哪些词，为什么？"
+        ),
+        "经济学与决策" to listOf(
+            "社区只有一间空教室，怎样在免费自习和收费课程之间分配开放时间？",
+            "排队半小时后发现隔壁也能办理同一业务，你会根据哪些信息决定是否换队？",
+            "一座城市打算在高峰时段免收公交车费，你会怎样判断通勤者是否真的受益？"
+        ),
+        "哲思与写作" to listOf(
+            "如果一段记忆被所有朋友否认，你会怎样判断这段经历是否真实？",
+            "不用“孤独”二字，怎样通过一张饭桌写出一个人的孤独？",
+            "一封出于善意却造成伤害的信，收信人与写信人会如何分别讲述这个故事？"
+        )
+    )
+}
+
 object SocraticStateEngine {
 
-    private val PERFUNCTORY_TOKENS = setOf(
-        "不会", "不知道", "不懂", "求答案", "直接给答案", "没思路", "idk", "?", "？", "帮我做", "答案"
-    )
+    private val perfunctoryTokens = Regex("不会|不知道|不懂|求答案|直接给答案|没思路|idk|帮我做|答案|[?？!！。，,、]", RegexOption.IGNORE_CASE)
 
     fun canRevealAnswerDirectly(state: SocraticState): Boolean = false
 
@@ -182,15 +218,23 @@ object SocraticStateEngine {
         else -> current
     }
 
+    fun effortDraftProgress(draftText: String, stuckPoint: String, track: DifficultyTrack): EffortProgress {
+        val normalized = (draftText + stuckPoint).filterNot { it.isWhitespace() }
+        return EffortProgress(
+            currentChars = normalized.length,
+            minChars = if (track == DifficultyTrack.BASELINE) 8 else 15,
+            // “不知道如何去重”能描述真实卡点，只有整段都在重复敷衍词时才拦截。
+            isPerfunctory = perfunctoryTokens.replace(normalized, "").isEmpty()
+        )
+    }
+
     fun preCheckDraftEffort(draftText: String, stuckPoint: String, track: DifficultyTrack): EffortGateResult {
-        val combined = "${draftText.trim()} ${stuckPoint.trim()}".trim()
-        val normalized = combined.lowercase().replace("\\s+".toRegex(), "")
-        if (normalized.isEmpty() || normalized in PERFUNCTORY_TOKENS) {
+        val progress = effortDraftProgress(draftText, stuckPoint, track)
+        if (progress.isPerfunctory) {
             return EffortGateResult.RejectedLocally("「不愤不启」——直接说“不会”无法解锁提示。请至少写下你的初步猜想、尝试拆解的一步，或卡在哪一个具体概念上。")
         }
-        val minChars = if (track == DifficultyTrack.BASELINE) 8 else 15
-        if (normalized.length < minChars) {
-            return EffortGateResult.RejectedLocally("再多推进一小步（至少 $minChars 字），记录下你试过的错误方向或具体卡点，系统才会开启启发。")
+        if (!progress.ready) {
+            return EffortGateResult.RejectedLocally("再多推进一小步（至少 ${progress.minChars} 字），记录下你试过的错误方向或具体卡点，系统才会开启启发。")
         }
         return EffortGateResult.ReadyForAiAssessment
     }
