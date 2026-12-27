@@ -1,8 +1,10 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
@@ -14,9 +16,12 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Input
 import androidx.compose.material.icons.automirrored.outlined.Input
@@ -26,6 +31,7 @@ import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.Gavel
 import androidx.compose.material.icons.outlined.Psychology
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -53,9 +59,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import androidx.credentials.CredentialManager
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.auth.signOut
@@ -98,20 +107,44 @@ private val QIFEI_TABS = listOf(
 )
 
 class MainActivity : ComponentActivity() {
+    private var pendingShare by mutableStateOf<String?>(null)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        takeShare(intent)
+    }
+
+    private fun takeShare(incoming: Intent) {
+        if (incoming.action != Intent.ACTION_SEND || incoming.type != "text/plain") return
+        pendingShare = incoming.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim()
+            ?.takeIf { it.isNotEmpty() }?.take(16000)
+        setIntent(Intent(this, MainActivity::class.java))
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("pendingShare", pendingShare)
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // STEP 1: Mandatory App Check configuration with launch intent before UI or ViewModels
+        if (savedInstanceState == null) {
+            takeShare(intent)
+        } else {
+            pendingShare = savedInstanceState.getString("pendingShare")
+            if (intent.action == Intent.ACTION_SEND) setIntent(Intent(this, MainActivity::class.java))
+        }
         configureAppCheck(this, intent)
         enableEdgeToEdge()
 
         setContent {
-            QiFeiRoot()
+            QiFeiRoot(pendingShare) { pendingShare = null }
         }
     }
 }
 
 @Composable
-private fun QiFeiRoot() {
+private fun QiFeiRoot(sharedText: String?, consumeShare: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val privacySandbox = remember(context) { LocalPrivacySandbox(context.applicationContext) }
@@ -134,6 +167,8 @@ private fun QiFeiRoot() {
         user != null -> {
             key(user.uid) {
                 QiFeiAuthenticatedShell(
+                    sharedText = sharedText,
+                    consumeShare = consumeShare,
                     sessionKey = user.uid,
                     displayName = user.displayName,
                     userEmail = user.email,
@@ -144,18 +179,21 @@ private fun QiFeiRoot() {
             }
         }
         isGuestMode == null -> {
-            // Wait ~20ms for DataStore preference so returning Guest users never flash AuthScreen
+            // 等本机游客设置加载完成后再显示登录入口。
             QiFeiTheme(themeState = ThemeState.SCHOLAR_PAPER) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.background)
-                )
+                        .background(MaterialTheme.colorScheme.background),
+                    contentAlignment = Alignment.Center
+                ) { CircularProgressIndicator() }
             }
         }
         isGuestMode == true -> {
             key("guest_local") {
                 QiFeiAuthenticatedShell(
+                    sharedText = sharedText,
+                    consumeShare = consumeShare,
                     sessionKey = "guest_local",
                     displayName = "游客学子",
                     userEmail = null,
@@ -188,6 +226,8 @@ private fun QiFeiRoot() {
 
 @Composable
 private fun QiFeiAuthenticatedShell(
+    sharedText: String?,
+    consumeShare: () -> Unit,
     sessionKey: String,
     displayName: String?,
     userEmail: String?,
@@ -231,9 +271,29 @@ private fun QiFeiAuthenticatedShell(
     val themeState = profile?.resolvedThemeState() ?: ThemeState.SCHOLAR_PAPER
     val isDamp = themeState == ThemeState.DAMP_DARK
 
+    LifecycleStartEffect(vm, isDamp, dripMuted) {
+        if (isDamp && !dripMuted) vm.startAmbientAudio()
+        onStopOrDispose { vm.stopAmbientAudio() }
+    }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-    val studioState = rememberSaveableStateHolder()
-    var showSelfieCaptureDialog by remember { mutableStateOf(false) }
+    val tabState = rememberSaveableStateHolder()
+    val hasSnap = remember(vm, feedback.snapVersion, isDamp) { isDamp && vm.privacySandbox.hasSnap() }
+    var requestedReviewId by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(sharedText) {
+        if (sharedText != null) selectedTab = 1
+    }
+    val window = requireNotNull(LocalActivity.current).window
+    val view = LocalView.current
+    DisposableEffect(isDamp, view) {
+        val controller = WindowCompat.getInsetsController(window, view)
+        controller.isAppearanceLightStatusBars = !isDamp
+        controller.isAppearanceLightNavigationBars = !isDamp
+        onDispose {
+            controller.isAppearanceLightStatusBars = true
+            controller.isAppearanceLightNavigationBars = true
+        }
+    }
+    var showSelfieCaptureDialog by remember(isDamp) { mutableStateOf(false) }
     var googlePromptFeature by remember { mutableStateOf<String?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -251,7 +311,7 @@ private fun QiFeiAuthenticatedShell(
     }
 
     QiFeiTheme(themeState = themeState) {
-        if (showSelfieCaptureDialog) {
+        if (showSelfieCaptureDialog && isDamp) {
             FrontCameraSnapCaptureDialog(
                 onCaptured = { bmp ->
                     showSelfieCaptureDialog = false
@@ -279,7 +339,7 @@ private fun QiFeiAuthenticatedShell(
                 .background(MaterialTheme.colorScheme.background)
         ) {
             // Layer 2 Ultimate Fallback Visual Punishment: Mold + Local Front Camera Snap/Live
-            if (isDamp && profile != null) {
+            if (isDamp && profile != null && !showSelfieCaptureDialog) {
                 DampDarkBackgroundLayer(
                     backgroundPolicy = profile.resolvedBackgroundPolicy(),
                     privacySandbox = vm.privacySandbox,
@@ -288,7 +348,8 @@ private fun QiFeiAuthenticatedShell(
             }
 
             BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                val useNavRail = maxWidth >= 720.dp
+                val screenHeight = maxHeight
+                val useNavRail = maxWidth >= 720.dp || maxWidth > maxHeight
 
                 Scaffold(
                     containerColor = Color.Transparent,
@@ -306,7 +367,7 @@ private fun QiFeiAuthenticatedShell(
                                         icon = {
                                             Icon(
                                                 imageVector = if (selectedTab == index) tab.selectedIcon else tab.unselectedIcon,
-                                                contentDescription = tab.label
+                                                contentDescription = null
                                             )
                                         },
                                         label = { Text(tab.label) },
@@ -325,7 +386,8 @@ private fun QiFeiAuthenticatedShell(
                         if (useNavRail) {
                             NavigationRail(
                                 containerColor = MaterialTheme.colorScheme.surface.copy(alpha = if (isDamp) 0.92f else 0.98f),
-                                modifier = Modifier.fillMaxHeight()
+                                windowInsets = WindowInsets(0),
+                                modifier = Modifier.fillMaxHeight().verticalScroll(rememberScrollState())
                             ) {
                                 QIFEI_TABS.forEachIndexed { index, tab ->
                                     NavigationRailItem(
@@ -334,7 +396,7 @@ private fun QiFeiAuthenticatedShell(
                                         icon = {
                                             Icon(
                                                 imageVector = if (selectedTab == index) tab.selectedIcon else tab.unselectedIcon,
-                                                contentDescription = tab.label
+                                                contentDescription = null
                                             )
                                         },
                                         label = { Text(tab.label) },
@@ -350,11 +412,11 @@ private fun QiFeiAuthenticatedShell(
                         ) {
                             Column(
                                 modifier = Modifier
-                                    .fillMaxSize()
                                     .widthIn(max = 760.dp)
+                                    .fillMaxSize()
                             ) {
                                 // Compact Guest Mode status strip with on-demand Google cloud sync prompt
-                                if (isGuestMode) {
+                                if (isGuestMode && screenHeight >= 480.dp) {
                                     GuestModeTopBar(
                                         onRequestCloudSync = {
                                             googlePromptFeature = "开启 Google 云端多设备同步"
@@ -365,17 +427,15 @@ private fun QiFeiAuthenticatedShell(
 
                                 // Mandatory DAMP_DARK Danmaku + Cleansing Valve Header when ruleScore < threshold
                                 if (isDamp && profile != null) {
-                                    Box(modifier = Modifier.fillMaxWidth()) {
-                                        MockeryDanmakuOverlay(
-                                            level = profile.resolvedDanmakuLevel(),
-                                            modifier = Modifier.align(Alignment.TopCenter)
-                                        )
+                                    Column(Modifier.fillMaxWidth().heightIn(max = screenHeight * 0.4f)
+                                        .verticalScroll(rememberScrollState())) {
+                                        if (screenHeight >= 480.dp) MockeryDanmakuOverlay(profile.resolvedDanmakuLevel())
                                         DampCleansingValveBanner(
                                             ruleScore = profile.ruleScore,
                                             threshold = profile.punishmentThreshold,
                                             backgroundPolicy = profile.resolvedBackgroundPolicy(),
                                             dripMuted = dripMuted,
-                                            hasSnap = vm.privacySandbox.hasSnap(),
+                                            hasSnap = hasSnap,
                                             onToggleMute = vm::toggleDripSoundMuted,
                                             onToggleBackgroundPolicy = vm::toggleBackgroundPolicy,
                                             onRequestCaptureSelfie = { showSelfieCaptureDialog = true },
@@ -385,9 +445,15 @@ private fun QiFeiAuthenticatedShell(
                                 }
 
                                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                                    when (selectedTab) {
-                                        0 -> studioState.SaveableStateProvider(sessionKey) {
-                                            SocraticStudioScreen(
+                                    tabState.SaveableStateProvider(selectedTab) {
+                                        when (selectedTab) {
+                                            0 -> SocraticStudioScreen(
+                                                reviews = reviews,
+                                                onLaunchReforge = vm::launchReforgeFromCard,
+                                                onOpenReview = {
+                                                    requestedReviewId = it.id
+                                                    selectedTab = 2
+                                                },
                                                 profile = profile,
                                                 sessions = sessions,
                                                 clues = clues,
@@ -407,79 +473,84 @@ private fun QiFeiAuthenticatedShell(
                                                 onSubmitFeynmanWithFocus = vm::submitFeynmanArticulation,
                                                 onAbandonSession = vm::abandonSocraticSession
                                             )
-                                        }
 
-                                        1 -> MultimodalVaultScreen(
-                                            clues = clues,
-                                            aiBusy = feedback.aiBusy,
-                                            busyMessage = feedback.busyMessage,
-                                            onIngest = vm::ingestMultimodal,
-                                            onLaunchChallengeFromClue = { clue ->
-                                                vm.startSocraticSession(
-                                                    domain = "多模态精研",
-                                                    promptTitle = clue.questionPrompt,
-                                                    track = DifficultyTrack.REGULAR,
-                                                    linkedClueId = clue.id
-                                                )
-                                                selectedTab = 0
-                                            },
-                                            onDeleteClue = vm::deleteClue
-                                        )
+                                            1 -> MultimodalVaultScreen(
+                                                sharedText = sharedText,
+                                                onShareConsumed = consumeShare,
+                                                onIngestImage = vm::ingestMultimodalImageUri,
+                                                clues = clues,
+                                                aiBusy = feedback.aiBusy,
+                                                busyMessage = feedback.busyMessage,
+                                                onIngest = vm::ingestMultimodal,
+                                                onLaunchChallengeFromClue = { clue ->
+                                                    vm.startSocraticSession(
+                                                        domain = "多模态精研",
+                                                        promptTitle = clue.questionPrompt,
+                                                        track = DifficultyTrack.REGULAR,
+                                                        linkedClueId = clue.id
+                                                    )
+                                                    selectedTab = 0
+                                                },
+                                                onDeleteClue = vm::deleteClue
+                                            )
 
-                                        2 -> ContractsAndPetScreen(
-                                            profile = profile,
-                                            habits = habits,
-                                            debts = debts,
-                                            reviews = reviews,
-                                            ledger = ledger,
-                                            lastSleepAudit = feedback.lastSleepAudit,
-                                            lastReceiptAudit = feedback.lastReceiptAudit,
-                                            calibrationDialog = feedback.calibrationDialog,
-                                            aiBusy = feedback.aiBusy,
-                                            onRunEarlySleepAudit = vm::runEarlySleepBacktrack,
-                                            onRecordHabitSuccess = vm::recordHabitSuccess,
-                                            onRecordHonestSlip = vm::recordHonestSlip,
-                                            onCreateHabit = vm::createHabitRule,
-                                            onEditHabit = vm::editHabitRule,
-                                            onDeleteHabit = vm::deleteHabitRule,
-                                            onCheckHabitCalibration = vm::checkHabitCalibration,
-                                            onSetHabitStatus = vm::setHabitStatus,
-                                            onAuditSpendingUri = vm::auditSpendingReceiptUri,
-                                            onCreateDebt = vm::createPhysicalDebt,
-                                            onLogDebtProgress = vm::logPhysicalDebtProgress,
-                                            onCreateDelayedReview = { topic, question, concept, delayHours ->
-                                                vm.createDelayedReviewCheckIn(topic, question, concept, delayHours = delayHours)
-                                            },
-                                            onSubmitReviewAnswer = vm::submitDelayedReviewResponse,
-                                            onApplyCutScale = vm::applyCalibrationCutScale,
-                                            onApplyShiftBaseline = vm::applyCalibrationShiftBaseline,
-                                            onDismissCalibration = vm::dismissCalibrationDialog
-                                        )
+                                            2 -> ContractsAndPetScreen(
+                                                requestedReviewId = requestedReviewId,
+                                                onReviewOpened = { requestedReviewId = null },
+                                                profile = profile,
+                                                habits = habits,
+                                                debts = debts,
+                                                reviews = reviews,
+                                                ledger = ledger,
+                                                lastSleepAudit = feedback.lastSleepAudit,
+                                                lastReceiptAudit = feedback.lastReceiptAudit,
+                                                calibrationDialog = feedback.calibrationDialog,
+                                                aiBusy = feedback.aiBusy,
+                                                onRunEarlySleepAudit = vm::runEarlySleepBacktrack,
+                                                onRecordHabitSuccess = vm::recordHabitSuccess,
+                                                onRecordHonestSlip = vm::recordHonestSlip,
+                                                onCreateHabit = vm::createHabitRule,
+                                                onEditHabit = vm::editHabitRule,
+                                                onDeleteHabit = vm::deleteHabitRule,
+                                                onCheckHabitCalibration = vm::checkHabitCalibration,
+                                                onSetHabitStatus = vm::setHabitStatus,
+                                                onAuditSpendingUri = vm::auditSpendingReceiptUri,
+                                                onCreateDebt = vm::createPhysicalDebt,
+                                                onLogDebtProgress = vm::logPhysicalDebtProgress,
+                                                onCreateDelayedReview = { topic, question, concept, delayHours ->
+                                                    vm.createDelayedReviewCheckIn(topic, question, concept, delayHours = delayHours)
+                                                },
+                                                onSubmitReviewAnswer = vm::submitDelayedReviewResponse,
+                                                onApplyCutScale = vm::applyCalibrationCutScale,
+                                                onApplyShiftBaseline = vm::applyCalibrationShiftBaseline,
+                                                onDismissCalibration = vm::dismissCalibrationDialog
+                                            )
 
-                                        3 -> CrystalArchiveScreen(
-                                            profile = profile,
-                                            cards = cards,
-                                            userEmail = userEmail,
-                                            isGuestMode = isGuestMode,
-                                            onPromptGoogleSignIn = {
-                                                googlePromptFeature = "绑定 Google 账号开启云端同步"
-                                            },
-                                            onLaunchReforge = { card ->
-                                                vm.launchReforgeFromCard(card)
-                                                selectedTab = 0
-                                            },
-                                            onStartFromTeaser = { domain, teaser ->
-                                                vm.startSocraticSession(domain, teaser, DifficultyTrack.REGULAR)
-                                                selectedTab = 0
-                                            },
-                                            onSignOut = {
-                                                if (isGuestMode) {
-                                                    onExitSession()
-                                                } else {
-                                                    signOut(credentialManager, scope, onSignOutComplete = onExitSession)
+                                            3 -> CrystalArchiveScreen(
+                                                profile = profile,
+                                                cards = cards,
+                                                userEmail = userEmail,
+                                                isGuestMode = isGuestMode,
+                                                onPromptGoogleSignIn = {
+                                                    googlePromptFeature = "绑定 Google 账号开启云端同步"
+                                                },
+                                                onLaunchReforge = { card ->
+                                                    vm.launchReforgeFromCard(card)
+                                                    selectedTab = 0
+                                                },
+                                                onStartFromTeaser = { domain, teaser ->
+                                                    vm.startSocraticSession(domain, teaser, DifficultyTrack.REGULAR)
+                                                    selectedTab = 0
+                                                },
+                                                onSignOut = {
+                                                    if (isGuestMode) {
+                                                        onExitSession()
+                                                    } else {
+                                                        signOut(credentialManager, scope, onSignOutComplete = onExitSession)
+                                                    }
                                                 }
-                                            }
-                                        )
+                                            )
+                                        }
                                     }
                                 }
                             }

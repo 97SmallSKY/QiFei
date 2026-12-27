@@ -20,6 +20,11 @@ import com.example.domain.ScoreLedgerEntry
 import com.example.domain.SocraticSession
 import com.example.domain.UserProfile
 import com.google.firebase.Timestamp
+import java.io.File
+import java.io.IOException
+import java.util.Date
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,14 +33,13 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
-import java.io.File
-import java.util.Date
-import java.util.UUID
 
 private const val GUEST_UID = "guest_local"
 private const val GUEST_STORE_FILE = "qifei_guest_data.json"
 private const val TAG = "LocalGuestRepo"
+private val GUEST_ID = Regex("[a-zA-Z0-9_-]{1,128}")
 
 data class GuestDataSnapshot(
     val profile: UserProfile?,
@@ -94,9 +98,8 @@ class LocalGuestQiFeiRepository(
     }
 
     suspend fun clearLocalGuestFile() = mutex.withLock {
-        withContext(Dispatchers.IO) {
-            runCatching { if (storageFile.exists()) storageFile.delete() }
-        }
+        val cleared = withContext(Dispatchers.IO) { !storageFile.exists() || storageFile.delete() }
+        if (!cleared) return@withLock false
         profileFlow.value = null
         habitsFlow.value = emptyList()
         ledgerFlow.value = emptyList()
@@ -106,13 +109,26 @@ class LocalGuestQiFeiRepository(
         debtsFlow.value = emptyList()
         reviewsFlow.value = emptyList()
         loadedFromDisk = false
+        true
+    }
+
+    private inline fun <T> guestWrite(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: IOException) {
+        Result.failure(e)
+    } catch (e: IllegalArgumentException) {
+        Result.failure(e)
+    } catch (e: IllegalStateException) {
+        Result.failure(e)
     }
 
     private fun nowTs(): Timestamp = Timestamp(Date())
     private fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(16)
 
     override suspend fun ensureUserProfileInitialized(displayName: String?): Result<Unit> =
-        runCatching {
+        guestWrite {
             mutex.withLock {
                 if (!loadedFromDisk) {
                     loadFromDiskLocked()
@@ -177,7 +193,7 @@ class LocalGuestQiFeiRepository(
     override fun observeDebts(): Flow<List<PhysicalDebt>> = debtsFlow.asStateFlow()
     override fun observeReviews(): Flow<List<DelayedReviewItem>> = reviewsFlow.asStateFlow()
 
-    override suspend fun updateMentorStyle(style: MentorStyle): Result<Unit> = runCatching {
+    override suspend fun updateMentorStyle(style: MentorStyle): Result<Unit> = guestWrite {
         mutex.withLock {
             val current = profileFlow.value ?: return@withLock
             profileFlow.value = current.copy(mentorStyle = style.name, updatedAt = nowTs())
@@ -185,7 +201,7 @@ class LocalGuestQiFeiRepository(
         }
     }
 
-    override suspend fun updateDampBackgroundMode(policy: BackgroundPolicy): Result<Unit> = runCatching {
+    override suspend fun updateDampBackgroundMode(policy: BackgroundPolicy): Result<Unit> = guestWrite {
         mutex.withLock {
             val current = profileFlow.value ?: return@withLock
             profileFlow.value = current.copy(backgroundPolicy = policy.name, updatedAt = nowTs())
@@ -206,7 +222,7 @@ class LocalGuestQiFeiRepository(
         succeededStreak: Boolean,
         spawnPhysicalDebtOnViolation: Boolean,
         successfulHabit: HabitRule?
-    ): Result<Boolean> = runCatching {
+    ): Result<Boolean> = guestWrite {
         mutex.withLock {
             val base = profileFlow.value ?: currentProfile
             val settled = RuleScoreEngine.settleScore(
@@ -289,7 +305,7 @@ class LocalGuestQiFeiRepository(
         }
     }
 
-    override suspend fun createHabit(habit: HabitRule): Result<String> = runCatching {
+    override suspend fun createHabit(habit: HabitRule): Result<String> = guestWrite {
         mutex.withLock {
             val id = newId()
             val now = nowTs()
@@ -305,7 +321,7 @@ class LocalGuestQiFeiRepository(
         }
     }
 
-    override suspend fun updateHabit(habitId: String, fields: Map<String, Any>): Result<Unit> = runCatching {
+    override suspend fun updateHabit(habitId: String, fields: Map<String, Any>): Result<Unit> = guestWrite {
         mutex.withLock {
             val now = nowTs()
             habitsFlow.value = habitsFlow.value.map { h ->
@@ -329,14 +345,14 @@ class LocalGuestQiFeiRepository(
         }
     }
 
-    override suspend fun deleteHabit(habitId: String): Result<Unit> = runCatching {
+    override suspend fun deleteHabit(habitId: String): Result<Unit> = guestWrite {
         mutex.withLock {
             habitsFlow.value = habitsFlow.value.filterNot { it.id == habitId }
             persistToDiskLocked()
         }
     }
 
-    override suspend fun createSession(session: SocraticSession): Result<String> = runCatching {
+    override suspend fun createSession(session: SocraticSession): Result<String> = guestWrite {
         mutex.withLock {
             val id = newId()
             val now = nowTs()
@@ -352,7 +368,7 @@ class LocalGuestQiFeiRepository(
         }
     }
 
-    override suspend fun updateSession(sessionId: String, fields: Map<String, Any>): Result<Unit> = runCatching {
+    override suspend fun updateSession(sessionId: String, fields: Map<String, Any>): Result<Unit> = guestWrite {
         mutex.withLock {
             val now = nowTs()
             val updatedList = sessionsFlow.value.map { s ->
@@ -379,23 +395,24 @@ class LocalGuestQiFeiRepository(
         }
     }
 
-    override suspend fun createCard(card: CrystallizationCard): Result<String> = runCatching {
+    override suspend fun createCard(card: CrystallizationCard): Result<String> = guestWrite {
         mutex.withLock {
             val id = newId()
             val now = nowTs()
             val item = card.copy(id = id, userId = GUEST_UID, createdAt = now, updatedAt = now)
-            cardsFlow.value = (listOf(item) + cardsFlow.value).take(60)
+            cardsFlow.value = listOf(item) + cardsFlow.value
             persistToDiskLocked()
             id
         }
     }
 
-    override suspend fun updateCard(cardId: String, fields: Map<String, Any>): Result<Unit> = runCatching {
+    override suspend fun updateCard(cardId: String, fields: Map<String, Any>): Result<Unit> = guestWrite {
         mutex.withLock {
             val now = nowTs()
             cardsFlow.value = cardsFlow.value.map { c ->
                 if (c.id != cardId) c else c.copy(
                     unripeFruit = (fields["unripeFruit"] as? Boolean) ?: c.unripeFruit,
+                    nextReforgeEpochMs = (fields["nextReforgeEpochMs"] as? Long) ?: c.nextReforgeEpochMs,
                     reforgedCount = (fields["reforgedCount"] as? Number)?.toInt() ?: c.reforgedCount,
                     updatedAt = now
                 )
@@ -404,7 +421,7 @@ class LocalGuestQiFeiRepository(
         }
     }
 
-    override suspend fun createClue(clue: MultimodalClue): Result<String> = runCatching {
+    override suspend fun createClue(clue: MultimodalClue): Result<String> = guestWrite {
         mutex.withLock {
             val id = newId()
             val now = nowTs()
@@ -415,14 +432,14 @@ class LocalGuestQiFeiRepository(
         }
     }
 
-    override suspend fun deleteClue(clueId: String): Result<Unit> = runCatching {
+    override suspend fun deleteClue(clueId: String): Result<Unit> = guestWrite {
         mutex.withLock {
             cluesFlow.value = cluesFlow.value.filterNot { it.id == clueId }
             persistToDiskLocked()
         }
     }
 
-    override suspend fun createDebt(debt: PhysicalDebt): Result<String> = runCatching {
+    override suspend fun createDebt(debt: PhysicalDebt): Result<String> = guestWrite {
         mutex.withLock {
             val id = newId()
             val now = nowTs()
@@ -433,7 +450,7 @@ class LocalGuestQiFeiRepository(
         }
     }
 
-    override suspend fun updateDebt(debtId: String, completedAmount: Int, status: DebtStatus): Result<Unit> = runCatching {
+    override suspend fun updateDebt(debtId: String, completedAmount: Int, status: DebtStatus): Result<Unit> = guestWrite {
         mutex.withLock {
             val now = nowTs()
             debtsFlow.value = debtsFlow.value.map { d ->
@@ -447,12 +464,12 @@ class LocalGuestQiFeiRepository(
         }
     }
 
-    override suspend fun createDelayedReview(item: DelayedReviewItem): Result<String> = runCatching {
+    override suspend fun createDelayedReview(item: DelayedReviewItem): Result<String> = guestWrite {
         mutex.withLock {
             val id = newId()
             val now = nowTs()
             val saved = item.copy(id = id, userId = GUEST_UID, createdAt = now, updatedAt = now)
-            reviewsFlow.value = (listOf(saved) + reviewsFlow.value).take(30)
+            reviewsFlow.value = listOf(saved) + reviewsFlow.value
             persistToDiskLocked()
             id
         }
@@ -463,7 +480,7 @@ class LocalGuestQiFeiRepository(
         status: ReviewStatus,
         userResponse: String,
         aiFeedback: String
-    ): Result<Unit> = runCatching {
+    ): Result<Unit> = guestWrite {
         mutex.withLock {
             val now = nowTs()
             reviewsFlow.value = reviewsFlow.value.map { r ->
@@ -481,36 +498,27 @@ class LocalGuestQiFeiRepository(
     // ==================== ATOMIC LOCAL JSON PERSISTENCE ====================
 
     private suspend fun persistToDiskLocked() = withContext(Dispatchers.IO) {
-        try {
-            val root = JSONObject()
-            profileFlow.value?.let { root.put("profile", profileToJson(it)) }
-            root.put("habits", JSONArray().apply { habitsFlow.value.forEach { put(habitToJson(it)) } })
-            root.put("ledger", JSONArray().apply { ledgerFlow.value.forEach { put(ledgerToJson(it)) } })
-            root.put("sessions", JSONArray().apply { sessionsFlow.value.forEach { put(sessionToJson(it)) } })
-            root.put("cards", JSONArray().apply { cardsFlow.value.forEach { put(cardToJson(it)) } })
-            root.put("clues", JSONArray().apply { cluesFlow.value.forEach { put(clueToJson(it)) } })
-            root.put("debts", JSONArray().apply { debtsFlow.value.forEach { put(debtToJson(it)) } })
-            root.put("reviews", JSONArray().apply { reviewsFlow.value.forEach { put(reviewToJson(it)) } })
+        val root = JSONObject()
+        profileFlow.value?.let { root.put("profile", profileToJson(it)) }
+        root.put("habits", JSONArray().apply { habitsFlow.value.forEach { put(habitToJson(it)) } })
+        root.put("ledger", JSONArray().apply { ledgerFlow.value.forEach { put(ledgerToJson(it)) } })
+        root.put("sessions", JSONArray().apply { sessionsFlow.value.forEach { put(sessionToJson(it)) } })
+        root.put("cards", JSONArray().apply { cardsFlow.value.forEach { put(cardToJson(it)) } })
+        root.put("clues", JSONArray().apply { cluesFlow.value.forEach { put(clueToJson(it)) } })
+        root.put("debts", JSONArray().apply { debtsFlow.value.forEach { put(debtToJson(it)) } })
+        root.put("reviews", JSONArray().apply { reviewsFlow.value.forEach { put(reviewToJson(it)) } })
 
-            storageFile.parentFile?.mkdirs()
-            val tmp = File(storageFile.parentFile, "${storageFile.name}.tmp")
-            tmp.writeText(root.toString(), Charsets.UTF_8)
-            if (!tmp.renameTo(storageFile)) {
-                storageFile.writeText(root.toString(), Charsets.UTF_8)
-                tmp.delete()
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to persist local guest data", e)
-        }
+        storageFile.parentFile?.mkdirs()
+        val tmp = File(storageFile.parentFile, "${storageFile.name}.tmp")
+        tmp.writeText(root.toString(), Charsets.UTF_8)
+        if (!tmp.renameTo(storageFile)) throw IOException("游客记录写入失败，原文件已保留。")
     }
 
     private suspend fun loadFromDiskLocked() = withContext(Dispatchers.IO) {
         if (!storageFile.exists() || storageFile.length() == 0L) return@withContext
         try {
             val root = JSONObject(storageFile.readText(Charsets.UTF_8))
-            if (root.has("profile") && !root.isNull("profile")) {
-                profileFlow.value = jsonToProfile(root.getJSONObject("profile"))
-            }
+            profileFlow.value = root.optJSONObject("profile")?.let(::jsonToProfile)
             habitsFlow.value = root.optJSONArray("habits").toObjList(::jsonToHabit)
             ledgerFlow.value = root.optJSONArray("ledger").toObjList(::jsonToLedger)
             sessionsFlow.value = root.optJSONArray("sessions").toObjList(::jsonToSession)
@@ -518,23 +526,27 @@ class LocalGuestQiFeiRepository(
             cluesFlow.value = root.optJSONArray("clues").toObjList(::jsonToClue)
             debtsFlow.value = root.optJSONArray("debts").toObjList(::jsonToDebt)
             reviewsFlow.value = root.optJSONArray("reviews").toObjList(::jsonToReview)
-        } catch (e: Exception) {
-            Log.w(TAG, "Corrupted or unreadable local guest data, starting fresh: ${e.message}")
+        } catch (e: JSONException) {
+            val backup = File(storageFile.parentFile, "${storageFile.name}.damaged")
+            if (backup.exists() || !storageFile.renameTo(backup)) throw IOException("游客记录损坏，原文件已保留。", e)
+            Log.w(TAG, "已保留损坏的游客记录，重新初始化。")
         }
     }
 
     private inline fun <T> JSONArray?.toObjList(mapper: (JSONObject) -> T): List<T> {
         if (this == null) return emptyList()
         val list = ArrayList<T>(length())
+        val ids = mutableSetOf<String>()
         for (i in 0 until length()) {
             val obj = optJSONObject(i) ?: continue
-            list.add(mapper(obj))
+            val id = obj.optString("id")
+            if (id.matches(GUEST_ID) && ids.add(id)) list.add(mapper(obj))
         }
         return list
     }
 
     private fun tsToMs(ts: Timestamp?): Long = ts?.toDate()?.time ?: System.currentTimeMillis()
-    private fun msToTs(ms: Long): Timestamp = Timestamp(Date(if (ms > 0L) ms else System.currentTimeMillis()))
+    private fun msToTs(ms: Long): Timestamp = Timestamp(Date(if (ms in 1..253402300799999L) ms else System.currentTimeMillis()))
 
     private fun profileToJson(p: UserProfile) = JSONObject().apply {
         put("id", p.id)
@@ -560,29 +572,34 @@ class LocalGuestQiFeiRepository(
         put("updatedAtMs", tsToMs(p.updatedAt))
     }
 
-    private fun jsonToProfile(o: JSONObject) = UserProfile(
-        id = o.optString("id", GUEST_UID),
-        userId = o.optString("userId", GUEST_UID),
-        displayName = o.optString("displayName", "游客学子"),
-        ruleScore = o.optInt("ruleScore", 80),
-        punishmentThreshold = o.optInt("punishmentThreshold", 60),
-        themeState = o.optString("themeState", "SCHOLAR_PAPER"),
-        backgroundPolicy = o.optString("backgroundPolicy", "NONE"),
-        danmakuLevel = o.optString("danmakuLevel", "NONE"),
-        mentorStyle = o.optString("mentorStyle", "STRICT_MASTER"),
-        emberCount = o.optInt("emberCount", 1),
-        streakDays = o.optInt("streakDays", 0),
-        totalThinkMinutes = o.optInt("totalThinkMinutes", 0),
-        totalEpiphanies = o.optInt("totalEpiphanies", 0),
-        petHealth = o.optInt("petHealth", 85),
-        petLevel = o.optInt("petLevel", 1),
-        petLazyStreak = o.optInt("petLazyStreak", 0),
-        petRecoveryStreak = o.optInt("petRecoveryStreak", 0),
-        petRunaway = o.optBoolean("petRunaway", false),
-        petNote = o.optString("petNote", "墨灵正守在书案旁，等待今日第一缕思考微光。"),
-        createdAt = msToTs(o.optLong("createdAtMs")),
-        updatedAt = msToTs(o.optLong("updatedAtMs"))
-    )
+    private fun jsonToProfile(o: JSONObject): UserProfile {
+        val score = o.optInt("ruleScore", 80).coerceIn(0, 200)
+        val threshold = o.optInt("punishmentThreshold", 60).coerceIn(10, 100)
+        val state = RuleScoreEngine.settleScore(score, 0, threshold, BackgroundPolicy.fromWire(o.optString("backgroundPolicy")))
+        return UserProfile(
+            id = o.optString("id", GUEST_UID),
+            userId = o.optString("userId", GUEST_UID),
+            displayName = o.optString("displayName", "游客学子"),
+            ruleScore = score,
+            punishmentThreshold = threshold,
+            themeState = state.themeState.name,
+            backgroundPolicy = state.backgroundPolicy.name,
+            danmakuLevel = state.danmakuLevel.name,
+            mentorStyle = o.optString("mentorStyle", "STRICT_MASTER"),
+            emberCount = o.optInt("emberCount", 1),
+            streakDays = o.optInt("streakDays", 0),
+            totalThinkMinutes = o.optInt("totalThinkMinutes", 0),
+            totalEpiphanies = o.optInt("totalEpiphanies", 0),
+            petHealth = o.optInt("petHealth", 85),
+            petLevel = o.optInt("petLevel", 1),
+            petLazyStreak = o.optInt("petLazyStreak", 0),
+            petRecoveryStreak = o.optInt("petRecoveryStreak", 0),
+            petRunaway = o.optBoolean("petRunaway", false),
+            petNote = o.optString("petNote", "墨灵正守在书案旁，等待今日第一缕思考微光。"),
+            createdAt = msToTs(o.optLong("createdAtMs")),
+            updatedAt = msToTs(o.optLong("updatedAtMs"))
+        )
+    }
 
     private fun habitToJson(h: HabitRule) = JSONObject().apply {
         put("id", h.id)
@@ -617,8 +634,8 @@ class LocalGuestQiFeiRepository(
         unit = o.optString("unit", "次"),
         penaltyPoints = o.optInt("penaltyPoints", 5),
         rewardPoints = o.optInt("rewardPoints", 5),
-        sleepCutoffHour = o.optInt("sleepCutoffHour", 23),
-        sleepCutoffMinute = o.optInt("sleepCutoffMinute", 30),
+        sleepCutoffHour = o.optInt("sleepCutoffHour", 23).coerceIn(0, 23),
+        sleepCutoffMinute = o.optInt("sleepCutoffMinute", 30).coerceIn(0, 59),
         recentFailures = o.optInt("recentFailures", 0),
         recentSuccesses = o.optInt("recentSuccesses", 0),
         calibrationStep = o.optInt("calibrationStep", 0),
@@ -786,9 +803,9 @@ class LocalGuestQiFeiRepository(
         id = o.optString("id"),
         userId = o.optString("userId", GUEST_UID),
         exerciseType = o.optString("exerciseType", ExerciseType.SQUATS.name),
-        baseAmount = o.optInt("baseAmount", 20),
-        completedAmount = o.optInt("completedAmount", 0),
-        interestPercent = o.optInt("interestPercent", 0),
+        baseAmount = o.optInt("baseAmount", 20).coerceIn(1, 500),
+        completedAmount = o.optInt("completedAmount", 0).coerceIn(0, 1000),
+        interestPercent = o.optInt("interestPercent", 0).coerceIn(0, 200),
         status = o.optString("status", DebtStatus.PENDING.name),
         reason = o.optString("reason"),
         dueEpochMs = o.optLong("dueEpochMs", 0L),

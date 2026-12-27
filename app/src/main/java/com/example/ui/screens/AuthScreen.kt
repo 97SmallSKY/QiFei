@@ -10,7 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -49,6 +49,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
@@ -88,8 +92,8 @@ fun AuthScreen(
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
                 .widthIn(max = 560.dp)
+                .fillMaxSize()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp, vertical = 20.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp)
@@ -98,18 +102,18 @@ fun AuthScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(210.dp)
+                    .heightIn(min = 210.dp)
                     .clip(RoundedCornerShape(24.dp))
             ) {
                 Image(
                     painter = painterResource(id = R.drawable.img_scholar_hearth_1797652145990),
                     contentDescription = "启悱书院灯火",
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier.matchParentSize()
                 )
                 Box(
                     modifier = Modifier
-                        .fillMaxSize()
+                        .matchParentSize()
                         .background(
                             Brush.horizontalGradient(
                                 colors = listOf(
@@ -140,11 +144,12 @@ fun AuthScreen(
                     }
                     Text(
                         text = "启悱 QiFei",
+                        modifier = Modifier.semantics { heading() },
                         style = MaterialTheme.typography.displayLarge,
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Text(
-                        text = "反脆弱习惯坚持 × 苏格拉底启发伴侣",
+                        text = "先写下自己的想法，再看下一步提示",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -155,22 +160,22 @@ fun AuthScreen(
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 PillarRow(
                     icon = Icons.Filled.Lock,
-                    title = "硬状态机闭关，绝不剧透答案",
-                    subtitle = "先写草稿卡点过诚意检验，再按 L1–L3 阶梯启发与费曼复述凝结结晶卡。"
+                    title = "从一道问题开始",
+                    subtitle = "写下卡点，按需查看反问、类比和留白提示。最后用自己的话讲清楚，保存为结晶卡。"
                 )
                 PillarRow(
                     icon = Icons.Filled.LocalFireDepartment,
-                    title = "客观取证与反脆弱分层惩罚",
-                    subtitle = "早睡回溯、30 秒延迟微抽查、体能还债、灵兽墨灵与阴暗潮湿态强视觉兜底。"
+                    title = "给习惯设一个可调整的目标",
+                    subtitle = "用 30 秒抽查检验记忆。规则分低于安全线时，完成闭关或还债就能逐步恢复。"
                 )
                 PillarRow(
                     icon = Icons.Filled.Shield,
-                    title = "云端同步 × 本地隐私红线",
-                    subtitle = "结晶卡与规则分账本跨设备同步；阴暗态前置抓拍严守本地沙盒，永不上传。"
+                    title = "由你决定何时同步",
+                    subtitle = "游客记录保存在本机，登录后自动同步。AI 功能需要联网，前置抓拍只存本机。"
                 )
             }
 
-            if (errorMessage != null) {
+            errorMessage?.let { message ->
                 Surface(
                     color = qiFeiColors.sealContainer,
                     shape = MaterialTheme.shapes.medium,
@@ -178,12 +183,12 @@ fun AuthScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = errorMessage!!,
+                        text = message,
                         style = MaterialTheme.typography.bodySmall,
                         color = qiFeiColors.sealAccent,
                         modifier = Modifier
                             .padding(12.dp)
-                            .testTag("auth_error_banner")
+                            .semantics { liveRegion = LiveRegionMode.Polite }.testTag("auth_error_banner")
                     )
                 }
             }
@@ -197,7 +202,7 @@ fun AuthScreen(
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(54.dp)
+                        .heightIn(min = 54.dp)
                         .testTag("guest_mode_button")
                 ) {
                     Icon(Icons.Filled.PersonOutline, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -231,7 +236,7 @@ fun AuthScreen(
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(54.dp)
+                        .heightIn(min = 54.dp)
                         .testTag("google_sign_in_button")
                 ) {
                     if (isLoading) {

@@ -27,16 +27,20 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
@@ -65,6 +69,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -74,6 +79,10 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -85,9 +94,9 @@ import com.example.domain.BackgroundPolicy
 import com.example.domain.DanmakuLevel
 import com.example.domain.RuleScoreEngine
 import com.example.ui.theme.LocalQiFeiColors
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlin.math.roundToInt
 
 @Composable
 fun DampDarkBackgroundLayer(
@@ -121,7 +130,7 @@ fun DampDarkBackgroundLayer(
 
     Box(modifier = modifier.fillMaxSize()) {
         if (backgroundPolicy == BackgroundPolicy.FRONT_CAMERA_LIVE && hasCamPermission) {
-            LiveFrontCameraBackdrop(
+            FrontCameraPreview(
                 modifier = Modifier
                     .fillMaxSize()
                     .alpha(0.30f)
@@ -133,7 +142,7 @@ fun DampDarkBackgroundLayer(
             if (bitmap != null) {
                 Image(
                     bitmap = bitmap.asImageBitmap(),
-                    contentDescription = "阴暗潮湿态本地前置定格背景",
+                    contentDescription = "阴暗潮湿态本地前置定格",
                     contentScale = ContentScale.Crop,
                     colorFilter = coldFilter,
                     modifier = Modifier
@@ -177,35 +186,46 @@ fun DampDarkBackgroundLayer(
 }
 
 @Composable
-private fun LiveFrontCameraBackdrop(modifier: Modifier = Modifier) {
+private fun FrontCameraPreview(
+    modifier: Modifier = Modifier,
+    capture: ImageCapture? = null,
+    onError: () -> Unit = {}
+) {
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
-
-    DisposableEffect(Unit) {
-        onDispose { runCatching { cameraProvider?.unbindAll() } }
-    }
-
-    AndroidView(
-        modifier = modifier,
-        factory = { ctx ->
-            PreviewView(ctx).apply {
-                scaleType = PreviewView.ScaleType.FILL_CENTER
-                val future = ProcessCameraProvider.getInstance(ctx)
-                future.addListener({
-                    runCatching {
-                        val provider = future.get()
-                        cameraProvider = provider
-                        val preview = Preview.Builder().build().also {
-                            it.surfaceProvider = surfaceProvider
-                        }
-                        provider.unbindAll()
-                        provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_FRONT_CAMERA, preview)
-                    }
-                }, ContextCompat.getMainExecutor(ctx))
-            }
+    val owner = LocalLifecycleOwner.current
+    val view = remember(context) {
+        PreviewView(context).apply {
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            scaleType = PreviewView.ScaleType.FILL_CENTER
         }
-    )
+    }
+    AndroidView(factory = { view }, modifier = modifier)
+    DisposableEffect(view, owner, capture) {
+        val preview = Preview.Builder().build().apply { surfaceProvider = view.surfaceProvider }
+        val cases = listOfNotNull(preview, capture).toTypedArray()
+        val future = ProcessCameraProvider.getInstance(context)
+        var bound: ProcessCameraProvider? = null
+        var disposed = false
+        future.addListener({
+            if (!disposed) {
+                try {
+                    val provider = future.get()
+                    provider.bindToLifecycle(owner, CameraSelector.DEFAULT_FRONT_CAMERA, *cases)
+                    bound = provider
+                } catch (_: java.util.concurrent.ExecutionException) {
+                    onError()
+                } catch (_: IllegalArgumentException) {
+                    onError()
+                } catch (_: IllegalStateException) {
+                    onError()
+                }
+            }
+        }, ContextCompat.getMainExecutor(context))
+        onDispose {
+            disposed = true
+            bound?.unbind(*cases)
+        }
+    }
 }
 
 @Composable
@@ -218,29 +238,25 @@ fun MockeryDanmakuOverlay(
 
     val transition = rememberInfiniteTransition(label = "danmaku_scroll")
     val progress by transition.animateFloat(
-        initialValue = 1.05f,
-        targetValue = -1.25f,
+        initialValue = 0f,
+        targetValue = messages.size.toFloat(),
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 19000, easing = LinearEasing),
+            animation = tween(durationMillis = 14000 * messages.size, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "danmaku_offset"
     )
-
     val textColor = LocalQiFeiColors.current.danmakuText
-    BoxWithConstraints(modifier = modifier.fillMaxWidth().height(92.dp)) {
-        val widthPx = constraints.maxWidth.toFloat()
-        messages.take(3).forEachIndexed { idx, msg ->
-            val phase = ((progress + idx * 0.65f + 1.25f) % 2.30f) - 1.25f
-            val xPx = (widthPx * phase).roundToInt()
-            val yPx = (idx * 28 + 6)
+    BoxWithConstraints(modifier = modifier.fillMaxWidth().height(24.dp).clipToBounds().clearAndSetSemantics {}) {
+        val widthPx = constraints.maxWidth
+        messages.forEachIndexed { index, message ->
             Text(
-                text = msg,
-                style = MaterialTheme.typography.bodySmall,
-                color = textColor.copy(alpha = if (idx == 0) 0.52f else 0.36f),
-                maxLines = 1,
-                softWrap = false,
-                modifier = Modifier.offset { IntOffset(xPx, yPx) }
+                text = message, color = textColor, style = MaterialTheme.typography.bodySmall,
+                maxLines = 1, softWrap = false,
+                modifier = Modifier.offset {
+                    val phase = (progress - index + messages.size) % messages.size
+                    IntOffset((widthPx * (1f - 2f * phase)).roundToInt(), 0)
+                }
             )
         }
     }
@@ -287,12 +303,14 @@ fun DampCleansingValveBanner(
     }
 
     Surface(
-        modifier = modifier.fillMaxWidth().testTag("damp_cleansing_banner"),
+        modifier = modifier.fillMaxWidth().testTag("damp_cleansing_banner")
+            .semantics { liveRegion = LiveRegionMode.Polite },
         shape = MaterialTheme.shapes.medium,
         color = qiFeiColors.sealContainer.copy(alpha = 0.92f),
         border = BorderStroke(1.dp, qiFeiColors.sealAccent.copy(alpha = 0.7f))
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
                     imageVector = Icons.Filled.WaterDrop,
@@ -302,7 +320,7 @@ fun DampCleansingValveBanner(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "阴暗潮湿态已激活 · 距离驱散霉斑还差 +$deficit 分",
+                    text = "距驱散霉斑还差 +$deficit 分",
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface,
                     fontWeight = FontWeight.Bold,
@@ -329,7 +347,7 @@ fun DampCleansingValveBanner(
             )
 
             Text(
-                text = "清洗出口：今日完成 1 次思考闭关即可 +5 分，或清零 1 笔体能债 +5 分。",
+                text = "完成一次闭关或还清一笔体能债，每次 +5 分。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -341,11 +359,12 @@ fun DampCleansingValveBanner(
             ) {
                 OutlinedButton(
                     onClick = onRequestCaptureSelfie,
-                    modifier = Modifier.weight(1f).testTag("capture_damp_selfie_button")
+                    contentPadding = PaddingValues(6.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("capture_damp_selfie_button")
                 ) {
                     Icon(Icons.Filled.CameraFront, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(if (hasSnap) "重拍定格" else "前置定格背景", style = MaterialTheme.typography.labelLarge)
+                    Text(if (hasSnap) "重拍定格" else "前置定格", style = MaterialTheme.typography.labelLarge)
                 }
                 OutlinedButton(
                     onClick = {
@@ -357,12 +376,13 @@ fun DampCleansingValveBanner(
                             liveCamPermLauncher.launch(Manifest.permission.CAMERA)
                         }
                     },
-                    modifier = Modifier.weight(1f).height(48.dp).testTag("toggle_damp_bg_mode_button")
+                    contentPadding = PaddingValues(6.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("toggle_damp_bg_mode_button")
                 ) {
                     Icon(Icons.Filled.Videocam, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        if (backgroundPolicy == BackgroundPolicy.FRONT_CAMERA_LIVE) "切定格态" else "切动态滤镜",
+                        if (backgroundPolicy == BackgroundPolicy.FRONT_CAMERA_LIVE) "切定格态" else "动态滤镜",
                         style = MaterialTheme.typography.labelLarge
                     )
                 }
@@ -385,7 +405,7 @@ fun DampCleansingValveBanner(
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    text = "隐私红线：前置抓拍仅存本地加密沙盒，永不上传，达标即刻物理销毁。",
+                    text = "抓拍仅在本机加密保存，永不上传，达标即销毁。",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -400,7 +420,6 @@ fun FrontCameraSnapCaptureDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
     val lifecycleGranted = rememberLifecyclePermissionState {
         hasRuntimePermission(context, Manifest.permission.CAMERA)
     }
@@ -415,19 +434,19 @@ fun FrontCameraSnapCaptureDialog(
         if (!granted) permissionDeniedOnce = true
     }
 
-    var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
-    var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
-    var captureError by remember { mutableStateOf<String?>(null) }
-
-    DisposableEffect(Unit) {
-        onDispose { runCatching { cameraProvider?.unbindAll() } }
+    val imageCapture = remember {
+        ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).build()
     }
+    var captureError by remember { mutableStateOf<String?>(null) }
+    var capturing by remember { mutableStateOf(false) }
+    var disposed by remember { mutableStateOf(false) }
+    DisposableEffect(Unit) { onDispose { disposed = true } }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("本地前置定格抓拍") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     text = "照片仅保存至本机应用私有沙盒并叠加暗绿冷滤镜，绝不上传云端，规则分达标后立即物理销毁。",
                     style = MaterialTheme.typography.bodySmall,
@@ -436,7 +455,7 @@ fun FrontCameraSnapCaptureDialog(
                 if (!hasPermission) {
                     Button(
                         onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
-                        modifier = Modifier.fillMaxWidth().height(48.dp)
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                     ) {
                         Text("授权前置相机权限")
                     }
@@ -448,7 +467,7 @@ fun FrontCameraSnapCaptureDialog(
                         )
                         OutlinedButton(
                             onClick = { openAppPermissionSettings(context) },
-                            modifier = Modifier.fillMaxWidth().height(48.dp)
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                         ) {
                             Text("前往系统设置开启相机")
                         }
@@ -460,42 +479,14 @@ fun FrontCameraSnapCaptureDialog(
                             .height(220.dp)
                             .clip(RoundedCornerShape(12.dp))
                     ) {
-                        AndroidView(
-                            modifier = Modifier.fillMaxSize(),
-                            factory = { ctx ->
-                                PreviewView(ctx).apply {
-                                    scaleType = PreviewView.ScaleType.FILL_CENTER
-                                    val future = ProcessCameraProvider.getInstance(ctx)
-                                    future.addListener({
-                                        runCatching {
-                                            val provider = future.get()
-                                            cameraProvider = provider
-                                            val preview = Preview.Builder().build().also {
-                                                it.surfaceProvider = surfaceProvider
-                                            }
-                                            val capture = ImageCapture.Builder()
-                                                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-                                                .build()
-                                            imageCapture = capture
-                                            provider.unbindAll()
-                                            provider.bindToLifecycle(
-                                                lifecycleOwner,
-                                                CameraSelector.DEFAULT_FRONT_CAMERA,
-                                                preview,
-                                                capture
-                                            )
-                                        }.onFailure { e ->
-                                            captureError = "前置摄像头初始化失败：${e.localizedMessage}"
-                                        }
-                                    }, ContextCompat.getMainExecutor(ctx))
-                                }
-                            }
-                        )
+                        FrontCameraPreview(Modifier.fillMaxSize(), imageCapture) {
+                            captureError = "前置摄像头不可用，请检查权限或稍后再试。"
+                        }
                     }
                 }
-                if (captureError != null) {
+                captureError?.let { message ->
                     Text(
-                        text = captureError!!,
+                        text = message,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error
                     )
@@ -506,12 +497,13 @@ fun FrontCameraSnapCaptureDialog(
             if (hasPermission) {
                 Button(
                     onClick = {
-                        val cap = imageCapture ?: return@Button
-                        cap.takePicture(
+                        capturing = true
+                        imageCapture.takePicture(
                             ContextCompat.getMainExecutor(context),
                             object : ImageCapture.OnImageCapturedCallback() {
                                 override fun onCaptureSuccess(image: ImageProxy) {
                                     try {
+                                        if (disposed) return
                                         val rawBmp = image.toBitmap()
                                         val rotation = image.imageInfo.rotationDegrees.toFloat()
                                         val matrix = Matrix().apply {
@@ -524,28 +516,31 @@ fun FrontCameraSnapCaptureDialog(
                                         )
                                         if (oriented !== rawBmp) rawBmp.recycle()
                                         onCaptured(oriented)
-                                    } catch (e: Exception) {
+                                    } catch (e: RuntimeException) {
                                         Log.e("FrontCameraSnap", "Bitmap convert failed", e)
                                         captureError = "定格转换失败"
                                     } finally {
                                         image.close()
+                                        capturing = false
                                     }
                                 }
 
                                 override fun onError(exception: ImageCaptureException) {
+                                    capturing = false
                                     captureError = "抓拍失败：${exception.localizedMessage}"
                                 }
                             }
                         )
                     },
-                    modifier = Modifier.height(48.dp)
+                    enabled = !capturing,
+                    modifier = Modifier.heightIn(min = 48.dp)
                 ) {
                     Text("定格存入本地沙盒")
                 }
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, modifier = Modifier.height(48.dp)) { Text("取消") }
+            TextButton(onClick = onDismiss, modifier = Modifier.heightIn(min = 48.dp)) { Text("取消") }
         }
     )
 }

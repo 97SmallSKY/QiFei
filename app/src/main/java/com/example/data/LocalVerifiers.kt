@@ -22,18 +22,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
+import com.example.domain.SharedContentParser
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -51,6 +40,21 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.exp
 import kotlin.math.sin
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.ResponseBody
 
 private val Context.qifeiPrefs by preferencesDataStore(name = "qifei_local_prefs")
 private val KEY_DRIP_MUTED = booleanPreferencesKey("damp_drip_sound_muted")
@@ -88,12 +92,7 @@ object EarlySleepBacktrackVerifier {
 
     fun hasUsageStatsPermission(context: Context): Boolean {
         val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return false
-        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
-        } else {
-            @Suppress("DEPRECATION")
-            appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
-        }
+        val mode = appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
         return mode == AppOpsManager.MODE_ALLOWED
     }
 
@@ -409,7 +408,7 @@ class DampAmbientAudioPlayer {
                     .setBufferSizeInBytes(minBuf)
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
-            } catch (e: Exception) {
+            } catch (e: UnsupportedOperationException) {
                 Log.w("DampAudio", "AudioTrack unavailable: ${e.message}")
                 return@launch
             }
@@ -417,14 +416,14 @@ class DampAmbientAudioPlayer {
             try {
                 track.play()
                 while (isActive) {
-                    track.write(pcm, 0, pcm.size)
+                    if (track.write(pcm, 0, pcm.size) < 0) break
                     delay(3400L)
                 }
-            } catch (_: Exception) {
-                // Ignore playback interruption
+            } catch (e: IllegalStateException) {
+                currentCoroutineContext().ensureActive()
+                Log.w("DampAudio", "水滴声播放中断", e)
             } finally {
-                runCatching { track.stop() }
-                runCatching { track.release() }
+                track.release()
             }
         }
     }
@@ -437,29 +436,45 @@ class DampAmbientAudioPlayer {
 
 object WebPageExtractor {
     private val client = OkHttpClient.Builder()
+        .callTimeout(25, TimeUnit.SECONDS)
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
 
+    internal const val MAX_BYTES = 512 * 1024L
+
     suspend fun fetchCleanedText(url: String): String = withContext(Dispatchers.IO) {
         val trimmed = url.trim()
-        require(trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-            "请输入以 http:// 或 https:// 开头的完整网页链接"
-        }
-        val req = Request.Builder()
-            .url(trimmed)
+        require(SharedContentParser.isWebUrl(trimmed)) { "请输入以 http:// 或 https:// 开头的完整网页链接" }
+        val req = Request.Builder().url(trimmed)
             .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) QiFeiReader/1.0")
             .build()
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw IllegalStateException("网页抓取失败（HTTP ${resp.code}）")
-            val html = resp.body?.string().orEmpty()
-            html.replace(Regex("(?is)<script.*?>.*?</script>"), " ")
-                .replace(Regex("(?is)<style.*?>.*?</style>"), " ")
-                .replace(Regex("(?is)<[^>]+>"), " ")
-                .replace(Regex("\\s+"), " ")
-                .trim()
-                .take(4000)
+        try {
+            client.newCall(req).execute().use { resp ->
+                check(resp.isSuccessful) { "网页读取失败（HTTP ${resp.code}），请确认链接可访问。" }
+                cleanedText(checkNotNull(resp.body) { "网页没有正文，请改为粘贴文字。" })
+            }
+        } catch (e: IOException) {
+            currentCoroutineContext().ensureActive()
+            throw IOException("网页连接失败，请检查网络或直接粘贴正文。", e)
         }
+    }
+
+    internal fun cleanedText(body: ResponseBody): String {
+        val type = body.contentType()
+        require(type?.type == "text" || type?.subtype == "xhtml+xml") {
+            "链接没有返回文本网页，请复制正文或从相册选图。"
+        }
+        val source = body.source()
+        require(body.contentLength() <= MAX_BYTES && !source.request(MAX_BYTES + 1)) {
+            "网页超过 512 KiB，请直接粘贴关键段落。"
+        }
+        val html = source.readString(type.charset(Charsets.UTF_8) ?: Charsets.UTF_8)
+        val text = html.replace(Regex("(?is)<(script|style)\\b[^>]*>.*?</\\1\\s*>"), " ")
+            .replace(Regex("<[^<>]+>"), " ")
+            .replace(Regex("\\s+"), " ").trim().take(4000)
+        require(text.isNotEmpty()) { "未提取到正文，请直接粘贴文字。" }
+        return text
     }
 }
 
@@ -477,6 +492,8 @@ class VoiceRecorderHelper(private val context: Context) {
                 @Suppress("DEPRECATION")
                 MediaRecorder()
             }
+            recorder = mr
+            currentFile = outFile
             mr.setAudioSource(MediaRecorder.AudioSource.MIC)
             mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
@@ -485,11 +502,13 @@ class VoiceRecorderHelper(private val context: Context) {
             mr.setOutputFile(outFile.absolutePath)
             mr.prepare()
             mr.start()
-            recorder = mr
-            currentFile = outFile
             true
-        } catch (e: Exception) {
-            Log.e("VoiceRecorder", "Failed to start recording", e)
+        } catch (e: IOException) {
+            Log.w("VoiceRecorder", "录音文件创建失败", e)
+            stopAndDiscard()
+            false
+        } catch (e: RuntimeException) {
+            Log.w("VoiceRecorder", "无法启动录音", e)
             stopAndDiscard()
             false
         }
@@ -499,25 +518,25 @@ class VoiceRecorderHelper(private val context: Context) {
         val file = currentFile
         try {
             recorder?.stop()
-        } catch (e: Exception) {
-            Log.w("VoiceRecorder", "Stop recording error: ${e.message}")
+            return if (file != null && file.length() > 512L) file.readBytes() else null
+        } catch (e: RuntimeException) {
+            Log.w("VoiceRecorder", "录音中断", e)
+            return null
+        } catch (e: IOException) {
+            Log.w("VoiceRecorder", "录音读取失败", e)
+            return null
         } finally {
-            runCatching { recorder?.release() }
+            recorder?.release()
             recorder = null
+            file?.delete()
+            currentFile = null
         }
-        val bytes = if (file != null && file.exists() && file.length() > 512L) {
-            file.readBytes()
-        } else null
-        runCatching { file?.delete() }
-        currentFile = null
-        return bytes
     }
 
     fun stopAndDiscard() {
-        runCatching { recorder?.stop() }
-        runCatching { recorder?.release() }
+        recorder?.release()
         recorder = null
-        runCatching { currentFile?.delete() }
+        currentFile?.delete()
         currentFile = null
     }
 }
@@ -526,14 +545,16 @@ fun decodeScaledBitmapFromUri(context: Context, uri: Uri, maxDim: Int = 1280): B
     return try {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
         var sample = 1
         while (opts.outWidth / sample > maxDim || opts.outHeight / sample > maxDim) {
             sample *= 2
         }
         val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
         context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
-    } catch (e: Exception) {
-        Log.e("BitmapDecode", "Failed to decode bitmap", e)
+    } catch (_: IOException) {
+        null
+    } catch (_: SecurityException) {
         null
     }
 }

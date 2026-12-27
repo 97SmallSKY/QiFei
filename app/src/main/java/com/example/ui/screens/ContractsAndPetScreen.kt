@@ -108,8 +108,8 @@ import com.example.ui.components.openUsageAccessSettings
 import com.example.ui.components.rememberLifecyclePermissionState
 import com.example.ui.theme.EmberGlow
 import com.example.ui.theme.LocalQiFeiColors
-import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 
 @Composable
 fun ContractsAndPetScreen(
@@ -138,14 +138,18 @@ fun ContractsAndPetScreen(
     onApplyCutScale: (HabitRule, Int) -> Unit,
     onApplyShiftBaseline: (HabitRule, Int, Int) -> Unit,
     onDismissCalibration: () -> Unit,
+    requestedReviewId: String? = null,
+    onReviewOpened: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val qiFeiColors = LocalQiFeiColors.current
 
     val activeCount = habits.count { it.resolvedStatus() == HabitStatus.ACTIVE }
-    val pendingReviews = reviews.filter { it.resolvedStatus() == ReviewStatus.READY || it.resolvedStatus() == ReviewStatus.WAITING }
-    val pendingDebts = debts.filter { it.resolvedStatus() == DebtStatus.PENDING }
+    val pendingReviews = remember(reviews) {
+        reviews.filter { it.status == ReviewStatus.READY.name || it.status == ReviewStatus.WAITING.name }
+    }
+    val pendingDebts = remember(debts) { debts.filter { it.resolvedStatus() == DebtStatus.PENDING } }
     val now by produceState(System.currentTimeMillis(), pendingReviews, pendingDebts) {
         value = System.currentTimeMillis()
         while (pendingDebts.isNotEmpty() || pendingReviews.any { it.unlockEpochMs > value }) {
@@ -158,9 +162,15 @@ fun ContractsAndPetScreen(
     var showCreateDebtDialog by remember { mutableStateOf(false) }
     var showCreateReviewDialog by remember { mutableStateOf(false) }
     var showUsageGuideDialog by remember { mutableStateOf(false) }
-    var activeQuizItem by remember { mutableStateOf<DelayedReviewItem?>(null) }
-    var budgetLimitInput by remember { mutableStateOf("200") }
-    var isPenaltyTransferMode by remember { mutableStateOf(false) }
+    var quizId by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(requestedReviewId, pendingReviews) {
+        if (requestedReviewId != null && pendingReviews.any { it.id == requestedReviewId && it.unlockEpochMs <= now }) {
+            quizId = requestedReviewId
+            onReviewOpened()
+        }
+    }
+    var budgetLimitInput by rememberSaveable { mutableStateOf("200") }
+    var isPenaltyTransferMode by rememberSaveable { mutableStateOf(false) }
 
     val hasUsagePerm = rememberLifecyclePermissionState {
         EarlySleepBacktrackVerifier.hasUsageStatsPermission(context)
@@ -278,15 +288,15 @@ fun ContractsAndPetScreen(
         )
     }
 
-    activeQuizItem?.let { item ->
+    pendingReviews.firstOrNull { it.id == quizId }?.let { item ->
         DelayedMicroQuizDialog(
             item = item,
             aiBusy = aiBusy,
             onSubmit = { answer, timedOut ->
-                activeQuizItem = null
+                quizId = null
                 onSubmitReviewAnswer(item, answer, timedOut)
             },
-            onDismiss = { activeQuizItem = null }
+            onDismiss = { quizId = null }
         )
     }
 
@@ -473,7 +483,7 @@ fun ContractsAndPetScreen(
                         if (!hasUsagePerm) {
                             OutlinedButton(
                                 onClick = { showUsageGuideDialog = true },
-                                modifier = Modifier.weight(1f).height(48.dp).testTag("open_usage_settings_button")
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("open_usage_settings_button")
                             ) {
                                 Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
@@ -542,7 +552,7 @@ fun ContractsAndPetScreen(
                                 receiptPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                             },
                             enabled = !aiBusy,
-                            modifier = Modifier.weight(1f).height(48.dp).testTag("pick_budget_receipt_button")
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("pick_budget_receipt_button")
                         ) {
                             Icon(Icons.AutoMirrored.Filled.ReceiptLong, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
@@ -554,7 +564,7 @@ fun ContractsAndPetScreen(
                                 receiptPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                             },
                             enabled = !aiBusy,
-                            modifier = Modifier.weight(1f).height(48.dp).testTag("pick_transfer_receipt_button")
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("pick_transfer_receipt_button")
                         ) {
                             Text("转账回执销账")
                         }
@@ -616,7 +626,7 @@ fun ContractsAndPetScreen(
                                     }
                                     Spacer(Modifier.width(8.dp))
                                     Button(
-                                        onClick = { activeQuizItem = rev },
+                                        onClick = { quizId = rev.id },
                                         enabled = !aiBusy,
                                         contentPadding = PaddingValues(horizontal = 12.dp),
                                         modifier = Modifier.heightIn(min = 48.dp).testTag("start_review_${rev.id}")
@@ -1075,8 +1085,8 @@ private fun DelayedMicroQuizDialog(
     onSubmit: (String, Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var answer by remember { mutableStateOf("") }
-    val deadline = remember(item.id) { SystemClock.elapsedRealtime() + 30_000L }
+    var answer by rememberSaveable(item.id) { mutableStateOf("") }
+    val deadline = rememberSaveable(item.id) { SystemClock.elapsedRealtime() + 30_000L }
     val secondsLeft by produceState(30, deadline) {
         while (value > 0) {
             val remaining = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
@@ -1136,12 +1146,12 @@ private fun DelayedMicroQuizDialog(
             Button(
                 onClick = { onSubmit(answer, SystemClock.elapsedRealtime() >= deadline) },
                 enabled = !aiBusy && answer.trim().length >= 4,
-                modifier = Modifier.height(48.dp)
+                modifier = Modifier.heightIn(min = 48.dp)
             ) {
                 Text("提交核验转正")
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss, modifier = Modifier.height(48.dp)) { Text("稍后再答") } }
+        dismissButton = { TextButton(onClick = onDismiss, modifier = Modifier.heightIn(min = 48.dp)) { Text("稍后再答") } }
     )
 }
 

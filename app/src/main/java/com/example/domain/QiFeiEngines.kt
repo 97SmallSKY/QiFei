@@ -346,3 +346,92 @@ object GoalCalibrationEngine {
         return CalibrationDiagnosis(CalibrationAction.NONE, "", "")
     }
 }
+
+object SharedContentParser {
+    fun parse(text: CharSequence?): Pair<MultimodalSourceType, String>? {
+        val input = text?.toString()?.trim().orEmpty()
+        if (input.isEmpty()) return null
+        val url = isWebUrl(input)
+        return (if (url) MultimodalSourceType.WEB_URL else MultimodalSourceType.TEXT_CLIPBOARD) to input
+    }
+
+    fun isWebUrl(input: String): Boolean {
+        if (!input.startsWith("https://", true) && !input.startsWith("http://", true)) return false
+        return try {
+            java.net.URI(input).host != null
+        } catch (_: java.net.URISyntaxException) {
+            false
+        }
+    }
+}
+
+internal const val CARD_LINK = "card:"
+internal val SocraticSession.reforgeId: String?
+    get() = linkedClueId.takeIf { it.startsWith(CARD_LINK) }?.removePrefix(CARD_LINK)
+
+object CrystalArchiveEngine {
+    fun filterCards(
+        cards: List<CrystallizationCard>,
+        keyword: String = "",
+        domain: String? = null,
+        onlyUnripe: Boolean = false
+    ): List<CrystallizationCard> {
+        val query = keyword.trim()
+        return cards.filter { card ->
+            (!onlyUnripe || card.unripeFruit) && (domain == null || domain == card.domain) &&
+                (query.isEmpty() || listOf(card.title, card.domain, card.originalStuckPoint,
+                    card.ahaMoment, card.finalArticulation, card.tomorrowTeaser).any { it.contains(query, true) })
+        }
+    }
+
+    fun reforgeStatusLabel(card: CrystallizationCard, nowEpochMs: Long): String {
+        if (!card.unripeFruit) return "已内化"
+        val remaining = card.nextReforgeEpochMs - nowEpochMs
+        if (remaining <= 0) return "已到期 · 待重炼"
+        val minutes = (remaining - 1) / 60_000 + 1
+        return when {
+            minutes >= 1440 -> "距重炼 ${minutes / 1440} 天 ${minutes % 1440 / 60} 小时"
+            minutes >= 60 -> "距重炼 ${minutes / 60} 小时 ${minutes % 60} 分钟"
+            else -> "距重炼 $minutes 分钟"
+        }
+    }
+
+    fun exportCardMarkdown(card: CrystallizationCard): String = buildString {
+        appendLine("## ${card.title}")
+        appendLine()
+        appendLine("- 领域：${card.domain}")
+        appendLine("- 状态：${if (card.unripeFruit) "未熟之果" else "已内化"} · 已重炼 ${card.reforgedCount} 次")
+        for ((label, text) in listOf("原始卡点" to card.originalStuckPoint, "顿悟瞬间" to card.ahaMoment,
+            "最终表述" to card.finalArticulation, "明日问题引子" to card.tomorrowTeaser)) {
+            append("\n### $label\n\n$text\n")
+        }
+    }
+
+    fun exportArchiveMarkdown(cards: List<CrystallizationCard>): String =
+        cards.joinToString("\n---\n\n", prefix = "# 启悱 · 认知结晶馆（${cards.size} 张）\n\n", transform = ::exportCardMarkdown)
+
+    // 用本地日历划分日期，夏令时切换日并不总是 24 小时。
+    fun buildRecentActivityCounts(
+        cards: List<CrystallizationCard>,
+        nowEpochMs: Long,
+        timeZone: java.util.TimeZone = java.util.TimeZone.getDefault()
+    ): List<Int> {
+        val day = java.util.Calendar.getInstance(timeZone).apply {
+            timeInMillis = nowEpochMs
+            set(java.util.Calendar.HOUR_OF_DAY, 0)
+            set(java.util.Calendar.MINUTE, 0)
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+            add(java.util.Calendar.DAY_OF_MONTH, -13)
+        }
+        val starts = LongArray(14) {
+            day.timeInMillis.also { day.add(java.util.Calendar.DAY_OF_MONTH, 1) }
+        }
+        val counts = MutableList(14) { 0 }
+        for (card in cards) {
+            val created = card.createdAt?.toDate()?.time ?: continue
+            if (created in starts.first()..nowEpochMs) counts[starts.indexOfLast { it <= created }]++
+        }
+        return counts
+    }
+}

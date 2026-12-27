@@ -1,5 +1,8 @@
 package com.example.ui.theme
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
@@ -7,10 +10,9 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
-import androidx.compose.foundation.shape.RoundedCornerShape
 import com.example.domain.ThemeState
 
 @Immutable
@@ -50,7 +52,7 @@ private val DampSemantic = QiFeiSemanticColors(
     danmakuText = DampMistText
 )
 
-val LocalQiFeiColors = staticCompositionLocalOf { ScholarSemantic }
+val LocalQiFeiColors = compositionLocalOf { ScholarSemantic }
 
 private val ScholarPaperColorScheme = lightColorScheme(
     primary = WarmCandleAmber,
@@ -113,8 +115,50 @@ fun QiFeiTheme(
     content: @Composable () -> Unit
 ) {
     val isDamp = themeState == ThemeState.DAMP_DARK
-    val colorScheme = if (isDamp) DampDarkColorScheme else ScholarPaperColorScheme
-    val semantic = if (isDamp) DampSemantic else ScholarSemantic
+    val palette = if (isDamp) DampDarkColorScheme else ScholarPaperColorScheme
+    val accents = if (isDamp) DampSemantic else ScholarSemantic
+
+    @Composable
+    fun fade(target: Color) = animateColorAsState(target, tween(550), label = "纸墨色过渡").value
+
+    val colorScheme = palette.copy(
+        primary = fade(palette.primary),
+        onPrimary = fade(palette.onPrimary),
+        primaryContainer = fade(palette.primaryContainer),
+        onPrimaryContainer = fade(palette.onPrimaryContainer),
+        secondary = fade(palette.secondary),
+        onSecondary = fade(palette.onSecondary),
+        secondaryContainer = fade(palette.secondaryContainer),
+        onSecondaryContainer = fade(palette.onSecondaryContainer),
+        tertiary = fade(palette.tertiary),
+        onTertiary = fade(palette.onTertiary),
+        tertiaryContainer = fade(palette.tertiaryContainer),
+        onTertiaryContainer = fade(palette.onTertiaryContainer),
+        background = fade(palette.background),
+        onBackground = fade(palette.onBackground),
+        surface = fade(palette.surface),
+        onSurface = fade(palette.onSurface),
+        surfaceVariant = fade(palette.surfaceVariant),
+        onSurfaceVariant = fade(palette.onSurfaceVariant),
+        outline = fade(palette.outline),
+        error = fade(palette.error),
+        onError = fade(palette.onError),
+        surfaceContainer = fade(palette.surfaceContainer),
+        surfaceContainerHigh = fade(palette.surfaceContainerHigh),
+        surfaceContainerHighest = fade(palette.surfaceContainerHighest),
+        surfaceContainerLow = fade(palette.surfaceContainerLow),
+        surfaceContainerLowest = fade(palette.surfaceContainerLowest)
+    )
+    val semantic = accents.copy(
+        sealAccent = fade(accents.sealAccent),
+        sealContainer = fade(accents.sealContainer),
+        emberGold = fade(accents.emberGold),
+        jadePositive = fade(accents.jadePositive),
+        jadeContainer = fade(accents.jadeContainer),
+        borderSubtle = fade(accents.borderSubtle),
+        moldOverlayTint = fade(accents.moldOverlayTint),
+        danmakuText = fade(accents.danmakuText)
+    )
 
     CompositionLocalProvider(LocalQiFeiColors provides semantic) {
         MaterialTheme(

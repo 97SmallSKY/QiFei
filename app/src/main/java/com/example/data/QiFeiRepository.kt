@@ -117,65 +117,55 @@ class QiFeiRepository(private val db: FirebaseFirestore) : QiFeiDataSource {
             val uRef = userDoc(uid)
             path = uRef.path
 
-            val existingSnap = uRef.get().await()
-            var importedCount = 0
+            val guest = snapshot.profile
+            var importedCount = db.runTransaction { transaction ->
+                val current = transaction.get(uRef)
+                if (!current.exists()) {
+                    val name = googleDisplayName?.trim()?.takeIf { it.isNotEmpty() } ?: guest?.displayName ?: "书院学子"
+                    transaction.set(uRef, (guest ?: UserProfile()).copy(displayName = name).toCreateMap(uid))
+                    1
+                } else {
+                    if (guest != null) {
+                        val minutes = current.getLong("totalThinkMinutes") ?: 0L
+                        val insights = current.getLong("totalEpiphanies") ?: 0L
+                        if (guest.totalThinkMinutes > minutes || guest.totalEpiphanies > insights) {
+                            transaction.update(uRef, mapOf(
+                                "totalThinkMinutes" to maxOf(minutes, guest.totalThinkMinutes.toLong()),
+                                "totalEpiphanies" to maxOf(insights, guest.totalEpiphanies.toLong()),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            ))
+                        }
+                    }
+                    0
+                }
+            }.await()
 
-            val guestProfile = snapshot.profile
-            if (!existingSnap.exists()) {
-                val safeName = googleDisplayName?.trim()?.ifBlank { guestProfile?.displayName ?: "书院学子" }?.take(60)
-                    ?: guestProfile?.displayName
-                    ?: "书院学子"
-                val mergedProfile = (guestProfile ?: UserProfile(userId = uid)).copy(
-                    userId = uid,
-                    displayName = safeName
-                )
-                uRef.set(mergedProfile.toCreateMap(uid)).await()
-                importedCount++
-            } else if (guestProfile != null && snapshot.hasMeaningfulProgress()) {
-                val cloudProfile = existingSnap.toObject(UserProfile::class.java)
-                val mergedMinutes = maxOf(cloudProfile?.totalThinkMinutes ?: 0, guestProfile.totalThinkMinutes)
-                val mergedEpiphanies = maxOf(cloudProfile?.totalEpiphanies ?: 0, guestProfile.totalEpiphanies)
-                uRef.update(
-                    mapOf(
-                        "totalThinkMinutes" to mergedMinutes,
-                        "totalEpiphanies" to mergedEpiphanies,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
+            // 沿用本地编号，保留题目与素材的引用。中断重试时跳过已同步的记录。
+            suspend fun createMissing(collection: String, id: String, fields: Map<String, Any>) {
+                val ref = uRef.collection(collection).document(id)
+                path = ref.path
+                val created = db.runTransaction { transaction ->
+                    val exists = transaction.get(ref).exists()
+                    if (!exists) transaction.set(ref, fields)
+                    !exists
+                }.await()
+                if (created) importedCount++
             }
-
-            // Copy guest subcollections using fresh Firestore document IDs to avoid collisions
-            val existingHabitTitles = uRef.collection("habits").get().await().documents
-                .mapNotNull { it.getString("title") }
-                .toSet()
-
-            snapshot.habits.filterNot { it.title in existingHabitTitles }.forEach { h ->
-                uRef.collection("habits").document().set(h.toCreateMap(uid)).await()
-                importedCount++
+            val cloudHabits = uRef.collection("habits").get(com.google.firebase.firestore.Source.SERVER).await().documents
+            val habitIds = snapshot.habits.associate { habit ->
+                val existing = cloudHabits.find { it.id == habit.id }
+                    ?: cloudHabits.find { it.getString("title") == habit.title }
+                if (existing == null) createMissing("habits", habit.id, habit.toCreateMap(uid))
+                habit.id to (existing?.id ?: habit.id)
             }
-            snapshot.sessions.forEach { s ->
-                uRef.collection("sessions").document().set(s.toCreateMap(uid)).await()
-                importedCount++
-            }
-            snapshot.cards.forEach { c ->
-                uRef.collection("cards").document().set(c.toCreateMap(uid)).await()
-                importedCount++
-            }
-            snapshot.clues.forEach { cl ->
-                uRef.collection("clues").document().set(cl.toCreateMap(uid)).await()
-                importedCount++
-            }
-            snapshot.ledger.forEach { l ->
-                uRef.collection("scoreLedger").document().set(l.toCreateMap(uid)).await()
-                importedCount++
-            }
-            snapshot.debts.forEach { d ->
-                uRef.collection("debts").document().set(d.toCreateMap(uid)).await()
-                importedCount++
-            }
-            snapshot.reviews.forEach { r ->
-                uRef.collection("reviews").document().set(r.toCreateMap(uid)).await()
-                importedCount++
+            snapshot.clues.forEach { createMissing("clues", it.id, it.toCreateMap(uid)) }
+            snapshot.sessions.forEach { createMissing("sessions", it.id, it.toCreateMap(uid)) }
+            snapshot.cards.forEach { createMissing("cards", it.id, it.toCreateMap(uid)) }
+            snapshot.ledger.forEach { createMissing("scoreLedger", it.id, it.toCreateMap(uid)) }
+            snapshot.debts.forEach { createMissing("debts", it.id, it.toCreateMap(uid)) }
+            snapshot.reviews.forEach {
+                val review = it.copy(habitId = habitIds[it.habitId] ?: it.habitId)
+                createMissing("reviews", it.id, review.toCreateMap(uid))
             }
 
             Result.success(importedCount)
@@ -204,22 +194,22 @@ class QiFeiRepository(private val db: FirebaseFirestore) : QiFeiDataSource {
     override fun observeHabits(): Flow<List<HabitRule>> = observeSubcollection("habits", HabitRule::class.java)
     override fun observeLedger(): Flow<List<ScoreLedgerEntry>> = observeSubcollection("scoreLedger", ScoreLedgerEntry::class.java, limit = 40)
     override fun observeSessions(): Flow<List<SocraticSession>> = observeSubcollection("sessions", SocraticSession::class.java, limit = 25)
-    override fun observeCards(): Flow<List<CrystallizationCard>> = observeSubcollection("cards", CrystallizationCard::class.java, limit = 60)
+    override fun observeCards(): Flow<List<CrystallizationCard>> = observeSubcollection("cards", CrystallizationCard::class.java, limit = null)
     override fun observeClues(): Flow<List<MultimodalClue>> = observeSubcollection("clues", MultimodalClue::class.java, limit = 40)
     override fun observeDebts(): Flow<List<PhysicalDebt>> = observeSubcollection("debts", PhysicalDebt::class.java, limit = 30)
-    override fun observeReviews(): Flow<List<DelayedReviewItem>> = observeSubcollection("reviews", DelayedReviewItem::class.java, limit = 30)
+    override fun observeReviews(): Flow<List<DelayedReviewItem>> = observeSubcollection("reviews", DelayedReviewItem::class.java, limit = null)
 
     private fun <T : Any> observeSubcollection(
         subcollection: String,
         clazz: Class<T>,
-        limit: Long = 50L
+        limit: Long? = 50L
     ): Flow<List<T>> = flow {
         val uid = requireUserId()
         val path = "users/$uid/$subcollection"
         emitAll(
             userDoc(uid).collection(subcollection)
                 .orderBy("updatedAt", Query.Direction.DESCENDING)
-                .limit(limit)
+                .let { if (limit == null) it else it.limit(limit) }
                 .snapshots()
                 .map { snapshot ->
                     snapshot.toObjects(clazz, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)

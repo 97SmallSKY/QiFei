@@ -51,7 +51,7 @@ fun attemptAutoSignIn(
     }
     val clientId = try {
         context.getString(R.string.default_web_client_id)
-    } catch (_: Exception) {
+    } catch (_: android.content.res.Resources.NotFoundException) {
         onUnauthenticated()
         return
     }
@@ -101,7 +101,7 @@ fun onGoogleSignInClicked(
     }
     val clientId = try {
         context.getString(R.string.default_web_client_id)
-    } catch (_: Exception) {
+    } catch (_: android.content.res.Resources.NotFoundException) {
         onAuthError("缺少 Google 登录配置（default_web_client_id），请先使用「游客模式」。")
         return
     }
@@ -164,7 +164,7 @@ fun signOut(
         withContext(NonCancellable) {
             try {
                 credentialManager.clearCredentialState(ClearCredentialStateRequest())
-            } catch (e: Exception) {
+            } catch (e: androidx.credentials.exceptions.ClearCredentialException) {
                 Log.w("Auth", "Failed to clear credential state: ${e.message}")
             } finally {
                 Firebase.auth.signOut()

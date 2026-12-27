@@ -67,6 +67,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -74,7 +75,6 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -100,15 +100,18 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.example.R
 import com.example.data.VoiceRecorderHelper
 import com.example.domain.CrystallizationCard
+import com.example.domain.DelayedReviewItem
 import com.example.domain.DifficultyTrack
 import com.example.domain.MentorStyle
 import com.example.domain.MultimodalClue
+import com.example.domain.ReviewStatus
 import com.example.domain.SocraticSession
 import com.example.domain.SocraticStarterPrompts
 import com.example.domain.SocraticState
 import com.example.domain.SocraticStateEngine
 import com.example.domain.ThemeState
 import com.example.domain.UserProfile
+import com.example.domain.reforgeId
 import com.example.ui.components.PermissionRationaleAndSettingsDialog
 import com.example.ui.components.openAppPermissionSettings
 import com.example.ui.theme.EmberGlow
@@ -117,8 +120,8 @@ import com.example.ui.theme.PineInkPrimary
 import com.example.ui.theme.ScholarMonoFamily
 import com.example.ui.theme.SilkCardSurface
 import com.example.ui.theme.WarmCandleAmber
-import kotlinx.coroutines.delay
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 @Composable
 fun SocraticStudioScreen(
@@ -141,8 +144,28 @@ fun SocraticStudioScreen(
     modifier: Modifier = Modifier,
     onSubmitFeynmanWithFocus: (SocraticSession, String, ByteArray?, Int) -> Unit =
         { session, text, audio, _ -> onSubmitFeynman(session, text, audio) },
+    reviews: List<DelayedReviewItem> = emptyList(),
+    onLaunchReforge: (CrystallizationCard) -> Unit = {},
+    onOpenReview: (DelayedReviewItem) -> Unit = {},
     onAbandonSession: ((SocraticSession, Int) -> Unit)? = null
 ) {
+    val waiting = remember(reviews) {
+        reviews.filter { it.status == ReviewStatus.READY.name || it.status == ReviewStatus.WAITING.name }
+            .sortedBy { it.unlockEpochMs }
+    }
+    val fruit = remember(cards) { cards.filter { it.unripeFruit }.sortedBy { it.nextReforgeEpochMs } }
+    val now by produceState(System.currentTimeMillis(), waiting, fruit) {
+        val unlocks = (waiting.map { it.unlockEpochMs } + fruit.map { it.nextReforgeEpochMs }).sorted()
+        value = System.currentTimeMillis()
+        for (time in unlocks) {
+            if (time > value) {
+                delay(time - value)
+                value = System.currentTimeMillis()
+            }
+        }
+    }
+    val reviewsDue = remember(waiting, now) { waiting.count { it.unlockEpochMs <= now } }
+    val fruitDue = remember(fruit, now) { fruit.count { it.nextReforgeEpochMs <= now } }
     val unfinished = remember(sessions) { sessions.filter { it.resolvedState() != SocraticState.COMPLETED } }
     // 切出闭关页时，LazyColumn 只保存可见项。单独保留每道未结题的草稿与计时。
     val workspaces = rememberSaveableStateHolder()
@@ -205,7 +228,7 @@ fun SocraticStudioScreen(
     }
 
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
+        modifier = modifier.fillMaxSize().testTag("studio_list"),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
@@ -233,6 +256,31 @@ fun SocraticStudioScreen(
                     }
                     TextButton(onClick = { selectedId = null }, enabled = activeSession != null) {
                         Text("+ 新开一题")
+                    }
+                }
+            }
+        }
+
+        if (fruitDue + reviewsDue > 0) {
+            item(key = "consolidation") {
+                Surface(
+                    color = qiFeiColors.sealContainer, shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth().testTag("consolidation_radar")
+                ) {
+                    FlowRow(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        itemVerticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("今日巩固雷达", color = qiFeiColors.sealAccent, style = MaterialTheme.typography.titleSmall)
+                        if (fruitDue > 0) TextButton(
+                            onClick = { onLaunchReforge(fruit.first()) }, enabled = !aiBusy,
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("radar_reforge")
+                        ) { Text("重炼 $fruitDue 张") }
+                        if (reviewsDue > 0) TextButton(
+                            onClick = { onOpenReview(waiting.first()) }, enabled = !aiBusy,
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("radar_review")
+                        ) { Text("抽查 $reviewsDue 题") }
                     }
                 }
             }
@@ -406,7 +454,7 @@ private fun ScholarHeaderCard(
                             selected = mentor == MentorStyle.STRICT_MASTER,
                             onClick = onToggleMentorStyle,
                             label = { Text(if (mentor == MentorStyle.STRICT_MASTER) "严师模式" else "同窗模式") },
-                            modifier = Modifier.testTag("mentor_style_toggle")
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("mentor_style_toggle")
                         )
                     }
                 }
@@ -427,13 +475,13 @@ private fun ScholarHeaderCard(
                         selected = mentor == MentorStyle.STRICT_MASTER,
                         onClick = onToggleMentorStyle,
                         label = { Text(if (mentor == MentorStyle.STRICT_MASTER) "严师模式" else "同窗模式") },
-                        modifier = Modifier.testTag("mentor_style_toggle")
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("mentor_style_toggle")
                     )
                 }
             }
 
             // Monotonic lifelong counters + ember shield
-            Row(
+            FlowRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
@@ -656,6 +704,12 @@ private fun ActiveSocraticWorkspace(
     var showMicDeniedDialog by remember { mutableStateOf(false) }
     var confirmAbandon by remember(session.id) { mutableStateOf(false) }
 
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+        if (isRecording) {
+            voiceRecorder.stopAndDiscard()
+            isRecording = false
+        }
+    }
     DisposableEffect(session.id) {
         onDispose {
             savePendingDrafts()
@@ -744,6 +798,9 @@ private fun ActiveSocraticWorkspace(
 
             SocraticSteps(step, assessing = state == SocraticState.ASSESSING_EFFORT)
             Text(session.promptTitle, style = MaterialTheme.typography.titleLarge)
+            if (session.reforgeId != null) {
+                Text("请换一个条件或举一个反例，脱离原提示独立推演。", style = MaterialTheme.typography.bodyMedium)
+            }
             CandleFocusTimer(
                 running = startedAt != null,
                 elapsedMillis = ::elapsedMillis,

@@ -15,7 +15,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -156,7 +156,7 @@ fun PermissionRationaleAndSettingsDialog(
                     onOpenSettings()
                 },
                 modifier = Modifier
-                    .height(48.dp)
+                    .heightIn(min = 48.dp)
                     .testTag("permission_open_settings_button")
             ) {
                 Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -172,14 +172,14 @@ fun PermissionRationaleAndSettingsDialog(
                             onDismiss()
                             onRetryRequest()
                         },
-                        modifier = Modifier.height(48.dp)
+                        modifier = Modifier.heightIn(min = 48.dp)
                     ) {
                         Text("重新弹窗授权")
                     }
                 }
                 TextButton(
                     onClick = onDismiss,
-                    modifier = Modifier.height(48.dp)
+                    modifier = Modifier.heightIn(min = 48.dp)
                 ) {
                     Text("暂不开启")
                 }
@@ -230,7 +230,7 @@ fun UsageAccessGuideDialog(
                     onOpenUsageSettings()
                 },
                 modifier = Modifier
-                    .height(48.dp)
+                    .heightIn(min = 48.dp)
                     .testTag("usage_guide_open_settings_button")
             ) {
                 Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -241,7 +241,7 @@ fun UsageAccessGuideDialog(
         dismissButton = {
             TextButton(
                 onClick = onDismiss,
-                modifier = Modifier.height(48.dp)
+                modifier = Modifier.heightIn(min = 48.dp)
             ) {
                 Text("稍后再说")
             }
@@ -378,7 +378,7 @@ fun PermissionCenterCard(
                 onClick = { openAppPermissionSettings(context) },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp)
+                    .heightIn(min = 48.dp)
                     .testTag("open_system_app_settings_button")
             ) {
                 Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -449,7 +449,7 @@ private fun PermissionStatusRow(
                 OutlinedButton(
                     onClick = onAction,
                     modifier = Modifier
-                        .height(48.dp)
+                        .heightIn(min = 48.dp)
                         .testTag(testTag)
                 ) {
                     Text(buttonLabel)

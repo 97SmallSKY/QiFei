@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.DampAmbientAudioPlayer
 import com.example.data.EarlySleepAuditReport
 import com.example.data.EarlySleepBacktrackVerifier
+import com.example.data.IngestedClueResult
 import com.example.data.LocalGuestQiFeiRepository
 import com.example.data.LocalPrivacySandbox
 import com.example.data.QiFeiDataSource
@@ -19,6 +20,7 @@ import com.example.data.SocraticAiService
 import com.example.data.WebPageExtractor
 import com.example.data.decodeScaledBitmapFromUri
 import com.example.domain.BackgroundPolicy
+import com.example.domain.CARD_LINK
 import com.example.domain.CalibrationAction
 import com.example.domain.CalibrationDiagnosis
 import com.example.domain.CrystallizationCard
@@ -43,11 +45,19 @@ import com.example.domain.SocraticState
 import com.example.domain.SocraticStateEngine
 import com.example.domain.ThemeState
 import com.example.domain.UserProfile
+import com.example.domain.reforgeId
 import com.google.firebase.firestore.FirebaseFirestoreException
+import java.io.IOException
+import java.security.GeneralSecurityException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -63,11 +73,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.io.IOException
-import java.security.GeneralSecurityException
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 private const val TAG = "QiFeiViewModel"
 
@@ -135,17 +140,24 @@ class QiFeiViewModel(
         viewModelScope.launch {
             if (repository is QiFeiRepository) {
                 val localGuest = LocalGuestQiFeiRepository(appContext)
-                val snapshot = localGuest.loadSnapshotForMigration()
-                if (snapshot.hasMeaningfulProgress()) {
+                val snapshot = try {
+                    localGuest.loadSnapshotForMigration()
+                } catch (_: IOException) {
+                    postError("未能读取游客记录，已保留本地文件。")
+                    null
+                }
+                if (snapshot != null && snapshot.hasMeaningfulProgress()) {
                     repository.importGuestSnapshot(snapshot, displayName)
                         .onSuccess { count ->
-                            localGuest.clearLocalGuestFile()
-                            if (count > 0) {
+                            if (!localGuest.clearLocalGuestFile()) {
+                                postError("云端已同步，本机游客文件未能删除。")
+                            } else if (count > 0) {
                                 postBanner("已将本地游客模式的 $count 条书院记录自动同步至 Google 云端！")
                             }
                         }
                         .onFailure { e ->
                             Log.w(TAG, "Guest migration skipped: ${e.message}")
+                            postError("游客记录同步未完成，本机记录已保留，下次登录时重试。")
                         }
                 }
             }
@@ -159,24 +171,12 @@ class QiFeiViewModel(
                 val profile = (state as? DataState.Success)?.data ?: return@collect
                 val isDamp = profile.resolvedThemeState() == ThemeState.DAMP_DARK
                 if (!isDamp) clearLocalSnap()
-                syncAmbientAudio(isDamp, dripSoundMuted.value)
-            }
-        }
-        viewModelScope.launch {
-            dripSoundMuted.collect { muted ->
-                val profile = (profileState.value as? DataState.Success)?.data
-                syncAmbientAudio(profile?.resolvedThemeState() == ThemeState.DAMP_DARK, muted)
             }
         }
     }
 
-    private fun syncAmbientAudio(isDamp: Boolean, muted: Boolean) {
-        if (isDamp && !muted) {
-            audioPlayer.start(viewModelScope)
-        } else {
-            audioPlayer.stop()
-        }
-    }
+    fun startAmbientAudio() = audioPlayer.start(viewModelScope)
+    fun stopAmbientAudio() = audioPlayer.stop()
 
     override fun onCleared() {
         audioPlayer.stop()
@@ -230,8 +230,8 @@ class QiFeiViewModel(
 
     fun onLocalSelfieCaptured(bitmap: Bitmap) {
         viewModelScope.launch(snapIo) {
-            if (currentProfileOrNull()?.resolvedThemeState() != ThemeState.DAMP_DARK) return@launch
             try {
+                if (currentProfileOrNull()?.resolvedThemeState() != ThemeState.DAMP_DARK) return@launch
                 privacySandbox.saveSnapBitmap(bitmap)
                 _feedback.update { it.copy(snapVersion = it.snapVersion + 1) }
                 postBanner("已将阴暗态背景定格于本地私密沙盒（永不上传，达标即毁）")
@@ -239,6 +239,8 @@ class QiFeiViewModel(
                 postError("本地抓拍加密失败，未保存照片。")
             } catch (e: IOException) {
                 postError("本地定格保存失败：${e.localizedMessage}")
+            } finally {
+                bitmap.recycle()
             }
         }
     }
@@ -343,6 +345,7 @@ class QiFeiViewModel(
         linkedClue: MultimodalClue?,
         overdraftPlankCompleted: Boolean = false
     ) {
+        if (feedback.value.aiBusy) return
         val currentState = session.resolvedState()
         if (!SocraticStateEngine.canRequestHint(currentState)) {
             postBanner("当前状态已解锁全部提示，请整理思路进入「助发打磨」")
@@ -384,7 +387,7 @@ class QiFeiViewModel(
                     linkedClue = linkedClue
                 )
                 if (!res.sincere) {
-                    val nextFails = session.failCountAtLevel + 1
+                    val nextFails = (session.failCountAtLevel + 1).coerceAtMost(50)
                     val tripBreaker = SocraticStateEngine.shouldTripCircuitBreaker(nextFails, res.frustrationDetected)
                     writeAssessment(
                         mapOf(
@@ -419,14 +422,16 @@ class QiFeiViewModel(
                         updates["unripeFruit"] = true
                         updates["nextReforgeEpochMs"] = SocraticStateEngine.computeNextReforgeEpochMs(
                             nowEpochMs = System.currentTimeMillis(),
-                            usedL3OrCircuitBreaker = true
+                            usedL3OrCircuitBreaker = true,
+                            previousReforgeCount = if (session.reforgeId != null) 1 else 0
                         )
                     }
                     writeAssessment(updates).getOrThrow()
                     restoreState = false
                     val extraNote = if (isL3) {
-                        if (overdraftPlankCompleted) "（已完成平板支撑透支密钥，已标记为未熟之果 3 日后变式重炼）"
-                        else "（已标记为「未熟之果」，将在 3 天后变式重炼）"
+                        val days = if (session.reforgeId != null) 7 else 3
+                        val plank = if (overdraftPlankCompleted) "已完成平板支撑，" else ""
+                        "（${plank}已标记为未熟之果，$days 天后变式重炼）"
                     } else ""
                     postBanner("已解锁 ${targetHintLevel.name}！${res.feedback}$extraNote")
 
@@ -437,6 +442,7 @@ class QiFeiViewModel(
                     }
                 }
             } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
                 Log.e(TAG, "AI effort assessment timed out", e)
                 postError("启发引擎响应超时，请稍后重试。")
             } catch (e: CancellationException) {
@@ -464,7 +470,9 @@ class QiFeiViewModel(
                     "track" to DifficultyTrack.BASELINE.name,
                     "circuitBreakerTripped" to true,
                     "unripeFruit" to true,
-                    "nextReforgeEpochMs" to SocraticStateEngine.computeNextReforgeEpochMs(System.currentTimeMillis(), true),
+                    "nextReforgeEpochMs" to SocraticStateEngine.computeNextReforgeEpochMs(
+                        System.currentTimeMillis(), true, if (session.reforgeId != null) 1 else 0
+                    ),
                     "failCountAtLevel" to 0
                 )
             ).onSuccess {
@@ -475,7 +483,11 @@ class QiFeiViewModel(
     }
 
     fun enterFeynmanPolish(session: SocraticSession, draftText: String, stuckPoint: String) {
-        if (draftText.trim().length < 8) {
+        if (feedback.value.aiBusy || session.resolvedState() !in setOf(
+                SocraticState.LOCKED, SocraticState.HINT_L1, SocraticState.HINT_L2, SocraticState.HINT_L3
+            )) return
+        if (draftText.trim().length < 8 || SocraticStateEngine.effortDraftProgress(
+                draftText, stuckPoint, session.resolvedTrack()).isPerfunctory) {
             postError("进入助发区前，请先在草稿板留下你的推演痕迹。")
             return
         }
@@ -530,7 +542,7 @@ class QiFeiViewModel(
         audioBytes: ByteArray? = null,
         elapsedFocusSeconds: Int = 0
     ) {
-        if (session.resolvedState() != SocraticState.FEYNMAN_POLISH) return
+        if (feedback.value.aiBusy || session.resolvedState() != SocraticState.FEYNMAN_POLISH) return
         if (feynmanText.trim().length < 10 && audioBytes == null) {
             postError("请至少输入 10 字费曼复述，或录制一段口述思考。")
             return
@@ -577,6 +589,16 @@ class QiFeiViewModel(
                         )
                     ).getOrThrow()
                     repository.createCard(card).getOrThrow()
+                    session.reforgeId?.let { sourceId ->
+                        val source = repository.observeCards().first().find { it.id == sourceId }
+                        if (source != null) {
+                            repository.updateCard(source.id, mapOf(
+                                "unripeFruit" to false,
+                                "nextReforgeEpochMs" to 0L,
+                                "reforgedCount" to (source.reforgedCount + 1).coerceAtMost(50)
+                            )).getOrThrow()
+                        }
+                    }
                     val scoreRes = repository.applyRuleScoreChange(
                         currentProfile = profile,
                         delta = 5,
@@ -598,6 +620,7 @@ class QiFeiViewModel(
                     }
                 }
             } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
                 postError("费曼打磨超时，请重试。")
             } catch (e: CancellationException) {
                 throw e
@@ -622,24 +645,41 @@ class QiFeiViewModel(
             postError("请粘贴文字、链接或先录制语音素材")
             return
         }
-        viewModelScope.launch {
-            _feedback.update { it.copy(aiBusy = true, busyMessage = "正在转化为「提问素材」与三阶锁定线索（严禁吐出摘要）…") }
+        ingestClue(sourceType, rawInput.take(2800)) {
+            val prepared = if (sourceType == MultimodalSourceType.WEB_URL) {
+                WebPageExtractor.fetchCleanedText(rawInput)
+            } else rawInput
+            aiService.ingestMultimodalSource(sourceType, prepared, anchorHint, audioBytes)
+        }
+    }
+
+    fun ingestMultimodalImageUri(uri: Uri, anchorHint: String) {
+        ingestClue(MultimodalSourceType.TEXT_CLIPBOARD, "相册图片") {
+            withPickedImage(uri) { aiService.ingestMultimodalImage(it, anchorHint) }
+        }
+    }
+
+    private suspend fun <T> withPickedImage(uri: Uri, block: suspend (Bitmap) -> T): T =
+        withContext(Dispatchers.IO) {
+            val bitmap = decodeScaledBitmapFromUri(appContext, uri)
+                ?: throw IllegalArgumentException("无法读取所选图片，请重新选择。")
             try {
-                val preparedText = if (sourceType == MultimodalSourceType.WEB_URL) {
-                    WebPageExtractor.fetchCleanedText(rawInput)
-                } else {
-                    rawInput
-                }
-                val result = aiService.ingestMultimodalSource(
-                    sourceType = sourceType,
-                    rawTextOrUrlContent = preparedText,
-                    anchorHint = anchorHint,
-                    audioBytes = audioBytes
-                )
+                block(bitmap)
+            } finally {
+                bitmap.recycle()
+            }
+        }
+
+    private fun ingestClue(sourceType: MultimodalSourceType, source: String, generate: suspend () -> IngestedClueResult) {
+        if (feedback.value.aiBusy) return
+        viewModelScope.launch {
+            _feedback.update { it.copy(aiBusy = true, busyMessage = "正在提炼问题与三阶线索…") }
+            try {
+                val result = generate()
                 val clue = MultimodalClue(
                     sourceType = sourceType.name,
                     title = result.title,
-                    rawSource = rawInput.take(2800),
+                    rawSource = source,
                     questionPrompt = result.questionPrompt,
                     clueL1 = result.clueL1,
                     clueL2 = result.clueL2,
@@ -651,12 +691,16 @@ class QiFeiViewModel(
                     .onSuccess { postBanner("已摄入私有线索库（闭关期锁定），点击即可发起闭关挑战！") }
                     .onFailure { postError(it.localizedMessage ?: "保存线索失败") }
             } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
                 postError("多模态转化超时，请缩短片段重试。")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Multimodal ingestion failed", e)
-                postError(e.localizedMessage ?: "多模态摄入失败")
+                Log.w(TAG, "Multimodal ingestion failed: ${e.javaClass.simpleName}")
+                postError(when (e) {
+                    is IllegalArgumentException, is IllegalStateException, is IOException -> e.message ?: "摄入失败，请重试。"
+                    else -> "素材转化失败，请检查网络或更换素材重试。"
+                })
             } finally {
                 _feedback.update { it.copy(aiBusy = false, busyMessage = "") }
             }
@@ -972,9 +1016,9 @@ class QiFeiViewModel(
         viewModelScope.launch {
             _feedback.update { it.copy(aiBusy = true, busyMessage = "正在通过多模态视觉核验账单/转账回执…") }
             try {
-                val bitmap = decodeScaledBitmapFromUri(appContext, uri)
-                    ?: throw IllegalArgumentException("无法读取所选图片，请重新选择截屏。")
-                val result = aiService.verifySpendingReceiptImage(bitmap, budgetYuan, isPenaltyTransferCheck)
+                val result = withPickedImage(uri) {
+                    aiService.verifySpendingReceiptImage(it, budgetYuan, isPenaltyTransferCheck)
+                }
                 _feedback.update { it.copy(lastReceiptAudit = result) }
 
                 val delta = when {
@@ -998,6 +1042,7 @@ class QiFeiViewModel(
                 }
                 postBanner(result.verdictMessage)
             } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
                 postError("回执核验超时，请重试。")
             } catch (e: CancellationException) {
                 throw e
@@ -1089,6 +1134,7 @@ class QiFeiViewModel(
                 if (recovered && !clearLocalSnap()) return@launch
                 postBanner(if (grade.passed) "微抽查通过！剩余 +${item.provisionalPoints} 分已转正：${grade.feedback}" else "抽查未通过（-${item.provisionalPoints}）：${grade.feedback}")
             } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
                 postError("微抽查批改超时，请重试。")
             } catch (e: CancellationException) {
                 throw e
@@ -1120,10 +1166,11 @@ class QiFeiViewModel(
 
     fun logPhysicalDebtProgress(debt: PhysicalDebt, increment: Int) {
         val profile = currentProfileOrNull() ?: return
-        val required = debt.totalRequired()
-        val updated = (debt.completedAmount + increment).coerceAtMost(required)
-        val redeemed = updated >= required
+        if (increment <= 0 || debt.resolvedStatus() != DebtStatus.PENDING) return
         viewModelScope.launch {
+            val required = debt.totalRequired()
+            val updated = (debt.completedAmount.toLong() + increment).coerceAtMost(required.toLong()).toInt()
+            val redeemed = updated >= required
             repository.updateDebt(
                 debtId = debt.id,
                 completedAmount = updated,
@@ -1137,6 +1184,7 @@ class QiFeiViewModel(
                         evidenceSummary = "已完成 $required 单位 ${debt.exerciseType}，戴罪立功 +5 分！",
                         sourceModule = LedgerSourceModule.PHYSICAL_DEBT
                     )
+                    res.onFailure { postError("还债已记录，规则分结算失败。") }
                     res.onSuccess { destroyed ->
                         if (destroyed) {
                             if (clearLocalSnap()) postBanner("体能还债完成且规则分恢复！阴暗潮湿态已驱散！")
@@ -1152,20 +1200,13 @@ class QiFeiViewModel(
     }
 
     fun launchReforgeFromCard(card: CrystallizationCard) {
+        // 冒号不属于合法的线索文档编号，重炼只引用原卡，不会给模型提供原卡表述。
         startSocraticSession(
             domain = card.domain,
-            promptTitle = "【变式重炼】${card.title}（请脱离原提示重新独立推演并举一反三）",
-            track = DifficultyTrack.REGULAR
+            promptTitle = "【变式重炼】${card.title.removePrefix("【变式重炼】")}".take(200),
+            track = DifficultyTrack.REGULAR,
+            linkedClueId = CARD_LINK + card.id
         )
-        viewModelScope.launch {
-            repository.updateCard(
-                card.id,
-                mapOf(
-                    "unripeFruit" to false,
-                    "reforgedCount" to (card.reforgedCount + 1)
-                )
-            )
-        }
     }
 
     companion object {

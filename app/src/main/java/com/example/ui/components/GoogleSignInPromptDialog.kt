@@ -6,7 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -72,7 +72,7 @@ fun GuestModeTopBar(
             TextButton(
                 onClick = onRequestCloudSync,
                 modifier = Modifier
-                    .height(48.dp)
+                    .heightIn(min = 48.dp)
                     .testTag("guest_cloud_sync_pill")
             ) {
                 Icon(
@@ -119,7 +119,7 @@ fun GoogleSignInPromptDialog(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                if (feedbackMessage != null) {
+                feedbackMessage?.let { message ->
                     Surface(
                         color = qiFeiColors.sealContainer,
                         shape = MaterialTheme.shapes.small,
@@ -127,7 +127,7 @@ fun GoogleSignInPromptDialog(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = feedbackMessage!!,
+                            text = message,
                             style = MaterialTheme.typography.bodySmall,
                             color = qiFeiColors.sealAccent,
                             modifier = Modifier.padding(10.dp)
@@ -161,7 +161,7 @@ fun GoogleSignInPromptDialog(
                 },
                 enabled = !isLoading,
                 modifier = Modifier
-                    .height(48.dp)
+                    .heightIn(min = 48.dp)
                     .testTag("dialog_google_sign_in_button")
             ) {
                 if (isLoading) {
@@ -182,7 +182,7 @@ fun GoogleSignInPromptDialog(
                 onClick = onDismiss,
                 enabled = !isLoading,
                 modifier = Modifier
-                    .height(48.dp)
+                    .heightIn(min = 48.dp)
                     .testTag("dialog_stay_guest_button")
             ) {
                 Text("继续游客模式")

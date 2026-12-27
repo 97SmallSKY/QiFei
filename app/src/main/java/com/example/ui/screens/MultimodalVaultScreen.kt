@@ -1,8 +1,12 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.ClipboardManager
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
@@ -12,22 +16,23 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.TextSnippet
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.TextSnippet
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
@@ -41,20 +46,27 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.example.data.VoiceRecorderHelper
 import com.example.domain.MultimodalClue
 import com.example.domain.MultimodalSourceType
+import com.example.domain.SharedContentParser
 import com.example.ui.components.PermissionRationaleAndSettingsDialog
 import com.example.ui.components.openAppPermissionSettings
 import com.example.ui.theme.LocalQiFeiColors
@@ -67,14 +79,17 @@ fun MultimodalVaultScreen(
     onIngest: (MultimodalSourceType, String, String, ByteArray?) -> Unit,
     onLaunchChallengeFromClue: (MultimodalClue) -> Unit,
     onDeleteClue: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    sharedText: String? = null,
+    onShareConsumed: () -> Unit = {},
+    onIngestImage: (Uri, String) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     val qiFeiColors = LocalQiFeiColors.current
 
-    var selectedType by remember { mutableStateOf(MultimodalSourceType.TEXT_CLIPBOARD) }
-    var rawInput by remember { mutableStateOf("") }
-    var anchorHint by remember { mutableStateOf("") }
+    var selectedType by rememberSaveable { mutableStateOf(MultimodalSourceType.TEXT_CLIPBOARD) }
+    var rawInput by rememberSaveable { mutableStateOf("") }
+    var anchorHint by rememberSaveable { mutableStateOf("") }
 
     val voiceRecorder = remember { VoiceRecorderHelper(context) }
     var isRecording by remember { mutableStateOf(false) }
@@ -82,6 +97,41 @@ fun MultimodalVaultScreen(
 
     var showMicDeniedDialog by remember { mutableStateOf(false) }
 
+    val listState = rememberLazyListState()
+    fun fillText(text: CharSequence?) {
+        val parsed = SharedContentParser.parse(text)
+        if (parsed == null) {
+            Toast.makeText(context, "没有可填入的文字", Toast.LENGTH_SHORT).show()
+            return
+        }
+        selectedType = parsed.first
+        rawInput = parsed.second.take(16000)
+        anchorHint = ""
+        recordedBytes = null
+    }
+    LaunchedEffect(sharedText) {
+        if (sharedText != null) {
+            fillText(sharedText)
+            onShareConsumed()
+            listState.scrollToItem(0)
+        }
+    }
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) onIngestImage(uri, anchorHint)
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+        if (isRecording) {
+            voiceRecorder.stopAndDiscard()
+            isRecording = false
+        }
+    }
+    LaunchedEffect(selectedType) {
+        if (selectedType != MultimodalSourceType.AUDIO_VOICE) {
+            voiceRecorder.stopAndDiscard()
+            isRecording = false
+            recordedBytes = null
+        }
+    }
     DisposableEffect(Unit) {
         onDispose { voiceRecorder.stopAndDiscard() }
     }
@@ -109,7 +159,8 @@ fun MultimodalVaultScreen(
     }
 
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
+        state = listState,
+        modifier = modifier.fillMaxSize().testTag("vault_list"),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
@@ -121,31 +172,41 @@ fun MultimodalVaultScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("多模态「启悱」摄入管道", style = MaterialTheme.typography.titleLarge)
+                    Text("把素材变成问题", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
                     Surface(
                         color = qiFeiColors.sealContainer.copy(alpha = 0.7f),
                         shape = MaterialTheme.shapes.small,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "红线原则：严禁直接吐出全文摘要！所有外部素材仅切片转化为「提问素材」与闭关期锁定的三阶延迟线索。",
+                            text = "文字只预填，提交或选图后才会发送至云端 AI。只生成问题和分层线索，不保存相册原图。",
                             style = MaterialTheme.typography.bodySmall,
                             color = qiFeiColors.sealAccent,
                             modifier = Modifier.padding(10.dp)
                         )
                     }
 
+                    OutlinedButton(
+                        onClick = {
+                            val clip = context.getSystemService(ClipboardManager::class.java).primaryClip
+                            fillText(clip?.getItemAt(0)?.text)
+                        },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("vault_clipboard")
+                    ) { Text("读取剪贴板") }
+
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         item {
                             FilterChip(
+                                modifier = Modifier.heightIn(min = 48.dp),
                                 selected = selectedType == MultimodalSourceType.TEXT_CLIPBOARD,
                                 onClick = { selectedType = MultimodalSourceType.TEXT_CLIPBOARD },
-                                leadingIcon = { Icon(Icons.Filled.TextSnippet, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.TextSnippet, contentDescription = null, modifier = Modifier.size(16.dp)) },
                                 label = { Text("文字/剪贴板") }
                             )
                         }
                         item {
                             FilterChip(
+                                modifier = Modifier.heightIn(min = 48.dp),
                                 selected = selectedType == MultimodalSourceType.AUDIO_VOICE,
                                 onClick = { selectedType = MultimodalSourceType.AUDIO_VOICE },
                                 leadingIcon = { Icon(Icons.Filled.Mic, contentDescription = null, modifier = Modifier.size(16.dp)) },
@@ -154,6 +215,7 @@ fun MultimodalVaultScreen(
                         }
                         item {
                             FilterChip(
+                                modifier = Modifier.heightIn(min = 48.dp),
                                 selected = selectedType == MultimodalSourceType.WEB_URL,
                                 onClick = { selectedType = MultimodalSourceType.WEB_URL },
                                 leadingIcon = { Icon(Icons.Filled.Language, contentDescription = null, modifier = Modifier.size(16.dp)) },
@@ -162,6 +224,7 @@ fun MultimodalVaultScreen(
                         }
                         item {
                             FilterChip(
+                                modifier = Modifier.heightIn(min = 48.dp),
                                 selected = selectedType == MultimodalSourceType.VIDEO_TIMESTAMP,
                                 onClick = { selectedType = MultimodalSourceType.VIDEO_TIMESTAMP },
                                 leadingIcon = { Icon(Icons.Filled.VideoLibrary, contentDescription = null, modifier = Modifier.size(16.dp)) },
@@ -185,7 +248,7 @@ fun MultimodalVaultScreen(
                                     }
                                 }
                             },
-                            modifier = Modifier.fillMaxWidth().height(50.dp).testTag("multimodal_record_voice_button")
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp).testTag("multimodal_record_voice_button")
                         ) {
                             Icon(if (isRecording) Icons.Filled.Stop else Icons.Filled.Mic, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
@@ -201,7 +264,7 @@ fun MultimodalVaultScreen(
 
                     OutlinedTextField(
                         value = rawInput,
-                        onValueChange = { rawInput = it },
+                        onValueChange = { rawInput = it.take(16000) },
                         label = {
                             Text(
                                 when (selectedType) {
@@ -212,25 +275,35 @@ fun MultimodalVaultScreen(
                                 }
                             )
                         },
+                        maxLines = 6,
                         minLines = if (selectedType == MultimodalSourceType.WEB_URL) 1 else 3,
                         modifier = Modifier.fillMaxWidth().testTag("multimodal_raw_input")
                     )
 
-                    if (selectedType == MultimodalSourceType.VIDEO_TIMESTAMP || selectedType == MultimodalSourceType.WEB_URL) {
+                    if (selectedType == MultimodalSourceType.TEXT_CLIPBOARD && rawInput.length > 3500) {
+                        Text("本次仅取前 3500 字提问，建议分段提交。", style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (selectedType != MultimodalSourceType.AUDIO_VOICE) {
                         OutlinedTextField(
                             value = anchorHint,
-                            onValueChange = { anchorHint = it },
+                            onValueChange = { anchorHint = it.take(300) },
                             label = {
                                 Text(
                                     if (selectedType == MultimodalSourceType.VIDEO_TIMESTAMP)
                                         "精准时间锚点（如 04:18 - 04:55）"
-                                    else "关键段落定位词（可选）"
+                                    else "段落或图片定位词（可选）"
                                 )
                             },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth().testTag("multimodal_anchor_input")
                         )
                     }
+
+                    OutlinedButton(
+                        enabled = !aiBusy && !isRecording,
+                        onClick = { imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("vault_pick_image")
+                    ) { Text("从相册选图转提问素材") }
 
                     if (aiBusy) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -241,14 +314,13 @@ fun MultimodalVaultScreen(
 
                     Button(
                         onClick = {
-                            onIngest(selectedType, rawInput, anchorHint, recordedBytes)
-                            rawInput = ""
-                            anchorHint = ""
-                            recordedBytes = null
+                            onIngest(selectedType, rawInput, anchorHint,
+                                recordedBytes.takeIf { selectedType == MultimodalSourceType.AUDIO_VOICE })
                         },
-                        enabled = !aiBusy && (rawInput.isNotBlank() || recordedBytes != null),
+                        enabled = !aiBusy && !isRecording && (rawInput.isNotBlank() ||
+                            selectedType == MultimodalSourceType.AUDIO_VOICE && recordedBytes != null),
                         shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth().height(50.dp).testTag("multimodal_ingest_button")
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp).testTag("multimodal_ingest_button")
                     ) {
                         Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
@@ -270,7 +342,7 @@ fun MultimodalVaultScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "暂无线索素材。粘贴任意文章片段、网页 URL、视频时间锚点或录制口述想法，系统会将其锁入三阶线索库，而非吐出廉价摘要。",
+                        text = "还没有素材。可以从浏览器分享一段文字到启悱，或从相册选一张习题图。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(16.dp)
@@ -296,14 +368,6 @@ fun MultimodalVaultScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                )
-                            }
-                            if (clue.anchorRef.isNotBlank()) {
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    text = "锚点 ${clue.anchorRef}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = qiFeiColors.jadePositive
                                 )
                             }
                             Spacer(Modifier.weight(1f))
@@ -337,7 +401,7 @@ fun MultimodalVaultScreen(
 
                         Button(
                             onClick = { onLaunchChallengeFromClue(clue) },
-                            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("launch_clue_button_${clue.id}")
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("launch_clue_button_${clue.id}")
                         ) {
                             Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
