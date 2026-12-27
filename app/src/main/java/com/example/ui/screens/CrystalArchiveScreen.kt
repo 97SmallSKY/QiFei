@@ -57,6 +57,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import com.example.data.DataBackupSyncManager
 import com.example.domain.CrystalArchiveEngine
 import com.example.domain.CrystallizationCard
 import com.example.domain.UserProfile
@@ -72,7 +73,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-fun CrystalArchiveScreen(
+internal fun CrystalArchiveScreen(
     profile: UserProfile?,
     cards: List<CrystallizationCard>,
     userEmail: String?,
@@ -82,7 +83,8 @@ fun CrystalArchiveScreen(
     onStartFromTeaser: (String, String) -> Unit,
     onSignOut: () -> Unit,
     modifier: Modifier = Modifier,
-    loadMessage: String? = null
+    loadMessage: String? = null,
+    backup: DataBackupSyncManager? = null
 ) {
     val qiFeiColors = LocalQiFeiColors.current
     var query by rememberSaveable { mutableStateOf("") }
@@ -109,7 +111,11 @@ fun CrystalArchiveScreen(
     var reminders by rememberSaveable { mutableStateOf(false) }
     var updates by rememberSaveable { mutableStateOf(false) }
     var export by rememberSaveable { mutableStateOf(false) }
-    if (reminders) {
+    var memos by rememberSaveable { mutableStateOf(false) }
+    var showBackup by rememberSaveable { mutableStateOf(false) }
+    if (showBackup && backup != null) {
+        BackupSyncPanel(backup) { showBackup = false }
+    } else if (reminders) {
         ReminderSettingsPanel(onDismiss = { reminders = false })
     } else if (diagnostics) {
         DiagnosticLogDialog(onDismiss = { diagnostics = false })
@@ -123,7 +129,7 @@ fun CrystalArchiveScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("账号与云同步", style = MaterialTheme.typography.titleMedium)
                     if (isGuestMode) {
-                        Text("游客数据只保存在本机。登录后可跨设备同步。")
+                        Text("游客档案保存在本机，可单独设置服务器备份。")
                         Button(onClick = { settings = false; onPromptGoogleSignIn() },
                             modifier = Modifier.testTag("prompt_google_sync_button")) { Text("登录 Google 开启云同步") }
                         TextButton(onClick = onSignOut, modifier = Modifier.testTag("exit_guest_mode_button")) { Text("返回登录页") }
@@ -132,6 +138,7 @@ fun CrystalArchiveScreen(
                         OutlinedButton(onClick = onSignOut, modifier = Modifier.testTag("sign_out_button")) { Text("退出登录") }
                     }
                 }
+                if (backup != null) SettingsEntry("数据备份与同步", Icons.Filled.IosShare, "archive_backup") { showBackup = true }
                 SettingsEntry("提醒与强制通知", Icons.Filled.Notifications, "archive_reminders") { reminders = true }
                 SettingsEntry("排错日志与远程上报", Icons.Filled.Troubleshoot, "archive_diagnostics") { diagnostics = true }
                 SettingsEntry("检查应用更新", Icons.Filled.SystemUpdate, "archive_updates") { updates = true }
@@ -145,13 +152,18 @@ fun CrystalArchiveScreen(
         text = { MarkdownActions("全部笔记", "all") { CrystalArchiveEngine.exportArchiveMarkdown(cards) } },
         confirmButton = { TextButton(onClick = { export = false }) { Text("关闭") } }
     )
+    if (memos && backup != null) {
+        MemoList(backup.journal, { memos = it }) { settings = true }
+        return
+    }
     LazyColumn(
         modifier = modifier.fillMaxSize().testTag("archive_list"),
         contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item(key = "header") {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("思维笔记", Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium)
+                if (backup != null) JournalSegments("思维笔记", "便签", false, Modifier.weight(1f)) { memos = it }
+                else Text("思维笔记", Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium)
                 if (cards.isNotEmpty()) IconButton(onClick = { export = true }, modifier = Modifier.testTag("archive_export")) {
                     Icon(Icons.Filled.IosShare, "导出 Markdown")
                 }
@@ -263,7 +275,7 @@ private fun CrystalSection(label: String, content: String) {
 }
 
 @Composable
-private fun MarkdownActions(scope: String, id: String, markdown: () -> String) {
+internal fun MarkdownActions(scope: String, id: String, markdown: () -> String) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     fun export(copy: Boolean) {

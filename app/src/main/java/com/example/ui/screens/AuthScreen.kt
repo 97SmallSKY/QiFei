@@ -30,7 +30,7 @@ fun AuthScreen(onAuthSuccess: () -> Unit, onContinueAsGuest: () -> Unit, allowAu
             Text("启悱", style = MaterialTheme.typography.displayLarge, color = MaterialTheme.colorScheme.onBackground)
             Text("写下思路，卡住时再看提示。", textAlign = TextAlign.Center,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text("登录后可跨设备同步。游客记录只保存在本机。", Modifier.padding(top = 24.dp),
+            Text("登录后可跨设备同步。游客记录保存在本机，服务器备份可在笔记设置中管理。", Modifier.padding(top = 24.dp),
                 textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             GoogleLoginActions(onAuthSuccess, onContinueAsGuest, guest = false, allowAutoSignIn = allowAutoSignIn)

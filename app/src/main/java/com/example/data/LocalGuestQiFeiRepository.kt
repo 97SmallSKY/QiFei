@@ -395,17 +395,8 @@ class LocalGuestQiFeiRepository(
     // ==================== ATOMIC LOCAL JSON PERSISTENCE ====================
 
     private suspend fun persistToDiskLocked(next: GuestDataSnapshot) = withContext(Dispatchers.IO) {
-        val root = JSONObject()
+        val root = codec.encode(next)
         next.migrationOwner?.let { root.put("migrationOwner", it) }
-        next.profile?.let { root.put("profile", profileToJson(it)) }
-        root.put("habits", JSONArray().apply { next.habits.forEach { put(habitToJson(it)) } })
-        root.put("ledger", JSONArray().apply { next.ledger.forEach { put(ledgerToJson(it)) } })
-        root.put("sessions", JSONArray().apply { next.sessions.forEach { put(sessionToJson(it)) } })
-        root.put("cards", JSONArray().apply { next.cards.forEach { put(cardToJson(it)) } })
-        root.put("clues", JSONArray().apply { next.clues.forEach { put(clueToJson(it)) } })
-        root.put("debts", JSONArray().apply { next.debts.forEach { put(debtToJson(it)) } })
-        root.put("reviews", JSONArray().apply { next.reviews.forEach { put(reviewToJson(it)) } })
-
         storageFile.parentFile?.mkdirs()
         val tmp = File(storageFile.parentFile, "${storageFile.name}.tmp")
         tmp.writeText(root.toString(), Charsets.UTF_8)
@@ -422,17 +413,7 @@ class LocalGuestQiFeiRepository(
         }
         try {
             val root = JSONObject(storageFile.readText(Charsets.UTF_8))
-            snapshot.value = GuestDataSnapshot(
-                migrationOwner = root.opt("migrationOwner") as? String,
-                profile = root.optJSONObject("profile")?.let(::jsonToProfile),
-                habits = root.optJSONArray("habits").toObjList(::jsonToHabit),
-                ledger = root.optJSONArray("ledger").toObjList(::jsonToLedger),
-                sessions = root.optJSONArray("sessions").toObjList(::jsonToSession),
-                cards = root.optJSONArray("cards").toObjList(::jsonToCard),
-                clues = root.optJSONArray("clues").toObjList(::jsonToClue),
-                debts = root.optJSONArray("debts").toObjList(::jsonToDebt),
-                reviews = root.optJSONArray("reviews").toObjList(::jsonToReview)
-            )
+            snapshot.value = codec.decode(root).copy(migrationOwner = root.opt("migrationOwner") as? String)
         } catch (e: JSONException) {
             val backup = File(storageFile.parentFile, "${storageFile.name}.damaged")
             if (backup.exists() || !storageFile.renameTo(backup)) throw IOException("游客记录损坏，原文件已保留。", e)
@@ -440,6 +421,40 @@ class LocalGuestQiFeiRepository(
             Log.w(TAG, "已保留损坏的游客记录，重新初始化。")
         }
     }
+
+    private val codec = SnapshotJson(GUEST_UID)
+
+    internal suspend fun restoreSnapshot(data: GuestDataSnapshot) = guestFileMutex.withLock {
+        check(readLocked().migrationOwner == null) { "请先完成游客迁移。" }
+        persistToDiskLocked(data)
+    }
+}
+
+// 备份与游客文件共用业务字段白名单。账号由当前会话指定，迁移标记只留在游客文件。
+internal class SnapshotJson(private val ownerId: String) {
+    fun encode(next: GuestDataSnapshot): JSONObject {
+        val root = JSONObject()
+        next.profile?.let { root.put("profile", profileToJson(it)) }
+        root.put("habits", JSONArray().apply { next.habits.forEach { put(habitToJson(it)) } })
+        root.put("ledger", JSONArray().apply { next.ledger.forEach { put(ledgerToJson(it)) } })
+        root.put("sessions", JSONArray().apply { next.sessions.forEach { put(sessionToJson(it)) } })
+        root.put("cards", JSONArray().apply { next.cards.forEach { put(cardToJson(it)) } })
+        root.put("clues", JSONArray().apply { next.clues.forEach { put(clueToJson(it)) } })
+        root.put("debts", JSONArray().apply { next.debts.forEach { put(debtToJson(it)) } })
+        root.put("reviews", JSONArray().apply { next.reviews.forEach { put(reviewToJson(it)) } })
+        return root
+    }
+
+    fun decode(root: JSONObject) = GuestDataSnapshot(
+        profile = root.optJSONObject("profile")?.let(::jsonToProfile),
+        habits = root.optJSONArray("habits").toObjList(::jsonToHabit),
+        ledger = root.optJSONArray("ledger").toObjList(::jsonToLedger),
+        sessions = root.optJSONArray("sessions").toObjList(::jsonToSession),
+        cards = root.optJSONArray("cards").toObjList(::jsonToCard),
+        clues = root.optJSONArray("clues").toObjList(::jsonToClue),
+        debts = root.optJSONArray("debts").toObjList(::jsonToDebt),
+        reviews = root.optJSONArray("reviews").toObjList(::jsonToReview)
+    )
 
     private inline fun <T> JSONArray?.toObjList(mapper: (JSONObject) -> T): List<T> {
         if (this == null) return emptyList()
@@ -482,8 +497,8 @@ class LocalGuestQiFeiRepository(
 
     private fun jsonToProfile(o: JSONObject): UserProfile {
         return UserProfile(
-            id = GUEST_UID,
-            userId = GUEST_UID,
+            id = ownerId,
+            userId = ownerId,
             displayName = o.optString("displayName", "游客学子"),
             ruleScore = o.optInt("ruleScore", 80),
             punishmentThreshold = o.optInt("punishmentThreshold", 60),
@@ -527,7 +542,7 @@ class LocalGuestQiFeiRepository(
 
     private fun jsonToHabit(o: JSONObject) = HabitRule(
         id = o.optString("id"),
-        userId = GUEST_UID,
+        userId = ownerId,
         title = o.optString("title"),
         domain = o.optString("domain", "深度学习"),
         moduleType = o.optString("moduleType", HabitModuleType.DEEP_THINKING.name),
@@ -562,7 +577,7 @@ class LocalGuestQiFeiRepository(
 
     private fun jsonToLedger(o: JSONObject) = ScoreLedgerEntry(
         id = o.optString("id"),
-        userId = GUEST_UID,
+        userId = ownerId,
         delta = o.optInt("delta", 0),
         scoreBefore = o.optInt("scoreBefore", 80),
         scoreAfter = o.optInt("scoreAfter", 80),
@@ -601,7 +616,7 @@ class LocalGuestQiFeiRepository(
 
     private fun jsonToSession(o: JSONObject) = SocraticSession(
         id = o.optString("id"),
-        userId = GUEST_UID,
+        userId = ownerId,
         domain = o.optString("domain", "深度思考"),
         promptTitle = o.optString("promptTitle"),
         track = o.optString("track", "REGULAR"),
@@ -642,7 +657,7 @@ class LocalGuestQiFeiRepository(
 
     private fun jsonToCard(o: JSONObject) = CrystallizationCard(
         id = o.optString("id"),
-        userId = GUEST_UID,
+        userId = ownerId,
         domain = o.optString("domain", "深度思考"),
         title = o.optString("title"),
         originalStuckPoint = o.optString("originalStuckPoint"),
@@ -674,7 +689,7 @@ class LocalGuestQiFeiRepository(
 
     private fun jsonToClue(o: JSONObject) = MultimodalClue(
         id = o.optString("id"),
-        userId = GUEST_UID,
+        userId = ownerId,
         sourceType = o.optString("sourceType", "TEXT_CLIPBOARD"),
         title = o.optString("title"),
         rawSource = o.optString("rawSource"),
@@ -704,7 +719,7 @@ class LocalGuestQiFeiRepository(
 
     private fun jsonToDebt(o: JSONObject) = PhysicalDebt(
         id = o.optString("id"),
-        userId = GUEST_UID,
+        userId = ownerId,
         exerciseType = o.optString("exerciseType", ExerciseType.SQUATS.name),
         baseAmount = o.optInt("baseAmount", 20),
         completedAmount = o.optInt("completedAmount", 0),
@@ -734,7 +749,7 @@ class LocalGuestQiFeiRepository(
 
     private fun jsonToReview(o: JSONObject) = DelayedReviewItem(
         id = o.optString("id"),
-        userId = GUEST_UID,
+        userId = ownerId,
         habitId = o.optString("habitId"),
         topic = o.optString("topic"),
         promptQuestion = o.optString("promptQuestion"),

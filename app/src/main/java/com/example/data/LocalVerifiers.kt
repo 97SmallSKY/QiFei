@@ -401,6 +401,19 @@ class LocalPrivacySandbox(private val context: Context, ownerId: String? = null)
     fun observeHabitCheckInHistory(ids: List<String>): Flow<Map<String, List<Long>>> =
         context.qifeiPrefs.data.map { prefs -> ids.associateWith { history(prefs, it) } }
 
+    internal suspend fun restoreCheckIns(checkIns: Map<String, List<Long>>, mode: BackupRestoreMode) {
+        context.qifeiPrefs.edit { prefs ->
+            if (mode == BackupRestoreMode.REPLACE) {
+                prefs.asMap().keys.filter {
+                    it.name.startsWith("${prefix}habit_checkins_") || it.name.startsWith("${prefix}habit_success_date_")
+                }.forEach { prefs.remove(it) }
+                prefs.remove(undoKey)
+                prefs.remove(sleepAuditKey)
+            }
+            checkIns.forEach { (id, times) -> saveHistory(prefs, id, times) }
+        }
+    }
+
     private fun saveHistory(prefs: MutablePreferences, id: String, times: List<Long>) {
         prefs[historyKey(id)] = times.joinToString(",")
         if (times.isEmpty()) prefs.remove(habitSuccessKey(id))

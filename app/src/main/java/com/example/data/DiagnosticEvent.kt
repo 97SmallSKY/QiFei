@@ -2,6 +2,9 @@ package com.example.data
 
 // 只允许记录固定事件。草稿、笔记、凭据和文件路径没有字符串入口。
 internal enum class DiagnosticEvent(val tag: String, val message: String) {
+    BACKUP_SENT("Backup", "备份上传成功"),
+    BACKUP_RESTORED("Backup", "已从服务器恢复"),
+    BACKUP_FAILED("Backup", "备份传输或恢复失败"),
     UPDATE_SOURCE_AUTO("Update", "切换为自动优先自建"),
     UPDATE_SOURCE_SELF("Update", "切换为自建服务器"),
     UPDATE_SOURCE_GITHUB("Update", "切换为 GitHub"),

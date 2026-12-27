@@ -91,6 +91,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.EarlySleepAuditReport
+import com.example.data.JournalAndGoalStore
 import com.example.data.EarlySleepBacktrackVerifier
 import com.example.data.ReceiptAuditResult
 import com.example.domain.CalibrationAction
@@ -163,10 +164,26 @@ fun ContractsAndPetScreen(
     periodProgress: Map<String, PeriodProgress> = emptyMap(),
     undoableIds: Set<String> = emptySet(),
     onUndo: (String) -> Unit = {},
-    onCreateReviewWithAlarm: (String, String, String, Int) -> Unit = onCreateDelayedReview
+    onCreateReviewWithAlarm: (String, String, String, Int) -> Unit = onCreateDelayedReview,
+    journal: JournalAndGoalStore? = null,
+    goalClock: Long = System.currentTimeMillis(),
+    requestedGoals: Boolean = false,
+    onGoalsOpened: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val qiFeiColors = LocalQiFeiColors.current
+
+    var goals by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(requestedGoals, requestedTool, requestedReviewId, calibrationDialog) {
+        if (requestedGoals) {
+            goals = true
+            onGoalsOpened()
+        } else if (requestedTool != null || requestedReviewId != null || calibrationDialog != null) goals = false
+    }
+    if (goals && journal != null) {
+        GoalList(journal, goalClock) { goals = it }
+        return
+    }
 
     val activeCount = habits.count { it.resolvedStatus() == HabitStatus.ACTIVE }
     val pendingReviews = remember(reviews) {
@@ -343,6 +360,9 @@ fun ContractsAndPetScreen(
         contentPadding = PaddingValues(20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        if (journal != null) item {
+            JournalSegments("每日习惯", "长期目标", false, Modifier.fillMaxWidth()) { goals = it }
+        }
         item(key = "waterline") { MoLingPetCard(profile, ledger) }
         item(key = "contracts") {
             Row(verticalAlignment = Alignment.CenterVertically) {

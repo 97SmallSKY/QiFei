@@ -3,4 +3,5 @@
     <cache-path name="markdown" path="markdown/" />
     <cache-path name="diagnostics" path="qifei_logs/" />
     <cache-path name="apk_updates" path="apk_updates/" />
+    <cache-path name="backup" path="backup/" />
 </paths>

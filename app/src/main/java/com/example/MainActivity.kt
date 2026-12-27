@@ -59,6 +59,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -121,6 +122,7 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
@@ -413,6 +415,7 @@ private fun QiFeiAuthenticatedShell(
     val hasSnap = remember(vm, feedback.snapVersion, isDamp) { isDamp && vm.privacySandbox.hasSnap() }
     var requestedReviewId by rememberSaveable { mutableStateOf<String?>(null) }
     var materials by rememberSaveable { mutableStateOf(false) }
+    var openGoals by rememberSaveable { mutableStateOf(false) }
     var requestedTool by rememberSaveable { mutableStateOf<HabitTool?>(null) }
     var requestedSession by rememberSaveable { mutableStateOf<String?>(null) }
     var lastSession by rememberSaveable { mutableStateOf<String?>(null) }
@@ -429,6 +432,21 @@ private fun QiFeiAuthenticatedShell(
     val habitIds = remember(habits) { habits.map { it.id } }
     val histories = remember(vm, habitIds) { vm.privacySandbox.observeHabitCheckInHistory(habitIds) }
     val times by histories.collectAsStateWithLifecycle(initialValue = emptyMap())
+    val snackbarHostState = remember { SnackbarHostState() }
+    LaunchedEffect(vm) {
+        try {
+            vm.journal.load()
+        } catch (_: java.io.IOException) {
+            snackbarHostState.showSnackbar("便签和长期目标读取失败，原文件已保留。")
+            return@LaunchedEffect
+        }
+        vm.backup.monitor(snapshotFlow {
+            // 等待首批数据和周期打卡历史就绪，首次加载不当作用户修改。
+            val states = listOf(profileState, habitsState, ledgerState, sessionsState, cardsState, cluesState, debtsState, reviewsState)
+            val current = (habitsState as? DataState.Success)?.data
+            if (states.all { it is DataState.Success } && current?.all { it.id in times } == true) states to times else null
+        }.filterNotNull())
+    }
     val actions by vm.privacySandbox.habitActions.collectAsStateWithLifecycle(initialValue = emptyList())
     val progress = remember(habits, times, now) {
         val current = System.currentTimeMillis()
@@ -492,7 +510,6 @@ private fun QiFeiAuthenticatedShell(
     }
     var showSelfieCaptureDialog by remember(isDamp) { mutableStateOf(false) }
     var googlePromptFeature by rememberSaveable { mutableStateOf<String?>(null) }
-    val snackbarHostState = remember { SnackbarHostState() }
 
     // Return to Today on back press from secondary tabs
     BackHandler(enabled = selectedTab != 0) {
@@ -602,6 +619,8 @@ private fun QiFeiAuthenticatedShell(
                                     when (page) {
                                         0 -> TodayDashboardScreen(
                                             profile, sessions, habits, cards, reviews, debts, completed, now, isGuestMode,
+                                            journal = vm.journal,
+                                            onOpenGoals = { openGoals = true; selectedTab = 2 },
                                             onSync = {
                                                 if (isGuestMode) googlePromptFeature = "开启云同步"
                                                 else scope.launch { snackbarHostState.showSnackbar(userEmail ?: "已登录 Google 账号") }
@@ -678,6 +697,8 @@ private fun QiFeiAuthenticatedShell(
                                         )
 
                                         2 -> ContractsAndPetScreen(
+                                            journal = vm.journal,
+                                            goalClock = now, requestedGoals = openGoals, onGoalsOpened = { openGoals = false },
                                             requestedTool = requestedTool,
                                             onToolOpened = { requestedTool = null },
                                             completedIds = completed,
@@ -718,6 +739,7 @@ private fun QiFeiAuthenticatedShell(
                                         )
 
                                         3 -> CrystalArchiveScreen(
+                                            backup = vm.backup,
                                             loadMessage = when (pageState) {
                                                 is DataState.Loading -> "正在加载笔记…"
                                                 is DataState.Error -> "笔记加载失败，请检查网络或在设置中查看排错日志。"

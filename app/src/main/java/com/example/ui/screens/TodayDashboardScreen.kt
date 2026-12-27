@@ -19,6 +19,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.JournalAndGoalStore
 import com.example.R
 import com.example.domain.*
 import java.text.SimpleDateFormat
@@ -51,8 +54,14 @@ internal fun TodayDashboardScreen(
     onExercise: () -> Unit, lastSessionId: String? = null, focusSeconds: Int = 0,
     periodProgress: Map<String, PeriodProgress> = emptyMap(),
     undoableIds: Set<String> = emptySet(),
-    onUndo: (String) -> Unit = {}
+    onUndo: (String) -> Unit = {},
+    journal: JournalAndGoalStore? = null,
+    onOpenGoals: () -> Unit = {}
 ) {
+    var writing by rememberSaveable { mutableStateOf(false) }
+    if (writing && journal != null) MemoSheet(journal) { writing = false }
+    val goals = journal?.records?.collectAsStateWithLifecycle()?.value?.longTermGoals.orEmpty()
+    val overdue = goals.count { it.needsReflection(now) }
     val midnight = Calendar.getInstance().apply {
         timeInMillis = now
         set(Calendar.HOUR_OF_DAY, 0)
@@ -96,6 +105,7 @@ internal fun TodayDashboardScreen(
                     Text(SimpleDateFormat("M月d日 · E", Locale.CHINA).format(Date(now)),
                         style = type.bodyMedium, color = colors.onSurfaceVariant)
                 }
+                if (journal != null) TextButton({ writing = true }) { Text("记一笔") }
                 Box {
                     Image(painterResource(if (low) R.drawable.img_pet_moling_moldy_1797652144536
                         else R.drawable.img_pet_moling_happy_1797652145493),
@@ -200,6 +210,11 @@ internal fun TodayDashboardScreen(
         }
         if (done == total) item {
             Text("今天的事都做完了，安心休息吧。", color = colors.primary, style = type.titleMedium)
+        }
+        if (overdue > 0) item {
+            TextButton(onClick = onOpenGoals) {
+                Text("长期目标 · 有 $overdue 项很久没写反思了，随便记两句？", style = type.bodySmall)
+            }
         }
     }
 }

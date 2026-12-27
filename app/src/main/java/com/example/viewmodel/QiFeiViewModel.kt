@@ -14,6 +14,8 @@ import com.example.data.GradedReview
 import com.example.data.HabitCheckIn
 import com.example.data.IngestedClueResult
 import com.example.data.LastHabitActionUndo
+import com.example.data.DataBackupSyncManager
+import com.example.data.JournalAndGoalStore
 import com.example.data.LocalGuestQiFeiRepository
 import com.example.data.LocalPrivacySandbox
 import com.example.data.NewReview
@@ -115,6 +117,8 @@ class QiFeiViewModel(
     val privacySandbox: LocalPrivacySandbox = LocalPrivacySandbox(appContext)
 ) : ViewModel() {
 
+    val journal = JournalAndGoalStore(appContext, (repository as? QiFeiRepository)?.owner)
+    internal val backup by lazy { DataBackupSyncManager(appContext, repository, journal, privacySandbox) }
     private val audioPlayer = DampAmbientAudioPlayer()
     private val snapIo = Dispatchers.IO.limitedParallelism(1)
     private val habitCheckInMutex = Mutex()

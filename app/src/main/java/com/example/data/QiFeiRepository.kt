@@ -179,6 +179,63 @@ class QiFeiRepository(
             GuestImport(importedCount, contracts.references)
         }
 
+    // 全量导出必须读取服务器上的完整集合，不能把离线缓存或界面分页当作完整备份。
+    internal suspend fun backupSnapshot(): GuestDataSnapshot {
+        val user = userDoc(requireUserId())
+        suspend fun <T : Any> read(collection: String, type: Class<T>) = user.collection(collection)
+            .orderBy("updatedAt", Query.Direction.DESCENDING).get(Source.SERVER).await().toObjects(type)
+        return GuestDataSnapshot(
+            user.get(Source.SERVER).await().toObject(UserProfile::class.java)?.normalized(),
+            read("habits", HabitRule::class.java), read("scoreLedger", ScoreLedgerEntry::class.java),
+            read("sessions", SocraticSession::class.java), read("cards", CrystallizationCard::class.java),
+            read("clues", MultimodalClue::class.java), read("debts", PhysicalDebt::class.java),
+            read("reviews", DelayedReviewItem::class.java)
+        )
+    }
+
+    internal suspend fun restoreSnapshot(before: GuestDataSnapshot, next: GuestDataSnapshot, profile: UserProfile) {
+        val uid = requireUserId()
+        val user = userDoc(uid)
+        val batch = db.batch()
+        batch.update(user, profile.toCreateMap(uid) - "createdAt")
+
+        // 只写现有创建白名单。已有记录保留创建时间，账本不能删除或改写。
+        fun <T> restore(collection: String, current: List<T>, target: List<T>, id: (T) -> String,
+                        created: (T) -> Timestamp?, updated: (T) -> Timestamp?, fields: (T, String) -> Map<String, Any>) {
+            val records = user.collection(collection)
+            val existing = current.associateBy(id)
+            val desired = target.associateBy(id)
+            if (collection != "scoreLedger") {
+                (existing.keys - desired.keys).forEach { batch.delete(records.document(it)) }
+            }
+            desired.forEach { (key, record) ->
+                val previous = existing[key]
+                val values = fields(record, uid).toMutableMap()
+                updated(record)?.let { values["updatedAt"] = it }
+                if (previous == null) {
+                    created(record)?.let { values["createdAt"] = it }
+                    batch.set(records.document(key), values)
+                } else if (collection != "scoreLedger" && fields(previous, uid) - "updatedAt" - "createdAt" !=
+                    values - "updatedAt" - "createdAt") {
+                    batch.update(records.document(key), values - "createdAt")
+                }
+            }
+        }
+        restore("habits", before.habits, next.habits, HabitRule::id, HabitRule::createdAt, HabitRule::updatedAt, HabitRule::toCreateMap)
+        restore("scoreLedger", before.ledger, next.ledger, ScoreLedgerEntry::id, ScoreLedgerEntry::createdAt,
+            ScoreLedgerEntry::updatedAt, ScoreLedgerEntry::toCreateMap)
+        restore("sessions", before.sessions, next.sessions, SocraticSession::id, SocraticSession::createdAt,
+            SocraticSession::updatedAt, SocraticSession::toCreateMap)
+        restore("cards", before.cards, next.cards, CrystallizationCard::id, CrystallizationCard::createdAt,
+            CrystallizationCard::updatedAt, CrystallizationCard::toCreateMap)
+        restore("clues", before.clues, next.clues, MultimodalClue::id, MultimodalClue::createdAt,
+            MultimodalClue::updatedAt, MultimodalClue::toCreateMap)
+        restore("debts", before.debts, next.debts, PhysicalDebt::id, PhysicalDebt::createdAt, PhysicalDebt::updatedAt, PhysicalDebt::toCreateMap)
+        restore("reviews", before.reviews, next.reviews, DelayedReviewItem::id, DelayedReviewItem::createdAt,
+            DelayedReviewItem::updatedAt, DelayedReviewItem::toCreateMap)
+        batch.commit().await()
+    }
+
     override fun observeProfile(): Flow<UserProfile?> = flow {
         val uid = requireUserId()
         emitAll(
