@@ -1,0 +1,245 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Global scholar state, rule score, theme/punishment status, ember counters, and virtual pet state.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase UID" },
+        "displayName": { "type": "string", "description": "Scholar display name" },
+        "ruleScore": { "type": "integer", "description": "Current rule score 0..200" },
+        "punishmentThreshold": { "type": "integer", "description": "Threshold below which DAMP_DARK triggers (default 60)" },
+        "themeState": { "type": "string", "enum": ["SCHOLAR_PAPER", "DAMP_DARK"] },
+        "backgroundPolicy": { "type": "string", "enum": ["NONE", "FRONT_CAMERA_SNAP", "FRONT_CAMERA_LIVE"] },
+        "danmakuLevel": { "type": "string", "enum": ["NONE", "MOCKERY_LEVEL_1", "MOCKERY_LEVEL_2"] },
+        "mentorStyle": { "type": "string", "enum": ["STRICT_MASTER", "PEER_COMPANION"] },
+        "emberCount": { "type": "integer", "description": "Saved streak shield embers (1 per 5 streak days)" },
+        "streakDays": { "type": "integer", "description": "Current consecutive check-in streak" },
+        "totalThinkMinutes": { "type": "integer", "description": "Monotonic cumulative deep thinking minutes" },
+        "totalEpiphanies": { "type": "integer", "description": "Monotonic cumulative completed epiphanies" },
+        "petHealth": { "type": "integer", "description": "MoLing virtual pet health 0..100" },
+        "petLevel": { "type": "integer", "description": "MoLing pet level >= 1" },
+        "petLazyStreak": { "type": "integer", "description": "Consecutive lazy days toward runaway (3 triggers runaway)" },
+        "petRecoveryStreak": { "type": "integer", "description": "Consecutive compliant days toward finding runaway pet (2 recovers)" },
+        "petRunaway": { "type": "boolean", "description": "Whether MoLing left a farewell note and ran away" },
+        "petNote": { "type": "string", "description": "MoLing status or farewell note" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": [
+        "userId", "displayName", "ruleScore", "punishmentThreshold", "themeState",
+        "backgroundPolicy", "danmakuLevel", "mentorStyle", "emberCount", "streakDays",
+        "totalThinkMinutes", "totalEpiphanies", "petHealth", "petLevel", "petLazyStreak",
+        "petRecoveryStreak", "petRunaway", "petNote", "createdAt", "updatedAt"
+      ]
+    },
+    "HabitRule": {
+      "title": "HabitRule",
+      "description": "User-selected Layer 1 habit contract and dynamic calibration counters.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "domain": { "type": "string" },
+        "moduleType": { "type": "string", "enum": ["EARLY_SLEEP", "DELAYED_REVIEW", "PHYSICAL_DEBT", "SPENDING_BUDGET", "DEEP_THINKING"] },
+        "status": { "type": "string", "enum": ["ACTIVE", "BENCH_POOL", "DORMANT"] },
+        "targetDesc": { "type": "string" },
+        "targetValue": { "type": "integer" },
+        "unit": { "type": "string" },
+        "penaltyPoints": { "type": "integer" },
+        "rewardPoints": { "type": "integer" },
+        "sleepCutoffHour": { "type": "integer" },
+        "sleepCutoffMinute": { "type": "integer" },
+        "recentFailures": { "type": "integer" },
+        "recentSuccesses": { "type": "integer" },
+        "calibrationStep": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "title", "domain", "moduleType", "status", "targetDesc", "targetValue",
+        "unit", "penaltyPoints", "rewardPoints", "sleepCutoffHour", "sleepCutoffMinute",
+        "recentFailures", "recentSuccesses", "calibrationStep", "createdAt", "updatedAt"
+      ]
+    },
+    "ScoreLedgerEntry": {
+      "title": "ScoreLedgerEntry",
+      "description": "Immutable score change audit entry with evidence summary.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "delta": { "type": "integer" },
+        "scoreBefore": { "type": "integer" },
+        "scoreAfter": { "type": "integer" },
+        "reason": { "type": "string" },
+        "evidenceSummary": { "type": "string" },
+        "sourceModule": { "type": "string", "enum": ["SOCRATIC", "EARLY_SLEEP", "DELAYED_REVIEW", "PHYSICAL_DEBT", "SPENDING_BUDGET", "PET_RECOVERY", "MANUAL_PLEDGE"] },
+        "provisional": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "delta", "scoreBefore", "scoreAfter", "reason", "evidenceSummary",
+        "sourceModule", "provisional", "createdAt", "updatedAt"
+      ]
+    },
+    "SocraticSession": {
+      "title": "SocraticSession",
+      "description": "Hard state machine session for daily deep thinking and Feynman polishing.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "domain": { "type": "string" },
+        "promptTitle": { "type": "string" },
+        "track": { "type": "string", "enum": ["REGULAR", "BASELINE"] },
+        "state": { "type": "string", "enum": ["LOCKED", "ASSESSING_EFFORT", "HINT_L1", "HINT_L2", "HINT_L3", "FEYNMAN_POLISH", "COMPLETED"] },
+        "mentorStyle": { "type": "string", "enum": ["STRICT_MASTER", "PEER_COMPANION"] },
+        "draftText": { "type": "string" },
+        "stuckPoint": { "type": "string" },
+        "hintL1": { "type": "string" },
+        "hintL2": { "type": "string" },
+        "hintL3": { "type": "string" },
+        "feynmanDraft": { "type": "string" },
+        "feynmanProbe": { "type": "string" },
+        "failCountAtLevel": { "type": "integer" },
+        "circuitBreakerTripped": { "type": "boolean" },
+        "unripeFruit": { "type": "boolean" },
+        "nextReforgeEpochMs": { "type": "integer" },
+        "durationMinutes": { "type": "integer" },
+        "linkedClueId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "domain", "promptTitle", "track", "state", "mentorStyle",
+        "draftText", "stuckPoint", "hintL1", "hintL2", "hintL3", "feynmanDraft",
+        "feynmanProbe", "failCountAtLevel", "circuitBreakerTripped", "unripeFruit",
+        "nextReforgeEpochMs", "durationMinutes", "linkedClueId", "createdAt", "updatedAt"
+      ]
+    },
+    "CrystallizationCard": {
+      "title": "CrystallizationCard",
+      "description": "Distilled cognitive crystal card with original blocker, aha moment, final articulation, and tomorrow teaser.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "domain": { "type": "string" },
+        "title": { "type": "string" },
+        "originalStuckPoint": { "type": "string" },
+        "ahaMoment": { "type": "string" },
+        "finalArticulation": { "type": "string" },
+        "tomorrowTeaser": { "type": "string" },
+        "unripeFruit": { "type": "boolean" },
+        "nextReforgeEpochMs": { "type": "integer" },
+        "reforgedCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "domain", "title", "originalStuckPoint", "ahaMoment", "finalArticulation",
+        "tomorrowTeaser", "unripeFruit", "nextReforgeEpochMs", "reforgedCount", "createdAt", "updatedAt"
+      ]
+    },
+    "MultimodalClue": {
+      "title": "MultimodalClue",
+      "description": "Ingested external material transformed into Socratic prompts and locked delayed clues.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "sourceType": { "type": "string", "enum": ["TEXT_CLIPBOARD", "AUDIO_VOICE", "WEB_URL", "VIDEO_TIMESTAMP"] },
+        "title": { "type": "string" },
+        "rawSource": { "type": "string" },
+        "questionPrompt": { "type": "string" },
+        "clueL1": { "type": "string" },
+        "clueL2": { "type": "string" },
+        "clueL3": { "type": "string" },
+        "anchorRef": { "type": "string" },
+        "hesitationNotes": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "sourceType", "title", "rawSource", "questionPrompt", "clueL1",
+        "clueL2", "clueL3", "anchorRef", "hesitationNotes", "createdAt", "updatedAt"
+      ]
+    },
+    "PhysicalDebt": {
+      "title": "PhysicalDebt",
+      "description": "Redeemable physical exercise debt with overdue interest.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "exerciseType": { "type": "string", "enum": ["SQUATS", "PUSHUPS", "PLANK_SECONDS"] },
+        "baseAmount": { "type": "integer" },
+        "completedAmount": { "type": "integer" },
+        "interestPercent": { "type": "integer" },
+        "status": { "type": "string", "enum": ["PENDING", "REDEEMED"] },
+        "reason": { "type": "string" },
+        "dueEpochMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "exerciseType", "baseAmount", "completedAmount", "interestPercent",
+        "status", "reason", "dueEpochMs", "createdAt", "updatedAt"
+      ]
+    },
+    "DelayedReviewItem": {
+      "title": "DelayedReviewItem",
+      "description": "6-24h delayed 30-second verification micro-quiz to finalize remaining 50% habit score.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "habitId": { "type": "string" },
+        "topic": { "type": "string" },
+        "promptQuestion": { "type": "string" },
+        "expectedConcept": { "type": "string" },
+        "provisionalPoints": { "type": "integer" },
+        "unlockEpochMs": { "type": "integer" },
+        "status": { "type": "string", "enum": ["WAITING", "READY", "PASSED", "FAILED"] },
+        "userResponse": { "type": "string" },
+        "aiFeedback": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "habitId", "topic", "promptQuestion", "expectedConcept", "provisionalPoints",
+        "unlockEpochMs", "status", "userResponse", "aiFeedback", "createdAt", "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User scholar state, rule score, theme status, and virtual pet."
+    },
+    "/users/{userId}/habits/{habitId}": {
+      "schema": { "$ref": "#/entities/HabitRule" },
+      "description": "User-selected habit rules and dynamic calibration metrics."
+    },
+    "/users/{userId}/scoreLedger/{entryId}": {
+      "schema": { "$ref": "#/entities/ScoreLedgerEntry" },
+      "description": "Rule score audit ledger with evidence summaries."
+    },
+    "/users/{userId}/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/SocraticSession" },
+      "description": "Socratic state machine thinking sessions."
+    },
+    "/users/{userId}/cards/{cardId}": {
+      "schema": { "$ref": "#/entities/CrystallizationCard" },
+      "description": "Personal cognitive crystallization cards and delayed reforge queue."
+    },
+    "/users/{userId}/clues/{clueId}": {
+      "schema": { "$ref": "#/entities/MultimodalClue" },
+      "description": "Private multimodal clue vault transformed into prompts and delayed hints."
+    },
+    "/users/{userId}/debts/{debtId}": {
+      "schema": { "$ref": "#/entities/PhysicalDebt" },
+      "description": "Physical exercise debts with overdue interest."
+    },
+    "/users/{userId}/reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/DelayedReviewItem" },
+      "description": "Delayed 30-second verification micro-quizzes."
+    }
+  }
+}

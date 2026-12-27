@@ -1,0 +1,273 @@
+package com.example.domain
+
+/**
+ * Pure deterministic domain engines locking QiFei's hard state machine,
+ * rule-score / DAMP_DARK punishment policy, MoLing virtual pet rules,
+ * and three-stage adaptive goal calibration valve.
+ */
+
+data class PunishmentSnapshot(
+    val newScore: Int,
+    val themeState: ThemeState,
+    val backgroundPolicy: BackgroundPolicy,
+    val danmakuLevel: DanmakuLevel,
+    val pointsNeededToCleanse: Int,
+    val shouldDestroyLocalSnap: Boolean
+)
+
+data class PetUpdateSnapshot(
+    val petHealth: Int,
+    val petLevel: Int,
+    val petLazyStreak: Int,
+    val petRecoveryStreak: Int,
+    val petRunaway: Boolean,
+    val petNote: String
+)
+
+data class StreakUpdateSnapshot(
+    val streakDays: Int,
+    val emberCount: Int,
+    val emberConsumed: Boolean
+)
+
+object RuleScoreEngine {
+
+    val MOCKERY_POOL_LEVEL_1: List<String> = listOf(
+        "昨天立的 Flag，今天已经长霉了。",
+        "完不成的你，此刻正被潮气包围。",
+        "拖延是一场慢性的自我欺骗。",
+        "规则分跌破防线，先闭关一题洗掉霉斑吧。",
+        "连墨灵都不愿抬头看这份敷衍。"
+    )
+
+    val MOCKERY_POOL_LEVEL_2: List<String> = listOf(
+        "重度失守！阴暗潮湿态已彻底接管书案。",
+        "再多借口也换不回 1 分规则分。",
+        "不是目标太难，是你连 3 分钟都不肯真正动脑。",
+        "快去完成闭关或体能还债，驱散这片霉绿吧！"
+    )
+
+    fun settleScore(
+        currentScore: Int,
+        delta: Int,
+        punishmentThreshold: Int = 60,
+        preferredDampBackground: BackgroundPolicy = BackgroundPolicy.FRONT_CAMERA_SNAP
+    ): PunishmentSnapshot {
+        val clamped = (currentScore + delta).coerceIn(0, 200)
+        val inDampDark = clamped < punishmentThreshold
+        val deficit = (punishmentThreshold - clamped).coerceAtLeast(0)
+        val themeState = if (inDampDark) ThemeState.DAMP_DARK else ThemeState.SCHOLAR_PAPER
+        val bgPolicy = if (inDampDark) {
+            if (preferredDampBackground == BackgroundPolicy.NONE) BackgroundPolicy.FRONT_CAMERA_SNAP else preferredDampBackground
+        } else {
+            BackgroundPolicy.NONE
+        }
+        val danmaku = when {
+            !inDampDark -> DanmakuLevel.NONE
+            deficit <= 15 -> DanmakuLevel.MOCKERY_LEVEL_1
+            else -> DanmakuLevel.MOCKERY_LEVEL_2
+        }
+        val wasDamp = currentScore < punishmentThreshold
+        return PunishmentSnapshot(
+            newScore = clamped,
+            themeState = themeState,
+            backgroundPolicy = bgPolicy,
+            danmakuLevel = danmaku,
+            pointsNeededToCleanse = deficit,
+            shouldDestroyLocalSnap = wasDamp && !inDampDark
+        )
+    }
+
+    fun danmakuMessagesFor(level: DanmakuLevel): List<String> = when (level) {
+        DanmakuLevel.NONE -> emptyList()
+        DanmakuLevel.MOCKERY_LEVEL_1 -> MOCKERY_POOL_LEVEL_1
+        DanmakuLevel.MOCKERY_LEVEL_2 -> MOCKERY_POOL_LEVEL_2 + MOCKERY_POOL_LEVEL_1
+    }
+
+    fun updatePet(profile: UserProfile, newScore: Int, isViolation: Boolean): PetUpdateSnapshot {
+        val health = newScore.coerceIn(0, 100)
+        return if (isViolation) {
+            val lazy = profile.petLazyStreak + 1
+            val runaway = profile.petRunaway || lazy >= 3
+            val note = when {
+                runaway && !profile.petRunaway -> "「纸条」连续偷懒 3 次，墨灵收拾灯笼离家出走了。连续达标 2 次方可找回。"
+                runaway -> "墨灵仍在外漂泊，还需连续达标 ${2 - profile.petRecoveryStreak.coerceAtMost(2)} 次才能寻回。"
+                lazy == 2 -> "墨灵饿得蜷缩在墨砚旁，再偷懒一次它就要出走了！"
+                else -> "墨灵有些沮丧，火光微弱，快通过思考或还债安抚它。"
+            }
+            PetUpdateSnapshot(
+                petHealth = health,
+                petLevel = profile.petLevel,
+                petLazyStreak = lazy,
+                petRecoveryStreak = 0,
+                petRunaway = runaway,
+                petNote = note
+            )
+        } else {
+            if (profile.petRunaway) {
+                val rec = profile.petRecoveryStreak + 1
+                val recovered = rec >= 2
+                PetUpdateSnapshot(
+                    petHealth = health,
+                    petLevel = profile.petLevel,
+                    petLazyStreak = 0,
+                    petRecoveryStreak = if (recovered) 0 else rec,
+                    petRunaway = !recovered,
+                    petNote = if (recovered) "墨灵嗅着新点亮的烛火回来了！正欢喜地摇着尾巴。" else "寻回进度 $rec/2：再达标 1 次，墨灵就会回到书案旁。"
+                )
+            } else {
+                val levelUp = newScore >= 95 && profile.totalEpiphanies > 0 && (profile.totalEpiphanies % 3 == 0)
+                val nextLevel = if (levelUp) profile.petLevel + 1 else profile.petLevel
+                PetUpdateSnapshot(
+                    petHealth = health,
+                    petLevel = nextLevel,
+                    petLazyStreak = 0,
+                    petRecoveryStreak = 0,
+                    petRunaway = false,
+                    petNote = if (levelUp) "墨灵晋升至 Lv.$nextLevel，灯火愈发明亮！" else "墨灵吃饱了灵感火种，神采奕奕地守在案前。"
+                )
+            }
+        }
+    }
+
+    fun updateStreakAndEmbers(
+        currentStreak: Int,
+        currentEmbers: Int,
+        succeededToday: Boolean
+    ): StreakUpdateSnapshot {
+        return if (succeededToday) {
+            val nextStreak = currentStreak + 1
+            val earnedEmber = if (nextStreak > 0 && nextStreak % 5 == 0) 1 else 0
+            StreakUpdateSnapshot(
+                streakDays = nextStreak,
+                emberCount = currentEmbers + earnedEmber,
+                emberConsumed = false
+            )
+        } else if (currentEmbers > 0) {
+            StreakUpdateSnapshot(
+                streakDays = currentStreak,
+                emberCount = currentEmbers - 1,
+                emberConsumed = true
+            )
+        } else {
+            StreakUpdateSnapshot(
+                streakDays = 0,
+                emberCount = 0,
+                emberConsumed = false
+            )
+        }
+    }
+}
+
+sealed interface EffortGateResult {
+    data object ReadyForAiAssessment : EffortGateResult
+    data class RejectedLocally(val gentleFeedback: String) : EffortGateResult
+}
+
+object SocraticStateEngine {
+
+    private val PERFUNCTORY_TOKENS = setOf(
+        "不会", "不知道", "不懂", "求答案", "直接给答案", "没思路", "idk", "?", "？", "帮我做", "答案"
+    )
+
+    fun canRevealAnswerDirectly(state: SocraticState): Boolean = false
+
+    fun canRequestHint(state: SocraticState): Boolean =
+        state in setOf(SocraticState.LOCKED, SocraticState.HINT_L1, SocraticState.HINT_L2)
+
+    fun nextHintState(current: SocraticState): SocraticState = when (current) {
+        SocraticState.LOCKED, SocraticState.ASSESSING_EFFORT -> SocraticState.HINT_L1
+        SocraticState.HINT_L1 -> SocraticState.HINT_L2
+        SocraticState.HINT_L2 -> SocraticState.HINT_L3
+        else -> current
+    }
+
+    fun preCheckDraftEffort(draftText: String, stuckPoint: String, track: DifficultyTrack): EffortGateResult {
+        val combined = "${draftText.trim()} ${stuckPoint.trim()}".trim()
+        val normalized = combined.lowercase().replace("\\s+".toRegex(), "")
+        if (normalized.isEmpty() || normalized in PERFUNCTORY_TOKENS) {
+            return EffortGateResult.RejectedLocally("「不愤不启」——直接说“不会”无法解锁提示。请至少写下你的初步猜想、尝试拆解的一步，或卡在哪一个具体概念上。")
+        }
+        val minChars = if (track == DifficultyTrack.BASELINE) 8 else 15
+        if (normalized.length < minChars) {
+            return EffortGateResult.RejectedLocally("再多推进一小步（至少 $minChars 字），记录下你试过的错误方向或具体卡点，系统才会开启启发。")
+        }
+        return EffortGateResult.ReadyForAiAssessment
+    }
+
+    fun shouldTripCircuitBreaker(failCountAtLevel: Int, frustrationDetected: Boolean): Boolean =
+        failCountAtLevel >= 3 || frustrationDetected
+
+    fun computeNextReforgeEpochMs(
+        nowEpochMs: Long,
+        usedL3OrCircuitBreaker: Boolean,
+        previousReforgeCount: Int = 0
+    ): Long {
+        if (!usedL3OrCircuitBreaker) return 0L
+        val days = if (previousReforgeCount == 0) 3L else 7L
+        return nowEpochMs + days * 86_400_000L
+    }
+}
+
+enum class CalibrationAction {
+    NONE,
+    MOVE_TO_BENCH_POOL,
+    TRIGGER_DOWNGRADE_DIAGNOSIS,
+    SUGGEST_RATCHET_UP
+}
+
+data class CalibrationDiagnosis(
+    val action: CalibrationAction,
+    val title: String,
+    val message: String,
+    val cutScaleTarget: Int? = null,
+    val shiftedSleepHour: Int? = null,
+    val shiftedSleepMinute: Int? = null
+)
+
+object GoalCalibrationEngine {
+
+    fun checkParallelHabitCap(activeHabitsCount: Int): CalibrationDiagnosis {
+        return if (activeHabitsCount >= 3) {
+            CalibrationDiagnosis(
+                action = CalibrationAction.MOVE_TO_BENCH_POOL,
+                title = "防暴走初筛触发",
+                message = "当前已有 $activeHabitsCount 个并行活跃习惯。为防止第 3 天全面崩盘，建议将新习惯放入「候补池」，先跑稳核心 1–3 个。"
+            )
+        } else {
+            CalibrationDiagnosis(CalibrationAction.NONE, "", "")
+        }
+    }
+
+    fun evaluateHabit(habit: HabitRule): CalibrationDiagnosis {
+        val total = habit.recentFailures + habit.recentSuccesses
+        val completionRate = if (total == 0) 1f else habit.recentSuccesses.toFloat() / total.toFloat()
+
+        // Stage 2: Auto downgrade if >= 3 consecutive/recent failures or 7-day window rate < 40%
+        if ((habit.recentFailures >= 3 || total >= 7) && completionRate < 0.40f) {
+            val reducedValue = (habit.targetValue * 0.4f).toInt().coerceAtLeast(1)
+            val shiftedMinutesTotal = (habit.sleepCutoffHour * 60 + habit.sleepCutoffMinute + 20) % (24 * 60)
+            return CalibrationDiagnosis(
+                action = CalibrationAction.TRIGGER_DOWNGRADE_DIAGNOSIS,
+                title = "目标减压诊断：${habit.title}",
+                message = "近期完成率 ${(completionRate * 100).toInt()}%（低于 40%），系统暂不加码惩罚。建议一键降阶保住火种：砍规模至 $reducedValue ${habit.unit}、微调基线或移入休眠态。",
+                cutScaleTarget = reducedValue,
+                shiftedSleepHour = shiftedMinutesTotal / 60,
+                shiftedSleepMinute = shiftedMinutesTotal % 60
+            )
+        }
+
+        // Stage 3: Ratchet up after 14 days > 85% completion
+        if (total >= 14 && completionRate > 0.85f) {
+            val increasedValue = ((habit.targetValue * 1.2f).toInt()).coerceAtLeast(habit.targetValue + 1)
+            return CalibrationDiagnosis(
+                action = CalibrationAction.SUGGEST_RATCHET_UP,
+                title = "棘轮爬坡建议：${habit.title}",
+                message = "连续 14 天完成率高达 ${(completionRate * 100).toInt()}%！已进入稳态，建议将目标小幅上调约 +20%（至 $increasedValue ${habit.unit}）。",
+                cutScaleTarget = increasedValue
+            )
+        }
+
+        return CalibrationDiagnosis(CalibrationAction.NONE, "", "")
+    }
+}

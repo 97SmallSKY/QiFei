@@ -1,0 +1,419 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+             data.ruleScore is int && data.ruleScore >= 0 && data.ruleScore <= 200 &&
+             data.punishmentThreshold is int && data.punishmentThreshold >= 10 && data.punishmentThreshold <= 100 &&
+             data.themeState is string && data.themeState in ['SCHOLAR_PAPER', 'DAMP_DARK'] &&
+             data.backgroundPolicy is string && data.backgroundPolicy in ['NONE', 'FRONT_CAMERA_SNAP', 'FRONT_CAMERA_LIVE'] &&
+             data.danmakuLevel is string && data.danmakuLevel in ['NONE', 'MOCKERY_LEVEL_1', 'MOCKERY_LEVEL_2'] &&
+             data.mentorStyle is string && data.mentorStyle in ['STRICT_MASTER', 'PEER_COMPANION'] &&
+             data.emberCount is int && data.emberCount >= 0 && data.emberCount <= 1000 &&
+             data.streakDays is int && data.streakDays >= 0 && data.streakDays <= 10000 &&
+             data.totalThinkMinutes is int && data.totalThinkMinutes >= 0 && data.totalThinkMinutes <= 10000000 &&
+             data.totalEpiphanies is int && data.totalEpiphanies >= 0 && data.totalEpiphanies <= 1000000 &&
+             data.petHealth is int && data.petHealth >= 0 && data.petHealth <= 100 &&
+             data.petLevel is int && data.petLevel >= 1 && data.petLevel <= 999 &&
+             data.petLazyStreak is int && data.petLazyStreak >= 0 && data.petLazyStreak <= 1000 &&
+             data.petRecoveryStreak is int && data.petRecoveryStreak >= 0 && data.petRecoveryStreak <= 1000 &&
+             data.petRunaway is bool &&
+             data.petNote is string && data.petNote.size() <= 300 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidHabitRule(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 80 &&
+             data.domain is string && data.domain.size() >= 1 && data.domain.size() <= 40 &&
+             data.moduleType is string && data.moduleType in ['EARLY_SLEEP', 'DELAYED_REVIEW', 'PHYSICAL_DEBT', 'SPENDING_BUDGET', 'DEEP_THINKING'] &&
+             data.status is string && data.status in ['ACTIVE', 'BENCH_POOL', 'DORMANT'] &&
+             data.targetDesc is string && data.targetDesc.size() >= 1 && data.targetDesc.size() <= 120 &&
+             data.targetValue is int && data.targetValue >= 1 && data.targetValue <= 100000 &&
+             data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 20 &&
+             data.penaltyPoints is int && data.penaltyPoints >= 1 && data.penaltyPoints <= 50 &&
+             data.rewardPoints is int && data.rewardPoints >= 1 && data.rewardPoints <= 50 &&
+             data.sleepCutoffHour is int && data.sleepCutoffHour >= 0 && data.sleepCutoffHour <= 23 &&
+             data.sleepCutoffMinute is int && data.sleepCutoffMinute >= 0 && data.sleepCutoffMinute <= 59 &&
+             data.recentFailures is int && data.recentFailures >= 0 && data.recentFailures <= 1000 &&
+             data.recentSuccesses is int && data.recentSuccesses >= 0 && data.recentSuccesses <= 1000 &&
+             data.calibrationStep is int && data.calibrationStep >= 0 && data.calibrationStep <= 20 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidScoreLedgerEntry(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.delta is int && data.delta >= -100 && data.delta <= 100 &&
+             data.scoreBefore is int && data.scoreBefore >= 0 && data.scoreBefore <= 200 &&
+             data.scoreAfter is int && data.scoreAfter >= 0 && data.scoreAfter <= 200 &&
+             data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 200 &&
+             data.evidenceSummary is string && data.evidenceSummary.size() <= 500 &&
+             data.sourceModule is string && data.sourceModule in ['SOCRATIC', 'EARLY_SLEEP', 'DELAYED_REVIEW', 'PHYSICAL_DEBT', 'SPENDING_BUDGET', 'PET_RECOVERY', 'MANUAL_PLEDGE'] &&
+             data.provisional is bool &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidSocraticSession(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.domain is string && data.domain.size() >= 1 && data.domain.size() <= 50 &&
+             data.promptTitle is string && data.promptTitle.size() >= 1 && data.promptTitle.size() <= 200 &&
+             data.track is string && data.track in ['REGULAR', 'BASELINE'] &&
+             data.state is string && data.state in ['LOCKED', 'ASSESSING_EFFORT', 'HINT_L1', 'HINT_L2', 'HINT_L3', 'FEYNMAN_POLISH', 'COMPLETED'] &&
+             data.mentorStyle is string && data.mentorStyle in ['STRICT_MASTER', 'PEER_COMPANION'] &&
+             data.draftText is string && data.draftText.size() <= 4000 &&
+             data.stuckPoint is string && data.stuckPoint.size() <= 1000 &&
+             data.hintL1 is string && data.hintL1.size() <= 1500 &&
+             data.hintL2 is string && data.hintL2.size() <= 1500 &&
+             data.hintL3 is string && data.hintL3.size() <= 1500 &&
+             data.feynmanDraft is string && data.feynmanDraft.size() <= 4000 &&
+             data.feynmanProbe is string && data.feynmanProbe.size() <= 1500 &&
+             data.failCountAtLevel is int && data.failCountAtLevel >= 0 && data.failCountAtLevel <= 50 &&
+             data.circuitBreakerTripped is bool &&
+             data.unripeFruit is bool &&
+             data.nextReforgeEpochMs is int && data.nextReforgeEpochMs >= 0 &&
+             data.durationMinutes is int && data.durationMinutes >= 0 && data.durationMinutes <= 600 &&
+             data.linkedClueId is string && data.linkedClueId.size() <= 128 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCrystallizationCard(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.domain is string && data.domain.size() >= 1 && data.domain.size() <= 50 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             data.originalStuckPoint is string && data.originalStuckPoint.size() >= 1 && data.originalStuckPoint.size() <= 1500 &&
+             data.ahaMoment is string && data.ahaMoment.size() >= 1 && data.ahaMoment.size() <= 1500 &&
+             data.finalArticulation is string && data.finalArticulation.size() >= 1 && data.finalArticulation.size() <= 4000 &&
+             data.tomorrowTeaser is string && data.tomorrowTeaser.size() >= 1 && data.tomorrowTeaser.size() <= 500 &&
+             data.unripeFruit is bool &&
+             data.nextReforgeEpochMs is int && data.nextReforgeEpochMs >= 0 &&
+             data.reforgedCount is int && data.reforgedCount >= 0 && data.reforgedCount <= 50 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidMultimodalClue(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.sourceType is string && data.sourceType in ['TEXT_CLIPBOARD', 'AUDIO_VOICE', 'WEB_URL', 'VIDEO_TIMESTAMP'] &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+             data.rawSource is string && data.rawSource.size() <= 3000 &&
+             data.questionPrompt is string && data.questionPrompt.size() >= 1 && data.questionPrompt.size() <= 1000 &&
+             data.clueL1 is string && data.clueL1.size() <= 1500 &&
+             data.clueL2 is string && data.clueL2.size() <= 1500 &&
+             data.clueL3 is string && data.clueL3.size() <= 1500 &&
+             data.anchorRef is string && data.anchorRef.size() <= 300 &&
+             data.hesitationNotes is string && data.hesitationNotes.size() <= 1500 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidPhysicalDebt(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.exerciseType is string && data.exerciseType in ['SQUATS', 'PUSHUPS', 'PLANK_SECONDS'] &&
+             data.baseAmount is int && data.baseAmount >= 1 && data.baseAmount <= 500 &&
+             data.completedAmount is int && data.completedAmount >= 0 && data.completedAmount <= 1000 &&
+             data.interestPercent is int && data.interestPercent >= 0 && data.interestPercent <= 200 &&
+             data.status is string && data.status in ['PENDING', 'REDEEMED'] &&
+             data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 200 &&
+             data.dueEpochMs is int && data.dueEpochMs >= 0 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidDelayedReviewItem(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.habitId is string && data.habitId.size() <= 128 &&
+             data.topic is string && data.topic.size() >= 1 && data.topic.size() <= 160 &&
+             data.promptQuestion is string && data.promptQuestion.size() >= 1 && data.promptQuestion.size() <= 800 &&
+             data.expectedConcept is string && data.expectedConcept.size() <= 800 &&
+             data.provisionalPoints is int && data.provisionalPoints >= 1 && data.provisionalPoints <= 50 &&
+             data.unlockEpochMs is int && data.unlockEpochMs >= 0 &&
+             data.status is string && data.status in ['WAITING', 'READY', 'PASSED', 'FAILED'] &&
+             data.userResponse is string && data.userResponse.size() <= 1500 &&
+             data.aiFeedback is string && data.aiFeedback.size() <= 1000 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'displayName', 'ruleScore', 'punishmentThreshold', 'themeState',
+                         'backgroundPolicy', 'danmakuLevel', 'mentorStyle', 'emberCount', 'streakDays',
+                         'totalThinkMinutes', 'totalEpiphanies', 'petHealth', 'petLevel', 'petLazyStreak',
+                         'petRecoveryStreak', 'petRunaway', 'petNote', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'displayName', 'ruleScore', 'punishmentThreshold', 'themeState',
+                         'backgroundPolicy', 'danmakuLevel', 'mentorStyle', 'emberCount', 'streakDays',
+                         'totalThinkMinutes', 'totalEpiphanies', 'petHealth', 'petLevel', 'petLazyStreak',
+                         'petRecoveryStreak', 'petRunaway', 'petNote', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidUserProfile(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserProfile(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().totalThinkMinutes >= existing().totalThinkMinutes &&
+                       incoming().totalEpiphanies >= existing().totalEpiphanies &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'displayName', 'ruleScore', 'punishmentThreshold', 'themeState',
+                         'backgroundPolicy', 'danmakuLevel', 'mentorStyle', 'emberCount', 'streakDays',
+                         'totalThinkMinutes', 'totalEpiphanies', 'petHealth', 'petLevel', 'petLazyStreak',
+                         'petRecoveryStreak', 'petRunaway', 'petNote', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /habits/{habitId} {
+        allow get: if isOwner(userId) && isValidId(habitId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(habitId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'title', 'domain', 'moduleType', 'status', 'targetDesc', 'targetValue',
+                           'unit', 'penaltyPoints', 'rewardPoints', 'sleepCutoffHour', 'sleepCutoffMinute',
+                           'recentFailures', 'recentSuccesses', 'calibrationStep', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'title', 'domain', 'moduleType', 'status', 'targetDesc', 'targetValue',
+                           'unit', 'penaltyPoints', 'rewardPoints', 'sleepCutoffHour', 'sleepCutoffMinute',
+                           'recentFailures', 'recentSuccesses', 'calibrationStep', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidHabitRule(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(habitId) &&
+                         isValidHabitRule(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'title', 'domain', 'status', 'targetDesc', 'targetValue', 'unit',
+                           'penaltyPoints', 'rewardPoints', 'sleepCutoffHour', 'sleepCutoffMinute',
+                           'recentFailures', 'recentSuccesses', 'calibrationStep', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(habitId);
+      }
+
+      match /scoreLedger/{entryId} {
+        allow get: if isOwner(userId) && isValidId(entryId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(entryId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'delta', 'scoreBefore', 'scoreAfter', 'reason', 'evidenceSummary',
+                           'sourceModule', 'provisional', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'delta', 'scoreBefore', 'scoreAfter', 'reason', 'evidenceSummary',
+                           'sourceModule', 'provisional', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidScoreLedgerEntry(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(entryId) &&
+                         isValidScoreLedgerEntry(incoming(), userId) &&
+                         existing().provisional == true &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'provisional', 'evidenceSummary', 'updatedAt'
+                         ]);
+
+        allow delete: if false;
+      }
+
+      match /sessions/{sessionId} {
+        allow get: if isOwner(userId) && isValidId(sessionId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(sessionId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'domain', 'promptTitle', 'track', 'state', 'mentorStyle',
+                           'draftText', 'stuckPoint', 'hintL1', 'hintL2', 'hintL3', 'feynmanDraft',
+                           'feynmanProbe', 'failCountAtLevel', 'circuitBreakerTripped', 'unripeFruit',
+                           'nextReforgeEpochMs', 'durationMinutes', 'linkedClueId', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'domain', 'promptTitle', 'track', 'state', 'mentorStyle',
+                           'draftText', 'stuckPoint', 'hintL1', 'hintL2', 'hintL3', 'feynmanDraft',
+                           'feynmanProbe', 'failCountAtLevel', 'circuitBreakerTripped', 'unripeFruit',
+                           'nextReforgeEpochMs', 'durationMinutes', 'linkedClueId', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidSocraticSession(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(sessionId) &&
+                         isValidSocraticSession(incoming(), userId) &&
+                         existing().state != 'COMPLETED' &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'track', 'state', 'mentorStyle', 'draftText', 'stuckPoint',
+                           'hintL1', 'hintL2', 'hintL3', 'feynmanDraft', 'feynmanProbe',
+                           'failCountAtLevel', 'circuitBreakerTripped', 'unripeFruit',
+                           'nextReforgeEpochMs', 'durationMinutes', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(sessionId);
+      }
+
+      match /cards/{cardId} {
+        allow get: if isOwner(userId) && isValidId(cardId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(cardId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'domain', 'title', 'originalStuckPoint', 'ahaMoment', 'finalArticulation',
+                           'tomorrowTeaser', 'unripeFruit', 'nextReforgeEpochMs', 'reforgedCount', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'domain', 'title', 'originalStuckPoint', 'ahaMoment', 'finalArticulation',
+                           'tomorrowTeaser', 'unripeFruit', 'nextReforgeEpochMs', 'reforgedCount', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidCrystallizationCard(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(cardId) &&
+                         isValidCrystallizationCard(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'finalArticulation', 'unripeFruit', 'nextReforgeEpochMs', 'reforgedCount', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(cardId);
+      }
+
+      match /clues/{clueId} {
+        allow get: if isOwner(userId) && isValidId(clueId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(clueId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'sourceType', 'title', 'rawSource', 'questionPrompt', 'clueL1',
+                           'clueL2', 'clueL3', 'anchorRef', 'hesitationNotes', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'sourceType', 'title', 'rawSource', 'questionPrompt', 'clueL1',
+                           'clueL2', 'clueL3', 'anchorRef', 'hesitationNotes', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidMultimodalClue(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(clueId) &&
+                         isValidMultimodalClue(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'title', 'questionPrompt', 'clueL1', 'clueL2', 'clueL3', 'anchorRef', 'hesitationNotes', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(clueId);
+      }
+
+      match /debts/{debtId} {
+        allow get: if isOwner(userId) && isValidId(debtId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(debtId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'exerciseType', 'baseAmount', 'completedAmount', 'interestPercent',
+                           'status', 'reason', 'dueEpochMs', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'exerciseType', 'baseAmount', 'completedAmount', 'interestPercent',
+                           'status', 'reason', 'dueEpochMs', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidPhysicalDebt(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(debtId) &&
+                         isValidPhysicalDebt(incoming(), userId) &&
+                         existing().status != 'REDEEMED' &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'completedAmount', 'interestPercent', 'status', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(debtId);
+      }
+
+      match /reviews/{reviewId} {
+        allow get: if isOwner(userId) && isValidId(reviewId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(reviewId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'habitId', 'topic', 'promptQuestion', 'expectedConcept', 'provisionalPoints',
+                           'unlockEpochMs', 'status', 'userResponse', 'aiFeedback', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'habitId', 'topic', 'promptQuestion', 'expectedConcept', 'provisionalPoints',
+                           'unlockEpochMs', 'status', 'userResponse', 'aiFeedback', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidDelayedReviewItem(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(reviewId) &&
+                         isValidDelayedReviewItem(incoming(), userId) &&
+                         existing().status != 'PASSED' &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'status', 'userResponse', 'aiFeedback', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(reviewId);
+      }
+    }
+  }
+}

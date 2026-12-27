@@ -1,0 +1,959 @@
+package com.example.viewmodel
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import android.util.Log
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.data.DampAmbientAudioPlayer
+import com.example.data.EarlySleepAuditReport
+import com.example.data.EarlySleepBacktrackVerifier
+import com.example.data.LocalGuestQiFeiRepository
+import com.example.data.LocalPrivacySandbox
+import com.example.data.QiFeiDataSource
+import com.example.data.QiFeiRepository
+import com.example.data.ReceiptAuditResult
+import com.example.data.SocraticAiService
+import com.example.data.WebPageExtractor
+import com.example.data.decodeScaledBitmapFromUri
+import com.example.domain.BackgroundPolicy
+import com.example.domain.CalibrationAction
+import com.example.domain.CalibrationDiagnosis
+import com.example.domain.CrystallizationCard
+import com.example.domain.DebtStatus
+import com.example.domain.DelayedReviewItem
+import com.example.domain.DifficultyTrack
+import com.example.domain.EffortGateResult
+import com.example.domain.ExerciseType
+import com.example.domain.GoalCalibrationEngine
+import com.example.domain.HabitModuleType
+import com.example.domain.HabitRule
+import com.example.domain.HabitStatus
+import com.example.domain.LedgerSourceModule
+import com.example.domain.MentorStyle
+import com.example.domain.MultimodalClue
+import com.example.domain.MultimodalSourceType
+import com.example.domain.PhysicalDebt
+import com.example.domain.ReviewStatus
+import com.example.domain.ScoreLedgerEntry
+import com.example.domain.SocraticSession
+import com.example.domain.SocraticState
+import com.example.domain.SocraticStateEngine
+import com.example.domain.ThemeState
+import com.example.domain.UserProfile
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+private const val TAG = "QiFeiViewModel"
+
+sealed interface DataState<out T> {
+    data object Loading : DataState<Nothing>
+    data class Success<T>(val data: T) : DataState<T>
+    data class Error(val message: String) : DataState<Nothing>
+}
+
+data class TransientUiFeedback(
+    val aiBusy: Boolean = false,
+    val busyMessage: String = "",
+    val bannerMessage: String? = null,
+    val errorMessage: String? = null,
+    val circuitBreakerDialog: String? = null,
+    val calibrationDialog: Pair<HabitRule, CalibrationDiagnosis>? = null,
+    val lastSleepAudit: EarlySleepAuditReport? = null,
+    val lastReceiptAudit: ReceiptAuditResult? = null,
+    val snapVersion: Int = 0
+)
+
+class QiFeiViewModel(
+    private val appContext: Context,
+    private val displayName: String?,
+    private val repository: QiFeiDataSource = QiFeiRepository(appContext),
+    private val aiService: SocraticAiService = SocraticAiService(),
+    val privacySandbox: LocalPrivacySandbox = LocalPrivacySandbox(appContext)
+) : ViewModel() {
+
+    private val audioPlayer = DampAmbientAudioPlayer()
+
+    private val _feedback = MutableStateFlow(TransientUiFeedback())
+    val feedback: StateFlow<TransientUiFeedback> = _feedback.asStateFlow()
+
+    val dripSoundMuted: StateFlow<Boolean> = privacySandbox.observeDripMuted()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), false)
+
+    val profileState: StateFlow<DataState<UserProfile?>> =
+        repository.observeProfile().asUiState("加载书院档案失败")
+
+    val habitsState: StateFlow<DataState<List<HabitRule>>> =
+        repository.observeHabits().asUiState("加载习惯契约失败")
+
+    val ledgerState: StateFlow<DataState<List<ScoreLedgerEntry>>> =
+        repository.observeLedger().asUiState("加载规则分账本失败")
+
+    val sessionsState: StateFlow<DataState<List<SocraticSession>>> =
+        repository.observeSessions().asUiState("加载闭关记录失败")
+
+    val cardsState: StateFlow<DataState<List<CrystallizationCard>>> =
+        repository.observeCards().asUiState("加载认知结晶卡失败")
+
+    val cluesState: StateFlow<DataState<List<MultimodalClue>>> =
+        repository.observeClues().asUiState("加载多模态线索库失败")
+
+    val debtsState: StateFlow<DataState<List<PhysicalDebt>>> =
+        repository.observeDebts().asUiState("加载体能债务失败")
+
+    val reviewsState: StateFlow<DataState<List<DelayedReviewItem>>> =
+        repository.observeReviews().asUiState("加载延迟复查队列失败")
+
+    init {
+        viewModelScope.launch {
+            if (repository is QiFeiRepository) {
+                val localGuest = LocalGuestQiFeiRepository(appContext)
+                val snapshot = localGuest.loadSnapshotForMigration()
+                if (snapshot.hasMeaningfulProgress()) {
+                    repository.importGuestSnapshot(snapshot, displayName)
+                        .onSuccess { count ->
+                            localGuest.clearLocalGuestFile()
+                            if (count > 0) {
+                                postBanner("已将本地游客模式的 $count 条书院记录自动同步至 Google 云端！")
+                            }
+                        }
+                        .onFailure { e ->
+                            Log.w(TAG, "Guest migration skipped: ${e.message}")
+                        }
+                }
+            }
+            val res = repository.ensureUserProfileInitialized(displayName)
+            res.onFailure { e ->
+                postError(e.localizedMessage ?: "初始化书院档案失败")
+            }
+        }
+        viewModelScope.launch {
+            profileState.collect { state ->
+                val profile = (state as? DataState.Success)?.data ?: return@collect
+                val isDamp = profile.resolvedThemeState() == ThemeState.DAMP_DARK
+                if (!isDamp && privacySandbox.hasSnap()) {
+                    privacySandbox.destroyLocalSnap()
+                    _feedback.update { it.copy(snapVersion = it.snapVersion + 1) }
+                }
+                syncAmbientAudio(isDamp, dripSoundMuted.value)
+            }
+        }
+        viewModelScope.launch {
+            dripSoundMuted.collect { muted ->
+                val profile = (profileState.value as? DataState.Success)?.data
+                syncAmbientAudio(profile?.resolvedThemeState() == ThemeState.DAMP_DARK, muted)
+            }
+        }
+    }
+
+    private fun syncAmbientAudio(isDamp: Boolean, muted: Boolean) {
+        if (isDamp && !muted) {
+            audioPlayer.start(viewModelScope)
+        } else {
+            audioPlayer.stop()
+        }
+    }
+
+    override fun onCleared() {
+        audioPlayer.stop()
+        super.onCleared()
+    }
+
+    private fun <T> Flow<T>.asUiState(fallbackMsg: String): StateFlow<DataState<T>> =
+        this.map<T, DataState<T>> { DataState.Success(it) }
+            .catch { error ->
+                val firestoreError = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreError == null && error is CancellationException) throw error
+                val rootError = firestoreError ?: error
+                emit(DataState.Error(rootError.message ?: fallbackMsg))
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5000L),
+                initialValue = DataState.Loading
+            )
+
+    private fun currentProfileOrNull(): UserProfile? =
+        (profileState.value as? DataState.Success)?.data
+
+    fun clearMessages() {
+        _feedback.update { it.copy(bannerMessage = null, errorMessage = null) }
+    }
+
+    fun dismissCircuitBreaker() {
+        _feedback.update { it.copy(circuitBreakerDialog = null) }
+    }
+
+    fun dismissCalibrationDialog() {
+        _feedback.update { it.copy(calibrationDialog = null) }
+    }
+
+    private fun postBanner(msg: String) {
+        _feedback.update { it.copy(bannerMessage = msg, errorMessage = null) }
+    }
+
+    private fun postError(msg: String) {
+        _feedback.update { it.copy(errorMessage = msg, bannerMessage = null) }
+    }
+
+    fun toggleDripSoundMuted() {
+        viewModelScope.launch {
+            privacySandbox.setDripMuted(!dripSoundMuted.value)
+        }
+    }
+
+    fun onLocalSelfieCaptured(bitmap: Bitmap) {
+        viewModelScope.launch {
+            runCatching {
+                privacySandbox.saveSnapBitmap(bitmap)
+                _feedback.update { it.copy(snapVersion = it.snapVersion + 1) }
+                postBanner("已将阴暗态背景定格于本地私密沙盒（永不上传，达标即毁）")
+            }.onFailure { e ->
+                postError("本地定格保存失败：${e.localizedMessage}")
+            }
+        }
+    }
+
+    fun toggleBackgroundPolicy() {
+        val profile = currentProfileOrNull() ?: return
+        val next = if (profile.resolvedBackgroundPolicy() == BackgroundPolicy.FRONT_CAMERA_LIVE) {
+            BackgroundPolicy.FRONT_CAMERA_SNAP
+        } else {
+            BackgroundPolicy.FRONT_CAMERA_LIVE
+        }
+        viewModelScope.launch {
+            repository.updateDampBackgroundMode(next)
+                .onSuccess {
+                    postBanner(
+                        if (next == BackgroundPolicy.FRONT_CAMERA_LIVE) "已切换为低帧前置动态滤镜模式"
+                        else "已切换为前置定格抓拍模式"
+                    )
+                }
+                .onFailure { postError(it.localizedMessage ?: "切换背景策略失败") }
+        }
+    }
+
+    fun toggleMentorStyle() {
+        val profile = currentProfileOrNull() ?: return
+        val next = if (profile.resolvedMentorStyle() == MentorStyle.STRICT_MASTER) {
+            MentorStyle.PEER_COMPANION
+        } else {
+            MentorStyle.STRICT_MASTER
+        }
+        viewModelScope.launch {
+            repository.updateMentorStyle(next)
+                .onSuccess {
+                    postBanner(
+                        if (next == MentorStyle.STRICT_MASTER) "已切换至【严师模式】：严查逻辑漏洞"
+                        else "已切换至【同窗模式】：温和共情启发"
+                    )
+                }
+                .onFailure { postError(it.localizedMessage ?: "切换启发风格失败") }
+        }
+    }
+
+    // ==================== 1. SOCRATIC HARD STATE MACHINE ====================
+
+    fun startSocraticSession(
+        domain: String,
+        promptTitle: String,
+        track: DifficultyTrack,
+        linkedClueId: String = ""
+    ) {
+        if (promptTitle.isBlank()) {
+            postError("请先立定今日挑战题目")
+            return
+        }
+        val profile = currentProfileOrNull()
+        val session = SocraticSession(
+            domain = domain.ifBlank { "深度思考" },
+            promptTitle = promptTitle.trim(),
+            track = track.name,
+            state = SocraticState.LOCKED.name,
+            mentorStyle = (profile?.resolvedMentorStyle() ?: MentorStyle.STRICT_MASTER).name,
+            linkedClueId = linkedClueId
+        )
+        viewModelScope.launch {
+            repository.createSession(session)
+                .onSuccess { postBanner("已进入闭关态（LOCKED）：请先在草稿板独立推演") }
+                .onFailure { postError(it.localizedMessage ?: "创建闭关失败") }
+        }
+    }
+
+    fun saveSessionDraft(session: SocraticSession, draftText: String, stuckPoint: String) {
+        if (session.id.isBlank() || session.resolvedState() == SocraticState.COMPLETED) return
+        viewModelScope.launch {
+            repository.updateSession(
+                session.id,
+                mapOf(
+                    "draftText" to draftText.take(4000),
+                    "stuckPoint" to stuckPoint.take(1000)
+                )
+            )
+        }
+    }
+
+    fun requestNextSocraticHint(
+        session: SocraticSession,
+        draftText: String,
+        stuckPoint: String,
+        linkedClue: MultimodalClue?,
+        overdraftPlankCompleted: Boolean = false
+    ) {
+        val currentState = session.resolvedState()
+        if (!SocraticStateEngine.canRequestHint(currentState)) {
+            postBanner("当前状态已解锁全部提示，请整理思路进入「助发打磨」")
+            return
+        }
+        val preCheck = SocraticStateEngine.preCheckDraftEffort(draftText, stuckPoint, session.resolvedTrack())
+        if (preCheck is EffortGateResult.RejectedLocally) {
+            postError(preCheck.gentleFeedback)
+            return
+        }
+
+        val targetHintLevel = SocraticStateEngine.nextHintState(currentState)
+        val profile = currentProfileOrNull()
+        val mentorStyle = profile?.resolvedMentorStyle() ?: session.resolvedMentorStyle()
+
+        viewModelScope.launch {
+            _feedback.update { it.copy(aiBusy = true, busyMessage = "正在评估思考诚意并构造 ${targetHintLevel.name} 最小启发…") }
+            try {
+                val res = aiService.assessEffortAndGenerateHint(
+                    promptTitle = session.promptTitle,
+                    domain = session.domain,
+                    draftText = draftText,
+                    stuckPoint = stuckPoint,
+                    targetHintLevel = targetHintLevel,
+                    mentorStyle = mentorStyle,
+                    linkedClue = linkedClue
+                )
+                if (!res.sincere) {
+                    val nextFails = session.failCountAtLevel + 1
+                    val tripBreaker = SocraticStateEngine.shouldTripCircuitBreaker(nextFails, res.frustrationDetected)
+                    repository.updateSession(
+                        session.id,
+                        mapOf(
+                            "draftText" to draftText.take(4000),
+                            "stuckPoint" to stuckPoint.take(1000),
+                            "failCountAtLevel" to nextFails,
+                            "circuitBreakerTripped" to tripBreaker
+                        )
+                    )
+                    if (tripBreaker) {
+                        _feedback.update {
+                            it.copy(
+                                circuitBreakerDialog = "检测到同阶反复受挫或情绪焦躁（${res.feedback}）。建议深呼吸暂歇 3 分钟，或点击「平滑降级为保底轨」先保住火种。"
+                            )
+                        }
+                    } else {
+                        postError("诚意度未通过：${res.feedback}")
+                    }
+                } else {
+                    val hintField = when (targetHintLevel) {
+                        SocraticState.HINT_L1 -> "hintL1"
+                        SocraticState.HINT_L2 -> "hintL2"
+                        else -> "hintL3"
+                    }
+                    val isL3 = targetHintLevel == SocraticState.HINT_L3
+                    val updates = mutableMapOf<String, Any>(
+                        "draftText" to draftText.take(4000),
+                        "stuckPoint" to stuckPoint.take(1000),
+                        "state" to targetHintLevel.name,
+                        hintField to res.hintText.take(1500),
+                        "failCountAtLevel" to 0
+                    )
+                    if (isL3) {
+                        updates["unripeFruit"] = true
+                        updates["nextReforgeEpochMs"] = SocraticStateEngine.computeNextReforgeEpochMs(
+                            nowEpochMs = System.currentTimeMillis(),
+                            usedL3OrCircuitBreaker = true
+                        )
+                    }
+                    repository.updateSession(session.id, updates)
+                        .onSuccess {
+                            val extraNote = if (isL3) {
+                                if (overdraftPlankCompleted) "（已完成平板支撑透支密钥，已标记为未熟之果 3 日后变式重炼）"
+                                else "（已标记为「未熟之果」，将在 3 天后变式重炼）"
+                            } else ""
+                            postBanner("已解锁 ${targetHintLevel.name}！${res.feedback}$extraNote")
+                        }
+                        .onFailure { postError(it.localizedMessage ?: "保存启发状态失败") }
+
+                    if (res.frustrationDetected) {
+                        _feedback.update {
+                            it.copy(circuitBreakerDialog = "感受到你有些焦躁了，先喝口水放松 2 分钟，需要的话可以平滑降级到保底轨。")
+                        }
+                    }
+                }
+            } catch (e: TimeoutCancellationException) {
+                Log.e(TAG, "AI effort assessment timed out", e)
+                postError("启发引擎响应超时，请稍后重试。")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "AI effort assessment failed", e)
+                postError(e.localizedMessage ?: "启发评估失败，请检查网络连接。")
+            } finally {
+                _feedback.update { it.copy(aiBusy = false, busyMessage = "") }
+            }
+        }
+    }
+
+    fun downgradeSessionToBaseline(session: SocraticSession) {
+        viewModelScope.launch {
+            repository.updateSession(
+                session.id,
+                mapOf(
+                    "track" to DifficultyTrack.BASELINE.name,
+                    "circuitBreakerTripped" to true,
+                    "unripeFruit" to true,
+                    "nextReforgeEpochMs" to SocraticStateEngine.computeNextReforgeEpochMs(System.currentTimeMillis(), true),
+                    "failCountAtLevel" to 0
+                )
+            ).onSuccess {
+                dismissCircuitBreaker()
+                postBanner("已平滑降级为「保底轨」（3–5 分钟微思考），稳住心态继续！")
+            }.onFailure { postError(it.localizedMessage ?: "降级失败") }
+        }
+    }
+
+    fun enterFeynmanPolish(session: SocraticSession, draftText: String, stuckPoint: String) {
+        if (draftText.trim().length < 8) {
+            postError("进入助发区前，请先在草稿板留下你的推演痕迹。")
+            return
+        }
+        viewModelScope.launch {
+            repository.updateSession(
+                session.id,
+                mapOf(
+                    "draftText" to draftText.take(4000),
+                    "stuckPoint" to stuckPoint.take(1000),
+                    "state" to SocraticState.FEYNMAN_POLISH.name
+                )
+            ).onSuccess {
+                postBanner("已进入「破悱而发 · 助发区」，请用自己的话（文字或录音）复述收获。")
+            }.onFailure { postError(it.localizedMessage ?: "切换助发区失败") }
+        }
+    }
+
+    fun submitFeynmanArticulation(
+        session: SocraticSession,
+        feynmanText: String,
+        audioBytes: ByteArray? = null
+    ) {
+        if (feynmanText.trim().length < 10 && audioBytes == null) {
+            postError("请至少输入 10 字费曼复述，或录制一段口述思考。")
+            return
+        }
+        val profile = currentProfileOrNull() ?: return
+        viewModelScope.launch {
+            _feedback.update { it.copy(aiBusy = true, busyMessage = "正在捕捉表述中的含糊与跳跃并打磨结晶…") }
+            try {
+                val res = aiService.evaluateFeynmanArticulation(
+                    promptTitle = session.promptTitle,
+                    originalStuckPoint = session.stuckPoint.ifBlank { session.draftText.take(200) },
+                    feynmanDraft = feynmanText.ifBlank { "（已提交语音口述复述）" },
+                    mentorStyle = profile.resolvedMentorStyle(),
+                    audioBytes = audioBytes
+                )
+                if (!res.clearEnough) {
+                    repository.updateSession(
+                        session.id,
+                        mapOf(
+                            "feynmanDraft" to feynmanText.take(4000),
+                            "feynmanProbe" to res.probeQuestion.take(1500)
+                        )
+                    )
+                    postBanner("AI 捕捉到一处含糊点，请补充回应后即可凝结结晶卡！")
+                } else {
+                    val thinkMins = if (session.resolvedTrack() == DifficultyTrack.REGULAR) 15 else 5
+                    val card = CrystallizationCard(
+                        domain = session.domain,
+                        title = session.promptTitle,
+                        originalStuckPoint = session.stuckPoint.ifBlank { session.draftText.take(220) }.ifBlank { "初始盲区" },
+                        ahaMoment = res.ahaMoment.ifBlank { "厘清关键逻辑链条" },
+                        finalArticulation = res.polishedArticulation.ifBlank { feynmanText },
+                        tomorrowTeaser = res.tomorrowTeaser.ifBlank { "明天试着用反例检验这个结论的边界条件。" },
+                        unripeFruit = session.unripeFruit,
+                        nextReforgeEpochMs = session.nextReforgeEpochMs
+                    )
+                    repository.updateSession(
+                        session.id,
+                        mapOf(
+                            "state" to SocraticState.COMPLETED.name,
+                            "feynmanDraft" to feynmanText.take(4000),
+                            "feynmanProbe" to res.probeQuestion.take(1500),
+                            "durationMinutes" to thinkMins
+                        )
+                    )
+                    repository.createCard(card)
+                    val scoreRes = repository.applyRuleScoreChange(
+                        currentProfile = profile,
+                        delta = 5,
+                        reason = "完成「启悱」闭关结晶：${session.promptTitle.take(40)}",
+                        evidenceSummary = "费曼复述通过，累计专注 +${thinkMins} 分钟",
+                        sourceModule = LedgerSourceModule.SOCRATIC,
+                        addedThinkMinutes = thinkMins,
+                        addedEpiphanies = 1,
+                        updateStreak = true,
+                        succeededStreak = true
+                    )
+                    scoreRes.onSuccess { shouldDestroySnap ->
+                        if (shouldDestroySnap) {
+                            privacySandbox.destroyLocalSnap()
+                            _feedback.update { it.copy(snapVersion = it.snapVersion + 1) }
+                            postBanner("规则分重回安全线！霉斑已驱散，本地抓拍已物理销毁！")
+                        } else {
+                            postBanner("结晶蓄火成功！规则分 +5，已生成个人认知结晶卡与明日引子。")
+                        }
+                    }
+                }
+            } catch (e: TimeoutCancellationException) {
+                postError("费曼打磨超时，请重试。")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Feynman polish failed", e)
+                postError(e.localizedMessage ?: "费曼打磨失败")
+            } finally {
+                _feedback.update { it.copy(aiBusy = false, busyMessage = "") }
+            }
+        }
+    }
+
+    // ==================== 2. MULTIMODAL INGESTION PIPELINE ====================
+
+    fun ingestMultimodal(
+        sourceType: MultimodalSourceType,
+        rawInput: String,
+        anchorHint: String,
+        audioBytes: ByteArray? = null
+    ) {
+        if (rawInput.isBlank() && audioBytes == null) {
+            postError("请粘贴文字、链接或先录制语音素材")
+            return
+        }
+        viewModelScope.launch {
+            _feedback.update { it.copy(aiBusy = true, busyMessage = "正在转化为「提问素材」与三阶锁定线索（严禁吐出摘要）…") }
+            try {
+                val preparedText = if (sourceType == MultimodalSourceType.WEB_URL) {
+                    WebPageExtractor.fetchCleanedText(rawInput)
+                } else {
+                    rawInput
+                }
+                val result = aiService.ingestMultimodalSource(
+                    sourceType = sourceType,
+                    rawTextOrUrlContent = preparedText,
+                    anchorHint = anchorHint,
+                    audioBytes = audioBytes
+                )
+                val clue = MultimodalClue(
+                    sourceType = sourceType.name,
+                    title = result.title,
+                    rawSource = rawInput.take(2800),
+                    questionPrompt = result.questionPrompt,
+                    clueL1 = result.clueL1,
+                    clueL2 = result.clueL2,
+                    clueL3 = result.clueL3,
+                    anchorRef = result.anchorRef,
+                    hesitationNotes = result.hesitationNotes
+                )
+                repository.createClue(clue)
+                    .onSuccess { postBanner("已摄入私有线索库（闭关期锁定），点击即可发起闭关挑战！") }
+                    .onFailure { postError(it.localizedMessage ?: "保存线索失败") }
+            } catch (e: TimeoutCancellationException) {
+                postError("多模态转化超时，请缩短片段重试。")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Multimodal ingestion failed", e)
+                postError(e.localizedMessage ?: "多模态摄入失败")
+            } finally {
+                _feedback.update { it.copy(aiBusy = false, busyMessage = "") }
+            }
+        }
+    }
+
+    fun deleteClue(clueId: String) {
+        viewModelScope.launch {
+            repository.deleteClue(clueId)
+                .onFailure { postError(it.localizedMessage ?: "删除线索失败") }
+        }
+    }
+
+    // ==================== 3. LAYER 1 RULES, VERIFIERS & CALIBRATION ====================
+
+    fun createHabitRule(
+        title: String,
+        domain: String,
+        moduleType: HabitModuleType,
+        targetDesc: String,
+        targetValue: Int,
+        unit: String,
+        penaltyPoints: Int,
+        sleepCutoffHour: Int,
+        sleepCutoffMinute: Int,
+        forceBenchPool: Boolean = false
+    ) {
+        val currentHabits = (habitsState.value as? DataState.Success)?.data.orEmpty()
+        val activeCount = currentHabits.count { it.resolvedStatus() == HabitStatus.ACTIVE }
+        val status = if (forceBenchPool || activeCount >= 3) HabitStatus.BENCH_POOL else HabitStatus.ACTIVE
+
+        val rule = HabitRule(
+            title = title.trim(),
+            domain = domain.ifBlank { "自律契约" },
+            moduleType = moduleType.name,
+            status = status.name,
+            targetDesc = targetDesc.ifBlank { "每日守约 $targetValue $unit" },
+            targetValue = targetValue.coerceAtLeast(1),
+            unit = unit.ifBlank { "次" },
+            penaltyPoints = penaltyPoints.coerceIn(1, 30),
+            rewardPoints = penaltyPoints.coerceIn(1, 30),
+            sleepCutoffHour = sleepCutoffHour.coerceIn(0, 23),
+            sleepCutoffMinute = sleepCutoffMinute.coerceIn(0, 59)
+        )
+        viewModelScope.launch {
+            repository.createHabit(rule)
+                .onSuccess {
+                    if (status == HabitStatus.BENCH_POOL) {
+                        postBanner("防暴走初筛生效：已有 $activeCount 个活跃习惯，新契约已放入「候补池」！")
+                    } else {
+                        postBanner("已签下新契约：${rule.title}")
+                    }
+                }
+                .onFailure { postError(it.localizedMessage ?: "创建契约失败") }
+        }
+    }
+
+    fun runEarlySleepBacktrack(habit: HabitRule) {
+        val profile = currentProfileOrNull() ?: return
+        val report = EarlySleepBacktrackVerifier.auditLastNightSleep(
+            context = appContext,
+            cutoffHour = habit.sleepCutoffHour,
+            cutoffMinute = habit.sleepCutoffMinute,
+            maxAllowedMinutes = habit.targetValue.coerceIn(1, 30)
+        )
+        _feedback.update { it.copy(lastSleepAudit = report) }
+        if (!report.permissionGranted) {
+            postError(report.summary)
+            return
+        }
+        viewModelScope.launch {
+            val delta = if (report.violated) -habit.penaltyPoints else habit.rewardPoints
+            val nextFailures = if (report.violated) habit.recentFailures + 1 else habit.recentFailures
+            val nextSuccesses = if (report.violated) habit.recentSuccesses else habit.recentSuccesses + 1
+            repository.updateHabit(
+                habit.id,
+                mapOf(
+                    "recentFailures" to nextFailures,
+                    "recentSuccesses" to nextSuccesses
+                )
+            )
+            val res = repository.applyRuleScoreChange(
+                currentProfile = profile,
+                delta = delta,
+                reason = if (report.violated) "早睡回溯违约：${habit.title}" else "早睡回溯守约：${habit.title}",
+                evidenceSummary = report.summary,
+                sourceModule = LedgerSourceModule.EARLY_SLEEP,
+                updateStreak = true,
+                succeededStreak = !report.violated,
+                spawnPhysicalDebtOnViolation = report.violated
+            )
+            res.onSuccess { destroyed ->
+                if (destroyed) {
+                    privacySandbox.destroyLocalSnap()
+                    _feedback.update { it.copy(snapVersion = it.snapVersion + 1) }
+                }
+                postBanner(report.summary)
+                checkHabitCalibration(habit.copy(recentFailures = nextFailures, recentSuccesses = nextSuccesses))
+            }.onFailure { postError(it.localizedMessage ?: "结算早睡记录失败") }
+        }
+    }
+
+    fun recordHonestSlip(habit: HabitRule) {
+        val profile = currentProfileOrNull() ?: return
+        viewModelScope.launch {
+            val nextFailures = habit.recentFailures + 1
+            repository.updateHabit(habit.id, mapOf("recentFailures" to nextFailures))
+            repository.applyRuleScoreChange(
+                currentProfile = profile,
+                delta = -habit.penaltyPoints,
+                reason = "契约违约自报：${habit.title}",
+                evidenceSummary = "主动诚实记录违约，扣除 ${habit.penaltyPoints} 分并生成 20 个深蹲赎罪债。",
+                sourceModule = LedgerSourceModule.MANUAL_PLEDGE,
+                updateStreak = true,
+                succeededStreak = false,
+                spawnPhysicalDebtOnViolation = true
+            ).onSuccess {
+                postBanner("已记账 -${habit.penaltyPoints} 分（含 48 小时体能赎罪窗口）")
+                checkHabitCalibration(habit.copy(recentFailures = nextFailures))
+            }.onFailure { postError(it.localizedMessage ?: "记账失败") }
+        }
+    }
+
+    private fun checkHabitCalibration(updatedHabit: HabitRule) {
+        val diagnosis = GoalCalibrationEngine.evaluateHabit(updatedHabit)
+        if (diagnosis.action != CalibrationAction.NONE) {
+            _feedback.update { it.copy(calibrationDialog = updatedHabit to diagnosis) }
+        }
+    }
+
+    fun applyCalibrationCutScale(habit: HabitRule, newValue: Int) {
+        viewModelScope.launch {
+            repository.updateHabit(
+                habit.id,
+                mapOf(
+                    "targetValue" to newValue.coerceAtLeast(1),
+                    "targetDesc" to "已动态校准为每日 $newValue ${habit.unit}",
+                    "recentFailures" to 0,
+                    "recentSuccesses" to 0,
+                    "calibrationStep" to (habit.calibrationStep + 1).coerceAtMost(20)
+                )
+            ).onSuccess {
+                dismissCalibrationDialog()
+                postBanner("已采纳减压校准：目标调整为 $newValue ${habit.unit}")
+            }
+        }
+    }
+
+    fun applyCalibrationShiftBaseline(habit: HabitRule, newHour: Int, newMinute: Int) {
+        viewModelScope.launch {
+            repository.updateHabit(
+                habit.id,
+                mapOf(
+                    "sleepCutoffHour" to newHour,
+                    "sleepCutoffMinute" to newMinute,
+                    "targetDesc" to "基线已平滑微调至 %02d:%02d".format(newHour, newMinute),
+                    "recentFailures" to 0,
+                    "calibrationStep" to (habit.calibrationStep + 1).coerceAtMost(20)
+                )
+            ).onSuccess {
+                dismissCalibrationDialog()
+                postBanner("已挪动基线至 %02d:%02d，循序渐进！".format(newHour, newMinute))
+            }
+        }
+    }
+
+    fun setHabitStatus(habit: HabitRule, status: HabitStatus) {
+        viewModelScope.launch {
+            repository.updateHabit(habit.id, mapOf("status" to status.name))
+                .onSuccess {
+                    dismissCalibrationDialog()
+                    postBanner("契约「${habit.title}」状态已更新为 ${status.name}")
+                }
+        }
+    }
+
+    fun auditSpendingReceiptUri(uri: Uri, budgetYuan: Int, isPenaltyTransferCheck: Boolean) {
+        val profile = currentProfileOrNull() ?: return
+        viewModelScope.launch {
+            _feedback.update { it.copy(aiBusy = true, busyMessage = "正在通过多模态视觉核验账单/转账回执…") }
+            try {
+                val bitmap = decodeScaledBitmapFromUri(appContext, uri)
+                    ?: throw IllegalArgumentException("无法读取所选图片，请重新选择截屏。")
+                val result = aiService.verifySpendingReceiptImage(bitmap, budgetYuan, isPenaltyTransferCheck)
+                _feedback.update { it.copy(lastReceiptAudit = result) }
+
+                val delta = when {
+                    !result.verified -> 0
+                    isPenaltyTransferCheck -> 4
+                    result.withinBudget -> 3
+                    else -> -6
+                }
+                if (delta != 0) {
+                    val settle = repository.applyRuleScoreChange(
+                        currentProfile = profile,
+                        delta = delta,
+                        reason = if (isPenaltyTransferCheck) "冷账户转账回执核验销账" else "消费预算截屏核验（¥${result.extractedAmountYuan}）",
+                        evidenceSummary = result.verdictMessage,
+                        sourceModule = LedgerSourceModule.SPENDING_BUDGET,
+                        spawnPhysicalDebtOnViolation = delta < 0
+                    )
+                    settle.onSuccess { destroyed ->
+                        if (destroyed) {
+                            privacySandbox.destroyLocalSnap()
+                            _feedback.update { it.copy(snapVersion = it.snapVersion + 1) }
+                        }
+                    }
+                }
+                postBanner(result.verdictMessage)
+            } catch (e: TimeoutCancellationException) {
+                postError("回执核验超时，请重试。")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Receipt audit failed", e)
+                postError(e.localizedMessage ?: "截屏核验失败")
+            } finally {
+                _feedback.update { it.copy(aiBusy = false, busyMessage = "") }
+            }
+        }
+    }
+
+    fun createDelayedReviewCheckIn(topic: String, question: String, expectedConcept: String, fullPoints: Int = 6) {
+        val profile = currentProfileOrNull() ?: return
+        if (topic.isBlank() || question.isBlank()) {
+            postError("请填写复查主题与抽查问题")
+            return
+        }
+        val half = (fullPoints / 2).coerceAtLeast(1)
+        viewModelScope.launch {
+            val item = DelayedReviewItem(
+                topic = topic.trim(),
+                promptQuestion = question.trim(),
+                expectedConcept = expectedConcept.trim(),
+                provisionalPoints = half,
+                unlockEpochMs = System.currentTimeMillis(), // Ready for immediate or delayed 30s drill
+                status = ReviewStatus.READY.name
+            )
+            repository.createDelayedReview(item)
+            repository.applyRuleScoreChange(
+                currentProfile = profile,
+                delta = half,
+                reason = "延迟复查暂定 50% 分：$topic",
+                evidenceSummary = "已入账 +$half 暂定分，完成 30 秒微抽查后转正剩余 +$half 分。",
+                sourceModule = LedgerSourceModule.DELAYED_REVIEW,
+                provisional = true
+            ).onSuccess {
+                postBanner("已记 50% 暂定分（+$half），请在「延迟微抽查」完成 30 秒核验转正！")
+            }
+        }
+    }
+
+    fun submitDelayedReviewResponse(item: DelayedReviewItem, userResponse: String) {
+        val profile = currentProfileOrNull() ?: return
+        if (userResponse.trim().length < 4) {
+            postError("请认真作答后再提交核验")
+            return
+        }
+        viewModelScope.launch {
+            _feedback.update { it.copy(aiBusy = true, busyMessage = "正在批改 30 秒微抽查…") }
+            try {
+                val grade = aiService.gradeDelayedReview(
+                    topic = item.topic,
+                    promptQuestion = item.promptQuestion,
+                    expectedConcept = item.expectedConcept,
+                    userResponse = userResponse.trim()
+                )
+                val newStatus = if (grade.passed) ReviewStatus.PASSED else ReviewStatus.FAILED
+                repository.updateDelayedReview(item.id, newStatus, userResponse.trim(), grade.feedback)
+                val delta = if (grade.passed) item.provisionalPoints else -item.provisionalPoints
+                val res = repository.applyRuleScoreChange(
+                    currentProfile = profile,
+                    delta = delta,
+                    reason = if (grade.passed) "延迟微抽查通过转正：${item.topic}" else "延迟微抽查未通过撤回：${item.topic}",
+                    evidenceSummary = grade.feedback,
+                    sourceModule = LedgerSourceModule.DELAYED_REVIEW,
+                    updateStreak = true,
+                    succeededStreak = grade.passed
+                )
+                res.onSuccess { destroyed ->
+                    if (destroyed) {
+                        privacySandbox.destroyLocalSnap()
+                        _feedback.update { it.copy(snapVersion = it.snapVersion + 1) }
+                    }
+                }
+                postBanner(if (grade.passed) "微抽查通过！剩余 +${item.provisionalPoints} 分已转正：${grade.feedback}" else "抽查未通过（-${item.provisionalPoints}）：${grade.feedback}")
+            } catch (e: TimeoutCancellationException) {
+                postError("微抽查批改超时，请重试。")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                postError(e.localizedMessage ?: "微抽查批改失败")
+            } finally {
+                _feedback.update { it.copy(aiBusy = false, busyMessage = "") }
+            }
+        }
+    }
+
+    fun logPhysicalDebtProgress(debt: PhysicalDebt, increment: Int) {
+        val profile = currentProfileOrNull() ?: return
+        val required = debt.totalRequired()
+        val updated = (debt.completedAmount + increment).coerceAtMost(required)
+        val redeemed = updated >= required
+        viewModelScope.launch {
+            repository.updateDebt(
+                debtId = debt.id,
+                completedAmount = updated,
+                status = if (redeemed) DebtStatus.REDEEMED else DebtStatus.PENDING
+            ).onSuccess {
+                if (redeemed) {
+                    val res = repository.applyRuleScoreChange(
+                        currentProfile = profile,
+                        delta = 5,
+                        reason = "体能还债赎罪清零：${debt.reason.take(40)}",
+                        evidenceSummary = "已完成 $required 单位 ${debt.exerciseType}，戴罪立功 +5 分！",
+                        sourceModule = LedgerSourceModule.PHYSICAL_DEBT
+                    )
+                    res.onSuccess { destroyed ->
+                        if (destroyed) {
+                            privacySandbox.destroyLocalSnap()
+                            _feedback.update { it.copy(snapVersion = it.snapVersion + 1) }
+                            postBanner("体能还债完成且规则分恢复！阴暗潮湿态已驱散！")
+                        } else {
+                            postBanner("体能还债清零！戴罪立功规则分 +5！")
+                        }
+                    }
+                } else {
+                    postBanner("还债进度：$updated / $required")
+                }
+            }.onFailure { postError(it.localizedMessage ?: "更新体能还债失败") }
+        }
+    }
+
+    fun launchReforgeFromCard(card: CrystallizationCard) {
+        startSocraticSession(
+            domain = card.domain,
+            promptTitle = "【变式重炼】${card.title}（请脱离原提示重新独立推演并举一反三）",
+            track = DifficultyTrack.REGULAR
+        )
+        viewModelScope.launch {
+            repository.updateCard(
+                card.id,
+                mapOf(
+                    "unripeFruit" to false,
+                    "reforgedCount" to (card.reforgedCount + 1)
+                )
+            )
+        }
+    }
+
+    companion object {
+        fun factory(
+            appContext: Context,
+            displayName: String?,
+            isGuestMode: Boolean = false
+        ): ViewModelProvider.Factory =
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    val app = appContext.applicationContext
+                    val dataSource: QiFeiDataSource = if (isGuestMode) {
+                        LocalGuestQiFeiRepository(app)
+                    } else {
+                        QiFeiRepository(app)
+                    }
+                    return QiFeiViewModel(
+                        appContext = app,
+                        displayName = displayName,
+                        repository = dataSource
+                    ) as T
+                }
+            }
+    }
+}
