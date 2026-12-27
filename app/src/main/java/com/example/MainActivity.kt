@@ -69,9 +69,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.credentials.CredentialManager
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -111,6 +113,8 @@ import com.example.ui.screens.SocraticStudioScreen
 import com.example.ui.screens.TodayDashboardScreen
 import com.example.ui.screens.displayText
 import com.example.ui.theme.QiFeiTheme
+import com.example.update.AppUpdateDialog
+import com.example.update.AppUpdateManager
 import com.example.viewmodel.DataState
 import com.example.viewmodel.QiFeiViewModel
 import com.google.firebase.Firebase
@@ -224,6 +228,13 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             QiFeiRoot(pendingShare, { pendingShare = null }, pendingReminder) { pendingReminder = null }
+            val updates = viewModel<AppUpdateManager>()
+            LaunchedEffect(updates) { updates.checkOnStartup() }
+            LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { updates.refreshInstallPermission() }
+            val update by updates.uiState.collectAsStateWithLifecycle()
+            if (update.showDialog) {
+                QiFeiTheme { AppUpdateDialog(update, updates) }
+            }
         }
     }
 }

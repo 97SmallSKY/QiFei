@@ -21,6 +21,35 @@
 - 「自动同步创建手机系统闹钟」默认关闭。启悱只为已开启的提醒自动请求闹钟。修改早睡或晚间时间会请求每日闹钟，保存延迟抽查会请求一次闹钟。也可手动点「写入系统闹钟」。系统时钟只接收小时和分钟，部分机型需要用户确认。请到系统时钟核对、修改或删除闹钟。启悱内的跳过、延后和仅震动不会改动系统时钟。
 - 真机测试时，先发普通通知，再点「测试强制闹铃（5 秒后触发）」并立即锁屏，检查亮屏、响铃、静音、延后与跳过。测试系统闹钟会请求创建两分钟后的闹钟。可在排错日志里查看 `Notify`（提醒预约、权限、触发、响铃和系统时钟请求记录），日志不含题目或习惯内容。
 
+## 应用内更新
+
+在「笔记 → 设置 → 检查应用更新」查看当前版本、上次检查时间和更新说明。启悱默认在启动时静默检查，距离上次检查不足 6 小时就不重复检查。点「稍后再说」会收起弹窗，点「跳过此版本」后不再自动提醒同一版本。手动点「立即检查更新」随时可以重新查看。
+
+- **自动优先自建** 会先读取自建服务器的 `latest.json`（版本说明文件）。未配置地址、请求失败或版本说明无效时，启悱会转到 [GitHub Releases](https://github.com/97SmallSKY/QiFei/releases/latest)。选择「自建服务器」或「GitHub」后只检查选定的来源。
+- **下载并安装** 会把 APK（安卓安装包）下载到应用私有缓存，下载中可取消。更新源提供 SHA-256（文件内容校验值）时，启悱会比对校验值。空包或校验失败的文件会被删除，请重新下载。下载完成后会清理旧安装包。
+- **安装授权** 在 Android 8.0 及以上按需申请。点「去授权」，为启悱开启「允许安装未知应用」，返回后点「立即安装」。也可以从「笔记 → 设置 → 安装应用更新」授权。系统安装界面需要本人确认。覆盖安装要求新旧安装包的应用标识和签名一致。
+
+### 配置自建更新源
+
+直连版可在构建前通过项目根目录的本地 `.env` 设置 `QIFEI_UPDATE_FEED_URL`（版本说明文件的 HTTPS 地址）。仓库内的 [.env.example](.env.example) 只保留 `QIFEI_UPDATE_FEED_URL=" "`。用户也可展开「自定义更新地址」覆盖构建配置，清空并保存后恢复默认值。
+
+**只填写可信的 HTTPS 地址。** 更新令牌留空时，启悱会复用排错日志设置中的令牌，日志设置未填时读取构建配置 `QIFEI_LOG_TOKEN`。启悱只向与自建版本说明地址协议、主机和端口一致的请求发送令牌。GitHub 请求和跨源跳转不携带令牌。请勿把私有地址或令牌提交到仓库。设备备份和迁移均排除更新设置。排错日志的 `Update` 分类只记录操作及结果。
+
+自建服务器可按下面的格式提供 `latest.json`。发布前用 `shasum -a 256 qifei-1.3.0.apk` 计算实际安装包的校验值，填入 `sha256`。不提供校验值时可以省略字段。
+
+```json
+{
+  "versionCode": 3,
+  "versionName": "1.3.0",
+  "tag": "v1.3.0",
+  "notes": "支持从应用内检查并下载更新。",
+  "apkUrl": "https://updates.example.org/qifei-1.3.0.apk",
+  "sha256": null
+}
+```
+
+启悱先比较正整数构建号，构建号缺失或相等时按数字逐段比较版本名，忽略开头的 `v` 和预发布后缀。GitHub 版本读取 [最新发布记录](https://api.github.com/repos/97SmallSKY/QiFei/releases/latest) 的标签、说明和首个符合 HTTPS 要求的 APK 附件。附件提供 SHA-256 时同样执行校验。
+
 ## 设计取舍
 
 | 设计参考 | 启悱的做法 |
@@ -48,8 +77,8 @@
 在项目根目录的本地 `.env` 中填写以下两个字段。仓库只保留 [.env.example](.env.example) 中的空占位符。Secrets Gradle Plugin（构建时读取本地配置的插件）在重新构建时生成应用默认值。
 
 ```properties
-QIFEI_LOG_ENDPOINT=
-QIFEI_LOG_TOKEN=
+QIFEI_LOG_ENDPOINT=" "
+QIFEI_LOG_TOKEN=" "
 ```
 
 - 地址必须使用 HTTPS，令牌用于鉴权。没有配置有效地址和令牌时不会发出请求。构建地址非空时自动上报默认开启，用户可随时关闭或手动上报。
@@ -72,6 +101,7 @@ QIFEI_LOG_TOKEN=
 | [data/DiagnosticLogger.kt](app/src/main/java/com/example/data/DiagnosticLogger.kt) | 写入、滚动、读取和清空日志，记录崩溃 |
 | [data/DiagnosticLogUploader.kt](app/src/main/java/com/example/data/DiagnosticLogUploader.kt) | 保存上报设置、合并错误和增量发送 |
 | [notify](app/src/main/java/com/example/notify) | 保存本机提醒、定时发送通知、显示锁屏闹铃、请求系统时钟创建闹钟 |
+| [update](app/src/main/java/com/example/update) | 检查双源版本、保存更新设置、下载校验安装包、打开系统安装界面 |
 | [ui/screens/DiagnosticLogDialog.kt](app/src/main/java/com/example/ui/screens/DiagnosticLogDialog.kt) | 查看、筛选、导出和上报日志 |
 | [ui](app/src/main/java/com/example/ui) | Jetpack Compose 页面、主题、权限说明和相机预览 |
 

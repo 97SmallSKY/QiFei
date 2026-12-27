@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
@@ -70,6 +71,8 @@ import com.example.data.EarlySleepBacktrackVerifier
 import com.example.data.VoiceRecorderHelper
 import com.example.notify.reminderPermissions
 import com.example.ui.theme.LocalQiFeiColors
+import com.example.update.canRequestPackageInstalls
+import com.example.update.openInstallPermissionSettings
 
 fun hasRuntimePermission(context: Context, permission: String): Boolean =
     ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
@@ -336,6 +339,7 @@ fun PermissionCenterCard(
     val hasUsage = remember(refreshTick) { EarlySleepBacktrackVerifier.hasUsageStatsPermission(context) }
     val hasMic = remember(refreshTick) { hasRuntimePermission(context, Manifest.permission.RECORD_AUDIO) }
     val hasCamera = remember(refreshTick) { hasRuntimePermission(context, Manifest.permission.CAMERA) }
+    val canInstall = remember(refreshTick) { canRequestPackageInstalls(context) }
 
     var showUsageGuide by remember { mutableStateOf(false) }
     var deniedPermissionDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -399,6 +403,16 @@ fun PermissionCenterCard(
             }
 
             ReminderPermissionRows()
+
+            PermissionStatusRow(
+                icon = Icons.Filled.SystemUpdate,
+                title = "安装应用更新（允许安装未知应用）",
+                description = "更新启悱时，系统会请你确认安装。",
+                granted = canInstall,
+                buttonLabel = "去授权",
+                testTag = "perm_row_install_button",
+                onAction = { openInstallPermissionSettings(context) }
+            )
 
             PermissionStatusRow(
                 icon = Icons.Filled.Bedtime,

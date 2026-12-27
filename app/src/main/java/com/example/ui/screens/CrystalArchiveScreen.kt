@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Troubleshoot
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -62,6 +63,7 @@ import com.example.domain.UserProfile
 import com.example.notify.ReminderSettingsPanel
 import com.example.ui.components.PermissionCenterCard
 import com.example.ui.theme.LocalQiFeiColors
+import com.example.update.AppUpdatePanel
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
@@ -105,11 +107,14 @@ fun CrystalArchiveScreen(
     var settings by rememberSaveable { mutableStateOf(false) }
     var diagnostics by rememberSaveable { mutableStateOf(false) }
     var reminders by rememberSaveable { mutableStateOf(false) }
+    var updates by rememberSaveable { mutableStateOf(false) }
     var export by rememberSaveable { mutableStateOf(false) }
     if (reminders) {
         ReminderSettingsPanel(onDismiss = { reminders = false })
     } else if (diagnostics) {
         DiagnosticLogDialog(onDismiss = { diagnostics = false })
+    } else if (updates) {
+        AppUpdatePanel(onDismiss = { updates = false })
     } else if (settings) AlertDialog(
         onDismissRequest = { settings = false },
         title = { Text("设置") },
@@ -129,6 +134,7 @@ fun CrystalArchiveScreen(
                 }
                 SettingsEntry("提醒与强制通知", Icons.Filled.Notifications, "archive_reminders") { reminders = true }
                 SettingsEntry("排错日志与远程上报", Icons.Filled.Troubleshoot, "archive_diagnostics") { diagnostics = true }
+                SettingsEntry("检查应用更新", Icons.Filled.SystemUpdate, "archive_updates") { updates = true }
                 PermissionCenterCard()
             }
         },
