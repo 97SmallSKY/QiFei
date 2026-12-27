@@ -118,7 +118,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 
 enum class HabitTool(val label: String) {
-    SLEEP("早睡自动核验"), RECEIPT("账单与转账截屏核验"), REVIEW("30 秒记忆抽查"),
+    SLEEP("早睡核验"), RECEIPT("账单与转账回执"), REVIEW("30 秒记忆抽查"),
     EXERCISE("运动补打卡"), LEDGER("自律分记录")
 }
 
@@ -278,7 +278,7 @@ fun ContractsAndPetScreen(
     habitToDelete?.let { habit ->
         AlertDialog(
             onDismissRequest = { habitToDelete = null },
-            title = { Text("删除习惯「${habit.title}」？") },
+            title = { Text("删除习惯「${habit.displayTitle}」？") },
             text = { Text("删除后无法恢复习惯记录。历史账本和已经结算的自律分会保留。") },
             confirmButton = {
                 TextButton(onClick = {
@@ -364,7 +364,7 @@ fun ContractsAndPetScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text(habit.displayTitle, style = MaterialTheme.typography.titleMedium)
-                                Text(habit.targetDesc.replace("完成独立草稿推演与费曼复述结晶", "写下思路，用自己的话复述").ifBlank { "每日目标 ${habit.targetValue} ${habit.unit}" },
+                                Text(habit.displayTarget.ifBlank { "每日目标 ${habit.targetValue} ${habit.unit}" },
                                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             Box {
@@ -497,29 +497,22 @@ fun ContractsAndPetScreen(
                                         )
                                     }
                                 }
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                                    if (!hasUsagePerm) {
-                                        OutlinedButton(
-                                            onClick = { showUsageGuideDialog = true },
-                                            modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("open_usage_settings_button")
-                                        ) {
-                                            Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(Modifier.width(6.dp))
-                                            Text("授权使用记录")
-                                        }
-                                    }
-                                    Button(
-                                        onClick = {
-                                            if (!hasUsagePerm) {
-                                                showUsageGuideDialog = true
-                                            } else {
-                                                sleepHabit?.let(onRunEarlySleepAudit)
-                                            }
-                                        },
-                                        enabled = sleepHabit != null,
-                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("run_sleep_audit_button")
+                                if (!hasUsagePerm) {
+                                    OutlinedButton(
+                                        onClick = { showUsageGuideDialog = true },
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("open_usage_settings_button")
                                     ) {
-                                        Text(if (sleepHabit == null) "请先启用早睡习惯" else "立即回溯昨晚记录")
+                                        Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("授权使用记录")
+                                    }
+                                } else {
+                                    Button(
+                                        onClick = { sleepHabit?.let(onRunEarlySleepAudit) },
+                                        enabled = sleepHabit != null,
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("run_sleep_audit_button")
+                                    ) {
+                                        Text(if (sleepHabit == null) "请先启用早睡习惯" else "核验昨晚")
                                     }
                                 }
                             }
@@ -546,7 +539,7 @@ fun ContractsAndPetScreen(
                                 OutlinedTextField(
                                     value = budgetLimitInput,
                                     onValueChange = { budgetLimitInput = it.filter(Char::isDigit) },
-                                    label = { Text("本周/单笔预算红线（元）") },
+                                    label = { Text("消费预算（元）") },
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                     isError = budget == null,
                                     supportingText = { Text("消费预算需在 10 至 100000 元之间。") },
@@ -566,18 +559,18 @@ fun ContractsAndPetScreen(
                                         )
                                     }
                                 }
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     OutlinedButton(
                                         onClick = {
                                             requestedBudget = budget
                                             receiptPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                                         },
                                         enabled = !aiBusy && budget != null,
-                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("pick_budget_receipt_button")
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("pick_budget_receipt_button")
                                     ) {
                                         Icon(Icons.AutoMirrored.Filled.ReceiptLong, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(6.dp))
-                                        Text("核验消费截屏")
+                                        Text("核验消费截图")
                                     }
                                     Button(
                                         onClick = {
@@ -585,9 +578,9 @@ fun ContractsAndPetScreen(
                                             receiptPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                                         },
                                         enabled = !aiBusy,
-                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("pick_transfer_receipt_button")
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("pick_transfer_receipt_button")
                                     ) {
-                                        Text("转账回执销账")
+                                        Text("核验转账回执")
                                     }
                                 }
                             }
@@ -685,7 +678,7 @@ fun ContractsAndPetScreen(
                     if (selected == HabitTool.LEDGER) {
                         val entries = (history as? DataState.Success)?.data ?: ledger
                         when (history) {
-                            is DataState.Error -> item { Text(history.message, color = MaterialTheme.colorScheme.error) }
+                            is DataState.Error -> item { Text(history.message.displayText(), color = MaterialTheme.colorScheme.error) }
                             DataState.Loading -> item { Text("正在加载全部记录…") }
                             else -> if (entries.isEmpty()) item { Text("暂无自律分记录") }
                         }
@@ -834,7 +827,7 @@ private fun MoLingPetCard(profile: UserProfile?, ledger: List<ScoreLedgerEntry>)
                     drawCircle(surface, 6.dp.toPx(), latest)
                     drawCircle(ink, 4.dp.toPx(), latest)
                 }
-                Text("虚线 · 安全线 $threshold 分", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("虚线 · 安全线 $threshold 分", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }
@@ -850,8 +843,8 @@ private fun HabitContractDialog(
     val editing = habit.id.isNotEmpty()
     val cap = GoalCalibrationEngine.checkParallelHabitCap(activeCount)
     val bench = !editing && cap.action == CalibrationAction.MOVE_TO_BENCH_POOL
-    var title by rememberSaveable { mutableStateOf(habit.title) }
-    var description by rememberSaveable { mutableStateOf(habit.targetDesc) }
+    var title by rememberSaveable { mutableStateOf(habit.displayTitle) }
+    var description by rememberSaveable { mutableStateOf(habit.displayTarget) }
     var module by rememberSaveable { mutableStateOf(habit.resolvedModuleType()) }
     var target by rememberSaveable { mutableStateOf(habit.targetValue.toString()) }
     var unit by rememberSaveable { mutableStateOf(habit.unit) }
@@ -944,10 +937,11 @@ private fun HabitContractDialog(
             Button(
                 onClick = {
                     onSave(habit.copy(
-                        title = title.trim(),
+                        title = if (title == habit.displayTitle) habit.title else title.trim(),
                         moduleType = module.name,
                         status = if (bench) HabitStatus.BENCH_POOL.name else habit.status,
-                        targetDesc = description.trim().ifBlank { "每日目标 $targetValue ${unit.trim()}" },
+                        targetDesc = if (editing && description == habit.displayTarget) habit.targetDesc
+                            else description.trim().ifBlank { "每日目标 $targetValue ${unit.trim()}" },
                         targetValue = targetValue,
                         unit = unit.trim(),
                         penaltyPoints = penaltyPoints,

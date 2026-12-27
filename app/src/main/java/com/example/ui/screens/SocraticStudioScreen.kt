@@ -156,7 +156,7 @@ fun SocraticStudioScreen(
         AlertDialog(
             onDismissRequest = onDismissCircuitBreaker,
             title = { Text("休息一下，换个思路") },
-            text = { Text("「${hintSession.promptTitle}」\n$circuitBreakerDialog", Modifier.verticalScroll(rememberScrollState())) },
+            text = { Text("「${hintSession.promptTitle.practiceTitle}」\n$circuitBreakerDialog", Modifier.verticalScroll(rememberScrollState())) },
             confirmButton = {
                 Button(onClick = { onDowngradeBaseline(hintSession) }) {
                     Text("切换快速模式")
@@ -191,7 +191,7 @@ fun SocraticStudioScreen(
                     DropdownMenuItem(text = { Text("新建练习") }, onClick = { selectedId = null; showMenu = false })
                     unfinished.forEach { session ->
                         DropdownMenuItem(
-                            text = { Text(session.promptTitle.replaceFirst("【变式重炼】", "重练 · "), maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                            text = { Text(session.promptTitle.practiceTitle, maxLines = 2, overflow = TextOverflow.Ellipsis) },
                             onClick = { selectedId = session.id; showMenu = false },
                             modifier = Modifier.testTag("session_${session.id}")
                         )
@@ -353,7 +353,8 @@ private fun ColumnScope.ActiveSocraticWorkspace(
             onDismissRequest = { dismissAbandon() },
             title = { Text("确定放弃本题？") },
             text = {
-                Text("「${session.promptTitle}」放弃后无法继续。系统不会透露答案，不生成笔记。扣 3 分，记入自律分记录。")
+                Text("「${session.promptTitle.practiceTitle}」放弃后无法继续。系统不会透露答案，不生成笔记。扣 3 分，记入自律分记录。",
+                    Modifier.verticalScroll(rememberScrollState()))
             },
             confirmButton = {
                 TextButton(
@@ -397,7 +398,7 @@ private fun ColumnScope.ActiveSocraticWorkspace(
     }
     Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(session.promptTitle.replaceFirst("【变式重炼】", "重练 · "), style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
+        Text(session.promptTitle.practiceTitle, style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
         if (state == SocraticState.ASSESSING_EFFORT && !aiBusy) {
             OutlinedButton(
                 onClick = { onResumeAssessment(session) },
@@ -407,7 +408,7 @@ private fun ColumnScope.ActiveSocraticWorkspace(
             }
         }
         if (session.reforgeId != null) {
-            Text("请换一个条件或举一个反例，脱离原提示独立推演。", style = MaterialTheme.typography.bodyMedium)
+            Text("试着换一个条件或举一个反例，再独立想一遍。", style = MaterialTheme.typography.bodyMedium)
         }
         if (linkedClue != null && linkedClue.anchorRef.isNotBlank()) {
             Text(
@@ -500,14 +501,14 @@ private fun ColumnScope.ActiveSocraticWorkspace(
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("复述整理", style = MaterialTheme.typography.titleSmall, color = qiFeiColors.jadePositive)
                     Text(
-                        text = "请像讲给一位外行朋友一样复述你的理解。AI 会专门捕捉含糊、跳跃或词不达意之处并追问。",
+                        text = "像讲给朋友听一样，说说你是怎么想通的。AI 会追问没讲清的地方。",
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
             }
 
             if (session.feynmanProbe.isNotBlank()) {
-                HintRevealCard("AI 追问（请针对以下模糊点补充说明）", session.feynmanProbe)
+                HintRevealCard("AI 追问", session.feynmanProbe)
             }
 
             OutlinedTextField(
@@ -516,7 +517,7 @@ private fun ColumnScope.ActiveSocraticWorkspace(
                     feynmanText = it.take(4000)
                     feynmanChanged = true
                 },
-                label = { Text("用你自己的话完整复述收获") },
+                label = { Text("用自己的话复述") },
                 supportingText = { Text("输入 10 至 4000 字，或录音后提交。") },
                 minLines = 4,
                 modifier = Modifier.fillMaxWidth().testTag("feynman_input")
@@ -562,7 +563,7 @@ private fun ColumnScope.ActiveSocraticWorkspace(
         }
     }
     if (state != SocraticState.FEYNMAN_POLISH) {
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
             if (SocraticStateEngine.canRequestHint(state)) {
                 OutlinedButton(
                     onClick = {
@@ -663,11 +664,11 @@ private fun PlankOverdraftL3Dialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         icon = { Icon(Icons.Filled.FitnessCenter, contentDescription = null) },
-        title = { Text("使用第 3 步提示") },
+        title = { Text("第 3 步提示 · 补全思路") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "获得 L3 提示后，本题会记为「待重练」，$reforgeDays 天后换题重练。你也可以先做 20 秒平板支撑。",
+                    text = "获得第 3 步提示（L3）后，本题会记为「待重练」，$reforgeDays 天后换题重练。你也可以先做 20 秒平板支撑。",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Surface(

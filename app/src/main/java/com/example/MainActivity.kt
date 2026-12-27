@@ -35,6 +35,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -71,8 +72,12 @@ import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.auth.signOut
+import com.example.data.AppDiagnosticLogger
+import com.example.data.DiagnosticEvent
+import com.example.data.DiagnosticLogUploader
 import com.example.data.EarlySleepBacktrackVerifier
 import com.example.data.LocalPrivacySandbox
 import com.example.data.configureAppCheck
@@ -113,14 +118,15 @@ private data class NavTab(
     val label: String,
     val selectedIcon: ImageVector,
     val unselectedIcon: ImageVector,
-    val tag: String
+    val tag: String,
+    val event: DiagnosticEvent
 )
 
 private val QIFEI_TABS = listOf(
-    NavTab("今日", Icons.Filled.Today, Icons.Outlined.Today, "nav_tab_today"),
-    NavTab("思考", Icons.Filled.Psychology, Icons.Outlined.Psychology, "nav_tab_socratic"),
-    NavTab("习惯", Icons.Filled.CheckCircle, Icons.Outlined.CheckCircle, "nav_tab_contracts"),
-    NavTab("笔记", Icons.Filled.AutoStories, Icons.Outlined.AutoStories, "nav_tab_archive")
+    NavTab("今日", Icons.Filled.Today, Icons.Outlined.Today, "nav_tab_today", DiagnosticEvent.TODAY),
+    NavTab("思考", Icons.Filled.Psychology, Icons.Outlined.Psychology, "nav_tab_socratic", DiagnosticEvent.THINKING),
+    NavTab("习惯", Icons.Filled.CheckCircle, Icons.Outlined.CheckCircle, "nav_tab_contracts", DiagnosticEvent.HABITS),
+    NavTab("笔记", Icons.Filled.AutoStories, Icons.Outlined.AutoStories, "nav_tab_archive", DiagnosticEvent.NOTES)
 )
 
 @Composable
@@ -132,6 +138,7 @@ internal fun QiFeiNavigation(selected: Int, onSelect: (Int) -> Unit) {
                 onClick = { onSelect(index) },
                 icon = { Icon(if (selected == index) tab.selectedIcon else tab.unselectedIcon, null) },
                 label = { Text(tab.label) },
+                colors = NavigationBarItemDefaults.colors(selectedTextColor = MaterialTheme.colorScheme.primary),
                 modifier = Modifier.testTag(tab.tag)
             )
         }
@@ -172,6 +179,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppDiagnosticLogger.installCrashHandler(applicationContext)
+        lifecycleScope.launch { DiagnosticLogUploader(applicationContext).monitor() }
         if (savedInstanceState == null) {
             takeShare(intent)
         } else {
@@ -212,6 +221,7 @@ private fun QiFeiRoot(sharedText: String?, consumeShare: () -> Unit) {
         privacySandbox.observeGuestMode().map<Boolean, Boolean?> { it }
     }
     val isGuestMode by guestModeFlow.collectAsStateWithLifecycle(initialValue = null)
+    var allowAutoSignIn by rememberSaveable { mutableStateOf(true) }
 
     DisposableEffect(Unit) {
         val listener = FirebaseAuth.AuthStateListener { auth ->
@@ -222,6 +232,11 @@ private fun QiFeiRoot(sharedText: String?, consumeShare: () -> Unit) {
     }
 
     val user = currentUser
+    LaunchedEffect(user, isGuestMode) {
+        // 主动退出后留在登录页。Firebase 的账号监听可能比登录回调更早切换页面。
+        if (user != null || isGuestMode == true) allowAutoSignIn = false
+        if (user != null && isGuestMode == true) privacySandbox.setGuestMode(false)
+    }
     val sessions = viewModel<SessionStore>()
     if (user != null || isGuestMode != null) {
         sessions.select(user?.uid ?: "guest_local".takeIf { isGuestMode == true })
@@ -261,10 +276,7 @@ private fun QiFeiRoot(sharedText: String?, consumeShare: () -> Unit) {
                     ownerId = null,
                     displayName = "游客",
                     userEmail = null,
-                    onGoogleAuthSuccess = {
-                        currentUser = Firebase.auth.currentUser
-                        scope.launch { privacySandbox.setGuestMode(false) }
-                    },
+                    onGoogleAuthSuccess = { currentUser = Firebase.auth.currentUser },
                     onExitSession = {
                         scope.launch { privacySandbox.setGuestMode(false) }
                     }
@@ -274,10 +286,8 @@ private fun QiFeiRoot(sharedText: String?, consumeShare: () -> Unit) {
         else -> {
             QiFeiTheme(themeState = ThemeState.SCHOLAR_PAPER) {
                 AuthScreen(
-                    onAuthSuccess = {
-                        currentUser = Firebase.auth.currentUser
-                        scope.launch { privacySandbox.setGuestMode(false) }
-                    },
+                    allowAutoSignIn = allowAutoSignIn,
+                    onAuthSuccess = { currentUser = Firebase.auth.currentUser },
                     onContinueAsGuest = {
                         scope.launch { privacySandbox.setGuestMode(true) }
                     }
@@ -344,6 +354,7 @@ private fun QiFeiAuthenticatedShell(
         onStopOrDispose { vm.stopAmbientAudio() }
     }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    LaunchedEffect(selectedTab) { AppDiagnosticLogger.info(QIFEI_TABS[selectedTab].event) }
     val tabState = rememberSaveableStateHolder()
     val hasSnap = remember(vm, feedback.snapVersion, isDamp) { isDamp && vm.privacySandbox.hasSnap() }
     var requestedReviewId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -485,9 +496,9 @@ private fun QiFeiAuthenticatedShell(
                                 else -> listOf(cardsState)
                             }
                             val pageState = sources.firstOrNull { it is DataState.Error || it is DataState.Loading }
-                            if (pageState is DataState.Loading) {
+                            if (selectedTab != 3 && pageState is DataState.Loading) {
                                 CircularProgressIndicator(Modifier.align(Alignment.Center))
-                            } else if (pageState is DataState.Error) {
+                            } else if (selectedTab != 3 && pageState is DataState.Error) {
                                 Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState())) {
                                     Text(pageState.message.displayText(), color = MaterialTheme.colorScheme.error)
                                     TextButton(onClick = exitAccount) {
@@ -510,6 +521,7 @@ private fun QiFeiAuthenticatedShell(
                                             onSleep = {
                                                 if (EarlySleepBacktrackVerifier.hasUsageStatsPermission(context)) vm.runEarlySleepBacktrack(it)
                                                 else {
+                                                    AppDiagnosticLogger.warn(DiagnosticEvent.SLEEP_NO_ACCESS)
                                                     requestedTool = HabitTool.SLEEP
                                                     selectedTab = 2
                                                 }
@@ -611,6 +623,11 @@ private fun QiFeiAuthenticatedShell(
                                         )
 
                                         3 -> CrystalArchiveScreen(
+                                            loadMessage = when (pageState) {
+                                                is DataState.Loading -> "正在加载笔记…"
+                                                is DataState.Error -> "笔记加载失败，请检查网络或在设置中查看排错日志。"
+                                                else -> null
+                                            },
                                             profile = profile,
                                             cards = cards,
                                             userEmail = userEmail,

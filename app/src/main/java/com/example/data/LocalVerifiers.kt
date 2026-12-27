@@ -23,6 +23,10 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.DiagnosticEvent.SLEEP_MISSED
+import com.example.data.DiagnosticEvent.SLEEP_NO_ACCESS
+import com.example.data.DiagnosticEvent.SLEEP_PASS
+import com.example.data.DiagnosticEvent.SLEEP_UNAVAILABLE
 import com.example.domain.SharedContentParser
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -95,8 +99,8 @@ object EarlySleepBacktrackVerifier {
     )
 
     fun hasUsageStatsPermission(context: Context): Boolean {
-        val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return false
-        val mode = appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
+        val appOps = context.getSystemService(AppOpsManager::class.java)
+        val mode = appOps?.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
         return mode == AppOpsManager.MODE_ALLOWED
     }
 
@@ -113,6 +117,7 @@ object EarlySleepBacktrackVerifier {
     ): EarlySleepAuditReport {
         val windowLabel = "%02d:%02d – %02d:%02d".format(cutoffHour, cutoffMinute, endHour, endMinute)
         if (!hasUsageStatsPermission(context)) {
+            AppDiagnosticLogger.warn(SLEEP_NO_ACCESS)
             return EarlySleepAuditReport(
                 permissionGranted = false,
                 checkedWindowLabel = windowLabel,
@@ -144,7 +149,9 @@ object EarlySleepBacktrackVerifier {
 
         val usm = context.getSystemService(UsageStatsManager::class.java)
         val events = usm?.queryEvents(startCal.timeInMillis - TimeUnit.HOURS.toMillis(6), endCal.timeInMillis)
-            ?: return EarlySleepAuditReport(
+        if (events == null) {
+            AppDiagnosticLogger.warn(SLEEP_UNAVAILABLE)
+            return EarlySleepAuditReport(
                 permissionGranted = true,
                 checkedWindowLabel = windowLabel,
                 totalActiveSeconds = 0L,
@@ -153,6 +160,7 @@ object EarlySleepBacktrackVerifier {
                 violated = false,
                 summary = "暂时无法读取应用使用记录，本次未结算。"
             )
+        }
         val event = UsageEvents.Event()
         val samples = buildList {
             while (events.hasNextEvent()) {
@@ -161,9 +169,11 @@ object EarlySleepBacktrackVerifier {
                 add(UsageEventSample(pkg, event.eventType, event.timeStamp))
             }
         }
-        return computeSleepAuditFromSamples(
+        val report = computeSleepAuditFromSamples(
             samples, startCal.timeInMillis, endCal.timeInMillis, context.packageName, maxAllowedMinutes, windowLabel
         )
+        AppDiagnosticLogger.info(if (report.violated) SLEEP_MISSED else SLEEP_PASS)
+        return report
     }
 
     fun computeSleepAuditFromSamples(
@@ -324,8 +334,8 @@ class LocalPrivacySandbox(private val context: Context, ownerId: String? = null)
                 output.fd.sync()
             }
             true
-        } catch (e: IOException) {
-            Log.w("LocalPrivacySandbox", "无法覆盖抓拍文件，继续尝试删除", e)
+        } catch (_: IOException) {
+            Log.w("LocalPrivacySandbox", "无法覆盖抓拍文件，继续尝试删除")
             false
         }
         return file.delete() && overwritten
@@ -438,7 +448,7 @@ class DampAmbientAudioPlayer {
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
             } catch (e: UnsupportedOperationException) {
-                Log.w("DampAudio", "AudioTrack unavailable: ${e.message}")
+                Log.w("DampAudio", "AudioTrack unavailable: ${e.javaClass.simpleName}")
                 return@launch
             }
 
@@ -450,7 +460,7 @@ class DampAmbientAudioPlayer {
                 }
             } catch (e: IllegalStateException) {
                 currentCoroutineContext().ensureActive()
-                Log.w("DampAudio", "水滴声播放中断", e)
+                Log.w("DampAudio", "水滴声播放中断 ${e.javaClass.simpleName}")
             } finally {
                 track.release()
             }
@@ -463,16 +473,18 @@ class DampAmbientAudioPlayer {
     }
 }
 
-object WebPageExtractor {
-    private val client = OkHttpClient.Builder()
+internal val qifeiHttpClient by lazy {
+    OkHttpClient.Builder()
         .callTimeout(25, TimeUnit.SECONDS)
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
+}
 
+object WebPageExtractor {
     internal const val MAX_BYTES = 512 * 1024L
 
-    suspend fun fetchCleanedText(url: String, callFactory: Call.Factory = client): String = withContext(Dispatchers.IO) {
+    suspend fun fetchCleanedText(url: String, callFactory: Call.Factory = qifeiHttpClient): String = withContext(Dispatchers.IO) {
         val trimmed = url.trim()
         require(SharedContentParser.isWebUrl(trimmed)) { "请输入以 http:// 或 https:// 开头的完整网页链接" }
         val req = Request.Builder().url(trimmed)
@@ -538,11 +550,11 @@ class VoiceRecorderHelper(private val context: Context) {
             mr.start()
             true
         } catch (e: IOException) {
-            Log.w("VoiceRecorder", "录音文件创建失败", e)
+            Log.w("VoiceRecorder", "录音文件创建失败 ${e.javaClass.simpleName}")
             stopAndDiscard()
             false
         } catch (e: RuntimeException) {
-            Log.w("VoiceRecorder", "无法启动录音", e)
+            Log.w("VoiceRecorder", "无法启动录音 ${e.javaClass.simpleName}")
             stopAndDiscard()
             false
         }
@@ -554,10 +566,10 @@ class VoiceRecorderHelper(private val context: Context) {
             recorder?.stop()
             return if (file != null && file.length() > 512L) file.readBytes() else null
         } catch (e: RuntimeException) {
-            Log.w("VoiceRecorder", "录音中断", e)
+            Log.w("VoiceRecorder", "录音中断 ${e.javaClass.simpleName}")
             return null
         } catch (e: IOException) {
-            Log.w("VoiceRecorder", "录音读取失败", e)
+            Log.w("VoiceRecorder", "录音读取失败 ${e.javaClass.simpleName}")
             return null
         } finally {
             recorder?.release()

@@ -122,7 +122,7 @@ fun MultimodalVaultScreen(
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("导入学习素材", style = MaterialTheme.typography.titleLarge)
-                Text("仅生成思考题与分步提示，不剧透摘要。提交或选图后才会发送至云端 AI，不保存相册原图。",
+                Text("提交或选图后，云端 AI 会生成思考题和分步提示。启悱不保存相册原图。",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 OutlinedButton(
                     onClick = {
@@ -130,7 +130,7 @@ fun MultimodalVaultScreen(
                         fillText(clip?.getItemAt(0)?.text)
                     },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("vault_clipboard")
-                ) { Text("粘贴剪贴板") }
+                ) { Text("从剪贴板粘贴") }
 
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     item {
@@ -166,7 +166,7 @@ fun MultimodalVaultScreen(
                             selected = selectedType == MultimodalSourceType.VIDEO_TIMESTAMP,
                             onClick = { selectedType = MultimodalSourceType.VIDEO_TIMESTAMP },
                             leadingIcon = { Icon(Icons.Filled.VideoLibrary, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                            label = { Text("视频时间锚点") }
+                            label = { Text("视频片段") }
                         )
                     }
                 }
@@ -182,7 +182,7 @@ fun MultimodalVaultScreen(
                             when {
                                 voice.recording -> "正在录音，点击停止"
                                 voice.bytes != null -> "已录制口述音频（点击重录）"
-                                else -> "点击开始口述模糊想法或卡点"
+                                else -> "录下想法或疑问"
                             }
                         )
                     }
@@ -216,7 +216,7 @@ fun MultimodalVaultScreen(
                         label = {
                             Text(
                                 if (selectedType == MultimodalSourceType.VIDEO_TIMESTAMP)
-                                    "精准时间锚点（如 04:18 - 04:55）"
+                                    "起止时间（如 04:18 - 04:55）"
                                 else "段落或图片定位词（可选）"
                             )
                         },
@@ -311,7 +311,7 @@ fun MultimodalVaultScreen(
 
                         Text(clue.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                         Text(
-                            text = "核心提问：${clue.questionPrompt}",
+                            text = clue.questionPrompt.practiceTitle,
                             style = MaterialTheme.typography.bodyMedium
                         )
                         Button(
@@ -333,5 +333,5 @@ private fun sourceLabel(type: MultimodalSourceType): String = when (type) {
     MultimodalSourceType.TEXT_CLIPBOARD -> "文字"
     MultimodalSourceType.AUDIO_VOICE -> "语音口述"
     MultimodalSourceType.WEB_URL -> "网页"
-    MultimodalSourceType.VIDEO_TIMESTAMP -> "视频锚点"
+    MultimodalSourceType.VIDEO_TIMESTAMP -> "视频片段"
 }

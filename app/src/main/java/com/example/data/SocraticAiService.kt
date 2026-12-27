@@ -1,7 +1,7 @@
 package com.example.data
 
 import android.graphics.Bitmap
-import android.util.Log
+import com.example.data.DiagnosticEvent.*
 import com.example.domain.MentorStyle
 import com.example.domain.MultimodalClue
 import com.example.domain.MultimodalSourceType
@@ -20,6 +20,8 @@ import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
 import java.io.IOException
+import kotlin.time.TimeSource
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
@@ -27,7 +29,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONException
 import org.json.JSONObject
 
-private const val TAG = "SocraticAiService"
 private val ANSWER_MARKER = Regex(
     """(?:答案|摘要|总结|解答|概述|answer|summary)[\s*】\]]*(?:[：:=是为]|如下|\bis\b)|(?:全文|本文)的?(?:摘要|总结|概述)""",
     RegexOption.IGNORE_CASE
@@ -206,21 +207,36 @@ class SocraticAiService {
         promptContent: Content
     ): JSONObject {
         val primaryText = try {
-            withTimeoutOrNull(PRIMARY_TIMEOUT_MS) { streamToString(primary, promptContent) }
+            withTimeoutOrNull(PRIMARY_TIMEOUT_MS) { streamToString(primary, promptContent, isPrimary = true) }
+                .also { if (it == null) AppDiagnosticLogger.warn(PRIMARY_TIMEOUT) }
         } catch (e: FirebaseAIException) {
-            if (!isTransientAiFailure(e)) throw e
+            if (!isTransientAiFailure(e)) {
+                AppDiagnosticLogger.error(PRIMARY_FAILED, e)
+                throw e
+            }
+            AppDiagnosticLogger.warn(if (e is RequestTimeoutException) PRIMARY_TIMEOUT else PRIMARY_FAILED, e)
             null
         }
-        val raw = primaryText ?: withTimeout(FALLBACK_TIMEOUT_MS) {
+        val raw = primaryText ?: try {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model temporarily unavailable; retrying with fallback")
-            streamToString(fallback, promptContent)
+            withTimeout(FALLBACK_TIMEOUT_MS) { streamToString(fallback, promptContent, isPrimary = false) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            AppDiagnosticLogger.error(FALLBACK_TIMEOUT, e)
+            throw e
+        } catch (e: FirebaseAIException) {
+            AppDiagnosticLogger.error(if (e is RequestTimeoutException) FALLBACK_TIMEOUT else FALLBACK_FAILED, e)
+            throw e
         }
         val cleaned = stripJsonCodeFences(raw)
-        if (cleaned.isBlank()) throw IllegalStateException("AI 返回空响应，请重试。")
+        if (cleaned.isBlank()) {
+            AppDiagnosticLogger.error(EMPTY_RESPONSE)
+            throw IllegalStateException("AI 返回空响应，请重试。")
+        }
         return try {
             JSONObject(cleaned)
         } catch (_: JSONException) {
+            AppDiagnosticLogger.error(INVALID_RESPONSE)
             throw IllegalArgumentException("模型返回的格式不完整，请重试。")
         }
     }
@@ -232,19 +248,26 @@ class SocraticAiService {
         return withoutOpen.removeSuffix("```").trim()
     }
 
-    private suspend fun streamToString(model: GenerativeModel, promptContent: Content): String {
+    private suspend fun streamToString(model: GenerativeModel, promptContent: Content, isPrimary: Boolean): String {
         val buffer = StringBuilder()
+        AppDiagnosticLogger.info(if (isPrimary) PRIMARY_START else FALLBACK_START)
+        val started = TimeSource.Monotonic.markNow()
         try {
             model.generateContentStream(promptContent).collect { chunk ->
                 buffer.append(chunk.text.orEmpty())
             }
         } catch (e: FirebaseAIException) {
             currentCoroutineContext().ensureActive()
-            if (e is RequestTimeoutException || generateSequence<Throwable>(e) { it.cause }.none { it is IOException }) throw e
+            if (e is RequestTimeoutException) throw e
+            val networkError = generateSequence<Throwable>(e) { it.cause }.firstOrNull { it is IOException } ?: throw e
+            AppDiagnosticLogger.error(if (isPrimary) PRIMARY_NETWORK else FALLBACK_NETWORK, networkError)
             throw IOException("暂时无法连接云端模型，请检查网络后重试。", e)
         } catch (e: IOException) {
             currentCoroutineContext().ensureActive()
+            AppDiagnosticLogger.error(if (isPrimary) PRIMARY_NETWORK else FALLBACK_NETWORK, e)
             throw IOException("暂时无法连接云端模型，请检查网络后重试。", e)
+        } finally {
+            AppDiagnosticLogger.info(if (isPrimary) PRIMARY_END else FALLBACK_END, started.elapsedNow().inWholeMilliseconds)
         }
         return buffer.toString().trim()
     }

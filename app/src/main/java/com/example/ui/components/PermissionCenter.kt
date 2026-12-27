@@ -265,7 +265,7 @@ fun UsageAccessGuideDialog(
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "早睡回溯取证仅在次日清晨主动查询昨晚设定时段内的应用亮屏时长，不驻留后台、不采集屏幕内容、不上传任何应用隐私记录。",
+                    text = "点击「核验昨晚」后，启悱会读取睡眠时段的应用使用时长。启悱不在后台监控，也不读取屏幕内容。",
                     style = MaterialTheme.typography.bodyMedium
                 )
                 Surface(
@@ -274,7 +274,7 @@ fun UsageAccessGuideDialog(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "操作步骤（OPPO / 安卓通用）：\n1. 点击下方按钮进入「有权查看使用情况的应用」\n2. 在列表中找到「启悱」并开启「允许访问使用记录」\n3. 返回本页面，授权状态会自动刷新为已就绪",
+                        text = "1. 打开系统设置，选择「启悱」。\n2. 开启「允许访问使用记录」。\n3. 返回启悱，授权状态会自动刷新。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.padding(10.dp)
@@ -339,7 +339,7 @@ fun PermissionCenterCard(
     ) { granted ->
         refreshTick++
         if (!granted) {
-            deniedPermissionDialog = "需要麦克风权限" to "若系统未弹出授权框（通常因之前拒绝过两次），请前往系统「应用权限」中开启「麦克风」以使用费曼语音复述与口述线索功能。"
+            deniedPermissionDialog = "需要麦克风权限" to "要录制语音素材或复述，请在系统「应用权限」中开启麦克风。"
         }
     }
 
@@ -348,7 +348,7 @@ fun PermissionCenterCard(
     ) { granted ->
         refreshTick++
         if (!granted) {
-            deniedPermissionDialog = "需要前置相机权限" to "前置相机仅用于自律分失守时的本地私密抓拍/冷滤镜（永不上传、达标即毁）。若系统未弹窗，请前往系统「应用权限」手动开启「相机」。"
+            deniedPermissionDialog = "需要前置相机权限" to "要使用本机相机背景，请在系统「应用权限」中开启相机。背景照片不会上传，自律分达标后自动删除。"
         }
     }
 
@@ -362,7 +362,7 @@ fun PermissionCenterCard(
     deniedPermissionDialog?.let { (title, hint) ->
         PermissionRationaleAndSettingsDialog(
             title = title,
-            purposeExplanation = "你可以完全按需开启该权限，未开启也不会影响核心文字推演与习惯记账。",
+            purposeExplanation = "暂不开启也能用文字练习和打卡。",
             settingsHint = hint,
             showRetryRequest = false,
             onRetryRequest = {},
@@ -385,7 +385,7 @@ fun PermissionCenterCard(
                 Column {
                     Text("权限与隐私中心", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Text(
-                        text = "所有敏感权限均按需申请、可随时撤回，绝不索要多余权限。",
+                        text = "按需开启，随时可在系统设置中撤回。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -394,8 +394,8 @@ fun PermissionCenterCard(
 
             PermissionStatusRow(
                 icon = Icons.Filled.Bedtime,
-                title = "使用情况访问（早睡回溯）",
-                description = "次日主动核验昨晚亮屏时长，不驻留后台。",
+                title = "使用情况访问",
+                description = "核验睡眠时段的手机使用时长。",
                 granted = hasUsage,
                 buttonLabel = "去授权",
                 testTag = "perm_row_usage_button",
@@ -404,8 +404,8 @@ fun PermissionCenterCard(
 
             PermissionStatusRow(
                 icon = Icons.Filled.Mic,
-                title = "麦克风（语音口述 / 费曼复述）",
-                description = "录制你的口述灵感并捕捉概念模糊与犹豫点。",
+                title = "麦克风",
+                description = "录制素材或复述，提交后发给云端 AI。",
                 granted = hasMic,
                 buttonLabel = "去授权",
                 testTag = "perm_row_mic_button",
@@ -414,8 +414,8 @@ fun PermissionCenterCard(
 
             PermissionStatusRow(
                 icon = Icons.Filled.CameraFront,
-                title = "前置相机（低迷状态下的本地背景）",
-                description = "严守本地沙盒，永不上传，自律分达标立即销毁。",
+                title = "前置相机",
+                description = "背景照片只存本机，自律分达标后删除。",
                 granted = hasCamera,
                 buttonLabel = "去授权",
                 testTag = "perm_row_camera_button",
@@ -424,7 +424,7 @@ fun PermissionCenterCard(
 
             PermissionStatusRow(
                 icon = Icons.Filled.PhotoLibrary,
-                title = "相册选图（习题和回执）",
+                title = "相册选图",
                 description = "仅访问你选择的图片，选图后会发送至云端 AI。",
                 granted = true,
                 grantedLabel = "免授权",
@@ -442,7 +442,7 @@ fun PermissionCenterCard(
             ) {
                 Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("打开系统「启悱」完整权限设置页")
+                Text("打开系统权限设置")
             }
         }
     }

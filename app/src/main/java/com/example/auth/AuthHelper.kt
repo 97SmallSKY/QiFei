@@ -2,11 +2,8 @@ package com.example.auth
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
-import android.content.Context
-import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
-import android.util.Log
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
@@ -16,6 +13,8 @@ import androidx.credentials.exceptions.GetCredentialProviderConfigurationExcepti
 import androidx.credentials.exceptions.GetCredentialUnsupportedException
 import androidx.credentials.exceptions.NoCredentialException
 import com.example.R
+import com.example.data.AppDiagnosticLogger
+import com.example.data.DiagnosticEvent.*
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -28,71 +27,17 @@ import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.OAuthProvider
 import com.google.firebase.auth.auth
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
-tailrec fun Context?.findActivity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.findActivity()
-    else -> null
-}
-
-fun attemptAutoSignIn(
-    context: Context,
-    credentialManager: CredentialManager,
-    onAuthSuccess: () -> Unit,
-    onUnauthenticated: () -> Unit,
-    scope: CoroutineScope
-) {
-    if (Firebase.auth.currentUser != null) {
-        onAuthSuccess()
-        return
-    }
-    val activity = context.findActivity() ?: run {
-        onUnauthenticated()
-        return
-    }
-    val clientId = try {
-        context.getString(R.string.default_web_client_id)
-    } catch (_: android.content.res.Resources.NotFoundException) {
-        onUnauthenticated()
-        return
-    }
-    if (clientId.isBlank()) {
-        onUnauthenticated()
-        return
-    }
-    val googleIdOption = GetGoogleIdOption.Builder()
-        .setFilterByAuthorizedAccounts(true)
-        .setServerClientId(clientId)
-        .setAutoSelectEnabled(true)
-        .build()
-    val request = GetCredentialRequest.Builder()
-        .addCredentialOption(googleIdOption)
-        .build()
-
-    scope.launch {
-        try {
-            val cred = credentialManager.getCredential(activity, request).credential
-            if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
-                val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
-                onAuthSuccess()
-            } else {
-                onUnauthenticated()
-            }
-        } catch (_: GetCredentialException) {
-            onUnauthenticated()
-        } catch (_: GoogleIdTokenParsingException) {
-            onUnauthenticated()
-        } catch (_: FirebaseException) {
-            onUnauthenticated()
-        }
-    }
-}
+internal enum class GoogleLoginRoute { AUTO, NATIVE, BROWSER }
 
 internal fun shouldUseBrowser(error: GetCredentialException): Boolean {
     if (error is GetCredentialProviderConfigurationException || error is GetCredentialUnsupportedException ||
@@ -127,82 +72,113 @@ internal fun googleLoginError(error: Exception): String {
     }
 }
 
-fun signInWithGoogleWebOAuth(
+private suspend fun signInWithCredentialManager(
     activity: Activity,
-    onAuthSuccess: () -> Unit,
-    onAuthError: (String) -> Unit,
-    scope: CoroutineScope
-) {
-    scope.launch {
-        try {
-            val auth = Firebase.auth
-            val pending = auth.pendingAuthResult
-            if (pending != null) {
-                pending.await()
-            } else {
-                val browser = Intent(Intent.ACTION_VIEW, Uri.parse("https://accounts.google.com"))
-                    .addCategory(Intent.CATEGORY_BROWSABLE)
-                if (browser.resolveActivity(activity.packageManager) == null) {
-                    return@launch onAuthError(NO_BROWSER)
-                }
-                auth.startActivityForSignInWithProvider(
-                    activity, OAuthProvider.newBuilder("google.com")
-                        .addCustomParameter("prompt", "select_account").build()
-                ).await()
-            }
-        } catch (error: FirebaseException) {
-            return@launch onAuthError(googleLoginError(error))
-        } catch (error: ActivityNotFoundException) {
-            return@launch onAuthError(googleLoginError(error))
-        }
-        onAuthSuccess()
+    credentialManager: CredentialManager,
+    automatic: Boolean
+): Boolean {
+    val clientId = activity.getString(R.string.default_web_client_id)
+    if (clientId.isBlank()) {
+        AppDiagnosticLogger.error(MISSING_CLIENT)
+        return false
     }
+    val option = if (automatic) {
+        GetGoogleIdOption.Builder()
+            .setFilterByAuthorizedAccounts(true)
+            .setServerClientId(clientId)
+            .setAutoSelectEnabled(true)
+            .build()
+    } else {
+        GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
+    }
+    val request = GetCredentialRequest.Builder().addCredentialOption(option).build()
+    val credential = credentialManager.getCredential(activity, request).credential
+    if (credential !is CustomCredential || credential.type != TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+        AppDiagnosticLogger.warn(UNKNOWN_CREDENTIAL)
+        return false
+    }
+    val token = GoogleIdTokenCredential.createFrom(credential.data).idToken
+    Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+    AppDiagnosticLogger.info(NATIVE_SUCCESS)
+    return true
 }
 
-fun onGoogleSignInClicked(
-    context: Context,
-    credentialManager: CredentialManager,
-    onAuthSuccess: () -> Unit,
-    onAuthError: (String) -> Unit,
-    scope: CoroutineScope,
-    onAuthCancelled: (String) -> Unit = onAuthError
-) {
-    val activity = context.findActivity() ?: run {
-        onAuthError("无法打开登录窗口，请返回应用后重试。")
-        return
+private suspend fun signInWithGoogleWebOAuth(activity: Activity) {
+    val auth = Firebase.auth
+    // Firebase 会缓存进程重建时恢复的结果。重试时不能反复读取已失败的任务。
+    val pending = auth.pendingAuthResult
+    if (pending != null && !pending.isComplete) {
+        AppDiagnosticLogger.info(WEB_RESUME)
+        pending.await()
+    } else {
+        val browser = Intent(Intent.ACTION_VIEW, Uri.parse("https://accounts.google.com"))
+            .addCategory(Intent.CATEGORY_BROWSABLE)
+        if (browser.resolveActivity(activity.packageManager) == null) throw ActivityNotFoundException()
+        auth.startActivityForSignInWithProvider(
+            activity, OAuthProvider.newBuilder("google.com")
+                .addCustomParameter("prompt", "select_account").build()
+        ).await()
     }
-    val browser = { signInWithGoogleWebOAuth(activity, onAuthSuccess, onAuthError, scope) }
-    val clientId = try {
-        context.getString(R.string.default_web_client_id)
-    } catch (_: android.content.res.Resources.NotFoundException) {
-        return browser()
-    }
-    if (clientId.isBlank()) return browser()
-    val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
-    val request = GetCredentialRequest.Builder()
-        .addCredentialOption(signInOption)
-        .build()
+    AppDiagnosticLogger.info(WEB_SUCCESS)
+}
 
-    scope.launch {
-        try {
-            val cred = credentialManager.getCredential(activity, request).credential
-            if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
-                val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
-                onAuthSuccess()
-            } else {
-                browser()
+// 只有用户主动选择原生登录后才允许自动打开一次浏览器。返回 null 表示登录成功。
+internal suspend fun signInWithGoogle(
+    activity: Activity,
+    credentialManager: CredentialManager,
+    route: GoogleLoginRoute,
+    onBrowserFallback: () -> Unit
+): String? {
+    val automatic = route == GoogleLoginRoute.AUTO
+    var browser = route == GoogleLoginRoute.BROWSER
+    try {
+        if (browser) {
+            AppDiagnosticLogger.info(WEB_MANUAL)
+        } else {
+            if (automatic && Firebase.auth.currentUser != null) return null
+            AppDiagnosticLogger.info(if (automatic) AUTO_CHECK else NATIVE_START)
+            try {
+                val signedIn = withTimeoutOrNull(if (automatic) 10_000L else 90_000L) {
+                    signInWithCredentialManager(activity, credentialManager, automatic)
+                }
+                if (signedIn == true) return null
+                if (signedIn == null) {
+                    AppDiagnosticLogger.error(NATIVE_TIMEOUT)
+                    return "登录超时，请重试或通过浏览器登录。"
+                }
+            } catch (error: GetCredentialException) {
+                if (!shouldUseBrowser(error)) {
+                    AppDiagnosticLogger.warn(CANCELLED, error)
+                    return "已取消 Google 登录。"
+                }
+                if (automatic && error is NoCredentialException) {
+                    AppDiagnosticLogger.warn(REQUEST_FAILED, error)
+                } else {
+                    AppDiagnosticLogger.error(REQUEST_FAILED, error)
+                }
+            } catch (error: GoogleIdTokenParsingException) {
+                AppDiagnosticLogger.error(PARSING_FAILED, error)
             }
-        } catch (error: GetCredentialException) {
-            if (shouldUseBrowser(error)) {
-                Log.i("Auth", "Opening Google web sign-in after ${error.javaClass.simpleName}")
-                browser()
-            } else onAuthCancelled("已取消 Google 登录。")
-        } catch (_: GoogleIdTokenParsingException) {
-            browser()
-        } catch (error: FirebaseException) {
-            onAuthError(googleLoginError(error))
+            if (automatic) return "请选择登录方式。"
+            AppDiagnosticLogger.info(WEB_FALLBACK)
+            browser = true
+            onBrowserFallback()
         }
+        if (withTimeoutOrNull(120_000L) { signInWithGoogleWebOAuth(activity) } == null) {
+            AppDiagnosticLogger.error(WEB_TIMEOUT)
+            return "浏览器登录超时，请返回后重试。"
+        }
+        return null
+    } catch (error: FirebaseException) {
+        AppDiagnosticLogger.error(if (browser) WEB_FAILED else NATIVE_FAILED, error)
+        return googleLoginError(error)
+    } catch (error: ActivityNotFoundException) {
+        AppDiagnosticLogger.error(NO_BROWSER_FOUND, error)
+        return NO_BROWSER
+    } catch (error: CancellationException) {
+        currentCoroutineContext().ensureActive()
+        AppDiagnosticLogger.warn(CANCELLED, error)
+        return "已取消 Google 登录。"
     }
 }
 
@@ -215,8 +191,8 @@ fun signOut(
         withContext(NonCancellable) {
             try {
                 credentialManager.clearCredentialState(ClearCredentialStateRequest())
-            } catch (_: androidx.credentials.exceptions.ClearCredentialException) {
-                Log.w("Auth", "Failed to clear credential state")
+            } catch (error: androidx.credentials.exceptions.ClearCredentialException) {
+                AppDiagnosticLogger.warn(CLEAR_FAILED, error)
             } finally {
                 Firebase.auth.signOut()
                 onSignOutComplete()

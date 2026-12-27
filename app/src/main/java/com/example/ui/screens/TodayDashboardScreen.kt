@@ -103,9 +103,9 @@ internal fun TodayDashboardScreen(
                 Spacer(Modifier.width(12.dp))
                 FilledTonalButton(onClick = onSync, contentPadding = PaddingValues(horizontal = 12.dp),
                     modifier = Modifier.testTag("today_sync")) {
-                    Icon(if (isGuest) Icons.Filled.CloudQueue else Icons.Filled.CloudDone, "云同步", Modifier.size(18.dp))
+                    Icon(if (isGuest) Icons.Filled.CloudQueue else Icons.Filled.AccountCircle, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(if (isGuest) "同步" else "已登录")
+                    Text(if (isGuest) "云同步" else "已登录")
                 }
             }
         }
@@ -119,13 +119,11 @@ internal fun TodayDashboardScreen(
                 modifier = Modifier.fillMaxWidth().padding(top = 10.dp))
         }
         item {
-            Text("今日待办", style = type.titleLarge)
-            Spacer(Modifier.height(12.dp))
             Surface(color = colors.primaryContainer, shape = MaterialTheme.shapes.large) {
                 Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(current?.promptTitle?.replaceFirst("【变式重炼】", "重练 · ") ?: if (thought) "今天的思考已完成" else "今天挑 1 道题，独立想透再看提示",
+                        Text(current?.promptTitle?.practiceTitle ?: if (thought) "今天的思考已完成" else "挑一道题，先自己想一想",
                             style = type.titleMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
                         if (current != null) {
                             val seconds = if (current.id == lastSessionId) focusSeconds else 0
@@ -170,7 +168,7 @@ internal fun TodayDashboardScreen(
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                             DropdownMenuItem(text = { Text("今天没做到 (-${habit.penaltyPoints})") },
                                 onClick = { menu = false; onSlip(habit) })
-                            DropdownMenuItem(text = { Text("查看校准建议") }, onClick = { menu = false; onCalibrate(habit) })
+                            DropdownMenuItem(text = { Text("查看调整建议") }, onClick = { menu = false; onCalibrate(habit) })
                         }
                     }
                 }

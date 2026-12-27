@@ -14,16 +14,16 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Troubleshoot
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
@@ -76,7 +76,8 @@ fun CrystalArchiveScreen(
     onLaunchReforge: (CrystallizationCard) -> Unit,
     onStartFromTeaser: (String, String) -> Unit,
     onSignOut: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    loadMessage: String? = null
 ) {
     val qiFeiColors = LocalQiFeiColors.current
     var query by rememberSaveable { mutableStateOf("") }
@@ -99,21 +100,38 @@ fun CrystalArchiveScreen(
     val counts = remember(cards, localDay) { CrystalArchiveEngine.buildRecentActivityCounts(cards, now) }
 
     var settings by rememberSaveable { mutableStateOf(false) }
+    var diagnostics by rememberSaveable { mutableStateOf(false) }
     var export by rememberSaveable { mutableStateOf(false) }
-    if (settings) AlertDialog(
+    if (diagnostics) {
+        DiagnosticLogDialog(onDismiss = { diagnostics = false })
+    } else if (settings) AlertDialog(
         onDismissRequest = { settings = false },
         title = { Text("设置") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                Text("账号与云同步", style = MaterialTheme.typography.titleMedium)
-                if (isGuestMode) {
-                    Text("游客数据保存在本机。登录 Google 账号后可在多台设备同步。")
-                    Button(onClick = { settings = false; onPromptGoogleSignIn() },
-                        modifier = Modifier.testTag("prompt_google_sync_button")) { Text("登录 Google 开启云同步") }
-                    TextButton(onClick = onSignOut, modifier = Modifier.testTag("exit_guest_mode_button")) { Text("返回登录页") }
-                } else {
-                    Text(userEmail ?: "已登录 Google 账号")
-                    OutlinedButton(onClick = onSignOut, modifier = Modifier.testTag("sign_out_button")) { Text("退出登录") }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("账号与云同步", style = MaterialTheme.typography.titleMedium)
+                    if (isGuestMode) {
+                        Text("游客数据只保存在本机。登录后可跨设备同步。")
+                        Button(onClick = { settings = false; onPromptGoogleSignIn() },
+                            modifier = Modifier.testTag("prompt_google_sync_button")) { Text("登录 Google 开启云同步") }
+                        TextButton(onClick = onSignOut, modifier = Modifier.testTag("exit_guest_mode_button")) { Text("返回登录页") }
+                    } else {
+                        Text(userEmail ?: "已登录 Google 账号")
+                        OutlinedButton(onClick = onSignOut, modifier = Modifier.testTag("sign_out_button")) { Text("退出登录") }
+                    }
+                }
+                Surface(
+                    onClick = { diagnostics = true },
+                    shape = MaterialTheme.shapes.large,
+                    modifier = Modifier.fillMaxWidth().testTag("archive_diagnostics")
+                ) {
+                    Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Filled.Troubleshoot, null, tint = MaterialTheme.colorScheme.primary)
+                        Text("排错日志与远程上报", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                        Icon(Icons.Filled.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
                 PermissionCenterCard()
             }
@@ -132,22 +150,26 @@ fun CrystalArchiveScreen(
         item(key = "header") {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("思维笔记", Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium)
-                IconButton(onClick = { export = true }, enabled = cards.isNotEmpty(), modifier = Modifier.testTag("archive_export")) {
+                if (cards.isNotEmpty()) IconButton(onClick = { export = true }, modifier = Modifier.testTag("archive_export")) {
                     Icon(Icons.Filled.IosShare, "导出 Markdown")
                 }
                 IconButton(onClick = { settings = true }, modifier = Modifier.testTag("archive_settings")) {
                     Icon(Icons.Filled.Settings, "设置")
                 }
             }
-            OutlinedTextField(value = query, onValueChange = { query = it }, singleLine = true,
+            if (cards.isNotEmpty()) OutlinedTextField(value = query, onValueChange = { query = it }, singleLine = true,
                 placeholder = { Text("搜索标题、卡点或复述") }, shape = MaterialTheme.shapes.medium,
-                modifier = Modifier.fillMaxWidth().testTag("archive_search"))
+                modifier = Modifier.fillMaxWidth().padding(top = 12.dp).testTag("archive_search"))
+        }
+        if (loadMessage != null) {
+            item { Text(loadMessage, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            return@LazyColumn
         }
         item(key = "activity") {
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("思考 ${profile?.totalThinkMinutes ?: 0} 分钟", style = MaterialTheme.typography.labelLarge)
                 Text("笔记 ${cards.size} 篇", style = MaterialTheme.typography.labelLarge)
-                Text("连胜保护 ${profile?.emberCount ?: 0}", style = MaterialTheme.typography.labelLarge)
+                Text("连胜保护 ${profile?.emberCount ?: 0} 次", style = MaterialTheme.typography.labelLarge)
             }
             val ink = MaterialTheme.colorScheme.primary
             val paper = MaterialTheme.colorScheme.outlineVariant
@@ -162,7 +184,7 @@ fun CrystalArchiveScreen(
                 }
             }
         }
-        item(key = "filters") {
+        if (cards.isNotEmpty()) item(key = "filters") {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 item {
                     FilterChip(selected = domain == null && !onlyUnripe, onClick = { domain = null; onlyUnripe = false },
@@ -179,7 +201,7 @@ fun CrystalArchiveScreen(
             }
         }
         if (cards.isEmpty()) item {
-            Text("完成一次思考和复述，就会在这里看到第一篇笔记。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("完成思考并通过复述后，第一篇笔记会自动保存在这里。", color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else if (filtered.isEmpty()) item {
             TextButton(onClick = { query = ""; domain = null; onlyUnripe = false }) { Text("没有匹配的笔记，清除筛选") }
         }
@@ -193,7 +215,7 @@ fun CrystalArchiveScreen(
                             color = MaterialTheme.colorScheme.primary)
                         if (card.unripeFruit) Text("待重练", style = MaterialTheme.typography.labelLarge, color = qiFeiColors.sealAccent)
                     }
-                    Text(card.title.replaceFirst("【变式重炼】", "重练 · "), style = MaterialTheme.typography.titleLarge)
+                    Text(card.title.practiceTitle, style = MaterialTheme.typography.titleLarge)
                     Text(card.ahaMoment, maxLines = if (open) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
                     if (card.unripeFruit) {
                         Row(verticalAlignment = Alignment.CenterVertically) {

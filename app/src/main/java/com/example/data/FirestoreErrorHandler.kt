@@ -1,9 +1,8 @@
 package com.example.data
 
-import android.util.Log
+import com.example.data.DiagnosticEvent.SYNC_FAILED
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
-import org.json.JSONObject
 
 enum class OperationType(val value: String) {
     CREATE("create"),
@@ -14,19 +13,9 @@ enum class OperationType(val value: String) {
     WRITE("write"),
 }
 
-fun handleFirestoreError(exception: Throwable, operationType: OperationType, path: String?): String {
-    val causes = generateSequence(exception) { it.cause }
-    val rootError = causes.firstOrNull { it is FirebaseFirestoreException }
-        ?: causes.firstOrNull { it !is CancellationException }
-        ?: exception
-
-    val errorInfoJson = JSONObject().apply {
-        put("error", (rootError as? FirebaseFirestoreException)?.code?.name ?: rootError.javaClass.simpleName)
-        put("operationType", operationType.value)
-        put("collection", path?.split('/')?.getOrNull(2) ?: "users")
-    }
-
-    val jsonString = errorInfoJson.toString()
-    Log.e("FirestoreError", "Firestore Error: $jsonString")
-    return jsonString
+fun handleFirestoreError(error: Throwable, operationType: OperationType) {
+    val firestoreError = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+    if (firestoreError == null && error is CancellationException) return
+    val rootError = firestoreError ?: (error as? Exception) ?: return
+    AppDiagnosticLogger.error(SYNC_FAILED, rootError, operationType)
 }

@@ -2,6 +2,7 @@ package com.example.data
 
 import android.content.Context
 import com.example.R
+import com.example.data.DiagnosticEvent.GUEST_IMPORTED
 import com.example.domain.BackgroundPolicy
 import com.example.domain.CrystallizationCard
 import com.example.domain.DebtStatus
@@ -89,14 +90,13 @@ class QiFeiRepository(
 
     private suspend fun <T> write(
         operation: OperationType,
-        collection: String = "",
         block: suspend (DocumentReference) -> T
     ): Result<T> = try {
         Result.success(block(userDoc(requireUserId())))
     } catch (e: CancellationException) {
         throw e
     } catch (e: FirebaseFirestoreException) {
-        handleFirestoreError(e, operation, "users/$owner/$collection")
+        handleFirestoreError(e, operation)
         Result.failure(e)
     } catch (e: IllegalStateException) {
         Result.failure(e)
@@ -175,12 +175,12 @@ class QiFeiRepository(
                 val review = it.copy(habitId = contracts.references[it.habitId] ?: it.habitId)
                 createMissing("reviews", it.id, review.toCreateMap(uid), it.createdAt, it.updatedAt)
             }
+            AppDiagnosticLogger.info(GUEST_IMPORTED, importedCount.toLong())
             GuestImport(importedCount, contracts.references)
         }
 
     override fun observeProfile(): Flow<UserProfile?> = flow {
         val uid = requireUserId()
-        val path = "users/$uid"
         emitAll(
             userDoc(uid).snapshots()
                 .map { snap ->
@@ -188,7 +188,7 @@ class QiFeiRepository(
                         snap.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)?.normalized()
                     } else null
                 }
-                .catch { error -> logAndRethrowFlowError(error, uid, OperationType.GET, path) }
+                .catch { error -> logAndRethrowFlowError(error, uid, OperationType.GET) }
         )
     }
 
@@ -206,7 +206,6 @@ class QiFeiRepository(
         limit: Long? = null
     ): Flow<List<T>> = flow {
         val uid = requireUserId()
-        val path = "users/$uid/$subcollection"
         emitAll(
             userDoc(uid).collection(subcollection)
                 .orderBy("updatedAt", Query.Direction.DESCENDING)
@@ -215,24 +214,16 @@ class QiFeiRepository(
                 .map { snapshot ->
                     snapshot.toObjects(clazz, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 }
-                .catch { error -> logAndRethrowFlowError(error, uid, OperationType.LIST, path) }
+                .catch { error -> logAndRethrowFlowError(error, uid, OperationType.LIST) }
         )
     }
 
     private fun logAndRethrowFlowError(
         error: Throwable,
         uid: String,
-        operationType: OperationType,
-        path: String
+        operationType: OperationType
     ): Nothing {
-        val firestoreError = generateSequence(error) { it.cause }
-            .filterIsInstance<FirebaseFirestoreException>()
-            .firstOrNull()
-        if (firestoreError == null && error is CancellationException) throw error
-        val exceptionToLog = firestoreError ?: (error as? Exception)
-        if (exceptionToLog != null && auth.currentUser?.uid == uid) {
-            handleFirestoreError(exceptionToLog, operationType, path)
-        }
+        if (auth.currentUser?.uid == uid) handleFirestoreError(error, operationType)
         throw error
     }
 
@@ -345,32 +336,32 @@ class QiFeiRepository(
     }
 
     override suspend fun createHabit(habit: HabitRule): Result<String> =
-        write(OperationType.CREATE, "habits") { user ->
+        write(OperationType.CREATE) { user ->
             val ref = user.collection("habits").document()
             ref.set(habit.toCreateMap(user.id)).await()
             ref.id
         }
 
     override suspend fun updateHabit(habitId: String, fields: Map<String, Any>): Result<Unit> =
-        write(OperationType.UPDATE, "habits") { user ->
+        write(OperationType.UPDATE) { user ->
             val ref = user.collection("habits").document(habitId)
             ref.update(fields + ("updatedAt" to FieldValue.serverTimestamp())).await()
         }
 
     override suspend fun deleteHabit(habitId: String): Result<Unit> =
-        write(OperationType.DELETE, "habits") { user ->
+        write(OperationType.DELETE) { user ->
             user.collection("habits").document(habitId).delete().await()
         }
 
     override suspend fun createSession(session: SocraticSession): Result<String> =
-        write(OperationType.CREATE, "sessions") { user ->
+        write(OperationType.CREATE) { user ->
             val ref = user.collection("sessions").document()
             ref.set(session.toCreateMap(user.id)).await()
             ref.id
         }
 
     override suspend fun updateSession(sessionId: String, fields: Map<String, Any>): Result<Unit> =
-        write(OperationType.UPDATE, "sessions") { user ->
+        write(OperationType.UPDATE) { user ->
             val ref = user.collection("sessions").document(sessionId)
             val payload = fields + ("updatedAt" to FieldValue.serverTimestamp())
             if ("state" in fields) {
@@ -398,33 +389,33 @@ class QiFeiRepository(
         }
 
     override suspend fun createCard(card: CrystallizationCard): Result<String> =
-        write(OperationType.CREATE, "cards") { user ->
+        write(OperationType.CREATE) { user ->
             val ref = user.collection("cards").document()
             ref.set(card.toCreateMap(user.id)).await()
             ref.id
         }
 
     override suspend fun createClue(clue: MultimodalClue): Result<String> =
-        write(OperationType.CREATE, "clues") { user ->
+        write(OperationType.CREATE) { user ->
             val ref = user.collection("clues").document()
             ref.set(clue.toCreateMap(user.id)).await()
             ref.id
         }
 
     override suspend fun deleteClue(clueId: String): Result<Unit> =
-        write(OperationType.DELETE, "clues") { user ->
+        write(OperationType.DELETE) { user ->
             user.collection("clues").document(clueId).delete().await()
         }
 
     override suspend fun createDebt(debt: PhysicalDebt): Result<String> =
-        write(OperationType.CREATE, "debts") { user ->
+        write(OperationType.CREATE) { user ->
             val ref = user.collection("debts").document()
             ref.set(debt.toCreateMap(user.id)).await()
             ref.id
         }
 
     override suspend fun updateDebt(debtId: String, completedAmount: Int, status: DebtStatus): Result<Unit> =
-        write(OperationType.UPDATE, "debts") { user ->
+        write(OperationType.UPDATE) { user ->
             user.collection("debts").document(debtId).update(mapOf(
                 "completedAmount" to completedAmount.coerceIn(0, 1000),
                 "status" to status.name,

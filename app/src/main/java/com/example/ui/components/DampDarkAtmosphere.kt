@@ -3,7 +3,6 @@ package com.example.ui.components
 import android.Manifest
 import android.graphics.Bitmap
 import android.graphics.Matrix
-import android.util.Log
 import android.util.Size
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -320,7 +319,7 @@ fun DampCleansingValveBanner(
     if (showCamDeniedDialog) {
         PermissionRationaleAndSettingsDialog(
             title = "需要前置相机权限以启用动态滤镜",
-            purposeExplanation = "低迷状态的前置动态滤镜仅在本地屏幕叠加低帧冷色调画面，绝不录制或上传任何视频/图像，自律分恢复即立刻关闭。",
+            purposeExplanation = "动态背景只在本机显示前置相机画面，不录制、不上传。自律分达标后自动关闭。",
             settingsHint = "若系统未弹出授权窗，请前往系统「应用权限」中开启「相机」权限，返回后即可开启。",
             showRetryRequest = true,
             onRetryRequest = { liveCamPermLauncher.launch(Manifest.permission.CAMERA) },
@@ -377,12 +376,12 @@ fun DampCleansingValveBanner(
                 trackColor = MaterialTheme.colorScheme.surfaceVariant
             )
 
-            if (!expanded) return@Column
             Text(
                 text = "完成一次思考或运动补打卡，+5 分。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            if (!expanded) return@Column
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -431,7 +430,7 @@ fun DampCleansingValveBanner(
             ) {
                 Icon(
                     imageVector = Icons.Filled.Shield,
-                    contentDescription = "本地隐私沙盒保证",
+                    contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(14.dp)
                 )
@@ -480,11 +479,11 @@ fun FrontCameraSnapCaptureDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("本地前置定格抓拍") },
+        title = { Text("拍摄背景照片") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "照片仅保存至本机应用私有沙盒并叠加暗绿冷滤镜，绝不上传云端，自律分达标后立即物理销毁。",
+                    text = "背景照片只在本机加密保存，不会上传。自律分达标后立即删除。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -493,11 +492,11 @@ fun FrontCameraSnapCaptureDialog(
                         onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                     ) {
-                        Text("授权前置相机权限")
+                        Text("允许使用前置相机")
                     }
                     if (permissionDeniedOnce) {
                         Text(
-                            text = "未能获取相机权限。若系统未弹出授权窗口（OPPO/安卓连续拒绝后会被系统屏蔽），请点击下方按钮前往系统应用权限页手动开启「相机」，返回本页后会自动生效。",
+                            text = "未获得相机权限。若系统不再弹窗，请在「应用权限」中开启相机，再返回启悱。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
@@ -542,8 +541,7 @@ fun FrontCameraSnapCaptureDialog(
                                 override fun onCaptureSuccess(image: ImageProxy) {
                                     val oriented = try {
                                         image.consumeFrontSnap()
-                                    } catch (e: RuntimeException) {
-                                        Log.e("FrontCameraSnap", "Bitmap convert failed", e)
+                                    } catch (_: RuntimeException) {
                                         null
                                     }
                                     main.execute {
@@ -559,7 +557,7 @@ fun FrontCameraSnapCaptureDialog(
                                 override fun onError(exception: ImageCaptureException) {
                                     main.execute {
                                         capturing = false
-                                        captureError = "抓拍失败：${exception.localizedMessage}"
+                                        captureError = "拍摄失败（错误码 ${exception.imageCaptureError}），请重试。"
                                     }
                                 }
                             }
@@ -568,7 +566,7 @@ fun FrontCameraSnapCaptureDialog(
                     enabled = ready && !capturing,
                     modifier = Modifier.heightIn(min = 48.dp)
                 ) {
-                    Text(if (capturing) "正在处理定格…" else "定格存入本地沙盒")
+                    Text(if (capturing) "正在处理照片…" else "拍摄并保存到本机")
                 }
             }
         },

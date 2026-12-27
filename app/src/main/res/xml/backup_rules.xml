@@ -2,4 +2,7 @@
 <full-backup-content>
     <exclude domain="file" path="qifei_private_sandbox" />
     <exclude domain="file" path="qifei_private_sandbox/" />
+    <exclude domain="file" path="qifei_logs" />
+    <exclude domain="file" path="qifei_logs/" />
+    <exclude domain="file" path="datastore/qifei_diagnostics.preferences_pb" />
 </full-backup-content>
