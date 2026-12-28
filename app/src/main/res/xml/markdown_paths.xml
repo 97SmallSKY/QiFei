@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
+    <files-path name="note_media" path="qifei_note_media/" />
     <cache-path name="markdown" path="markdown/" />
     <cache-path name="diagnostics" path="qifei_logs/" />
     <cache-path name="apk_updates" path="apk_updates/" />

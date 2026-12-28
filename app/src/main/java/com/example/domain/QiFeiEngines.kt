@@ -1,5 +1,6 @@
 package com.example.domain
 
+import com.example.data.stripMediaAndMarkdownForPlainText
 import java.util.Calendar
 import java.util.TimeZone
 import kotlin.math.roundToInt
@@ -364,7 +365,7 @@ object SocraticStateEngine {
     }
 
     fun effortDraftProgress(draftText: String, stuckPoint: String, track: DifficultyTrack): EffortProgress {
-        val normalized = (draftText + stuckPoint).filterNot { it.isWhitespace() }
+        val normalized = stripMediaAndMarkdownForPlainText("$draftText\n$stuckPoint").filterNot { it.isWhitespace() }
         return EffortProgress(
             currentChars = normalized.length,
             minChars = if (track == DifficultyTrack.BASELINE) 8 else 15,

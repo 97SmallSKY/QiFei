@@ -178,14 +178,13 @@ class JournalAndGoalStore(private val file: File) {
 }
 
 internal object MemoChecklist {
-    val task = Regex("""^\s*- \[([ xX])\] (.*)$""")
-    private val heading = Regex("""^#{1,6} +""")
+    val task = Regex("""^\s*(?:- )?\[([ xX]?)\] (.*)$""")
 
     fun toggleLine(content: String, lineIndex: Int): String {
         val lines = content.split('\n').toMutableList()
         val line = lines.getOrNull(lineIndex) ?: return content
         val mark = task.matchEntire(line.removeSuffix("\r"))?.groups?.get(1) ?: return content
-        lines[lineIndex] = line.replaceRange(mark.range, if (mark.value == " ") "x" else " ")
+        lines[lineIndex] = line.replaceRange(mark.range, if (mark.value.isBlank()) "x" else " ")
         return lines.joinToString("\n")
     }
 
@@ -194,7 +193,7 @@ internal object MemoChecklist {
 
     fun displayTitle(memo: QuickMemo): String = memo.title.ifBlank {
         val first = memo.content.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().trimStart()
-        (task.matchEntire(first)?.groupValues?.get(2) ?: first.replaceFirst(heading, "")).trimEnd()
+        stripMediaAndMarkdownForPlainText(first).trim()
     }
 
     fun previewBody(memo: QuickMemo) = if (memo.title.isNotBlank()) memo.content else
