@@ -83,7 +83,9 @@
 
 ## 自动化构建与发版
 
-在项目根目录运行 `./scripts/release_apk.sh`（构建与发布脚本）。准备 Python 3、Java 17 或更高版本、Android SDK 和原安装包使用的签名文件。默认构建 `debug`，沿用手机已安装版本的签名。正式发布还需要 GitHub CLI（命令行工具），先用 `gh auth login` 登录并确认 `origin` 指向启悱仓库。
+在项目根目录运行 `./scripts/release_apk.sh`（构建与发布脚本）。准备 Python 3、Java 17 或更高版本、Android SDK 和原安装包使用的签名文件。默认构建 `debug`，沿用手机已安装版本的签名。
+
+正式发布前，用 `gh auth login` 登录 GitHub 命令行工具，再用 `git remote get-url --push --all origin` 查看推送地址。脚本只允许一个推送地址，且必须指向 [97SmallSKY/QiFei](https://github.com/97SmallSKY/QiFei)。查询、新建和覆盖发布记录都固定使用启悱仓库，不受 `GH_REPO` 环境变量影响。
 
 ```bash
 # 查看选项或预演下一次升级，不写文件
@@ -101,7 +103,9 @@
 
 脚本默认运行 `testDebugUnitTest`（调试版单元测试），再构建安装包。脚本用同一时刻写入安装包构建时间和版本说明的发布时间。脚本使用 `apksigner` 验签、用 `aapt2` 检查禁用权限，工具缺失时会提示跳过。当前版本默认输出 `dist/QiFei-v1.5.0-debug.apk` 和 `dist/latest.json`。使用自建下载地址时，需要把安装包和版本说明文件放到自建服务器。
 
-默认发布要求工作区干净。`--version` 更新版本名、README 标题并将构建号加一，`--version-code` 可指定构建号，也能单独使用。即使指定 `--skip-publish`，版本参数仍会修改本地文件。正式发布时脚本自动提交版本改动、推送当前分支并上传安装包。未提供说明时，脚本使用最近一个 `v*` 标签之后的非合并提交标题。
+默认发布要求工作区干净。`--version` 更新版本名、README 标题并将构建号加一，`--version-code` 可指定构建号，也能单独使用。即使指定 `--skip-publish`，版本参数仍会修改本地文件。正式发布时脚本自动提交版本改动、推送当前分支并上传安装包。
+
+发布说明会写入 `dist/latest.json`，正式发布时也会显示在 GitHub 上。`--notes-file` 只应指定可公开的文件。脚本会拒绝读取项目根目录的 `.env` 和指向同一文件的链接。未提供说明时，脚本使用最近一个 `v*` 标签之后的非合并提交标题。
 
 使用 `--variant release` 前请确认签名一致。`--skip-tests` 跳过测试。`--allow-dirty` 允许未提交改动并关闭自动提交，发布的安装包可能与远端代码不同。已有同名发布时脚本默认退出，只有加上 `--overwrite` 才会替换同名附件并更新标题和说明。
 

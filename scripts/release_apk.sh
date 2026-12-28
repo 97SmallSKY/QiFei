@@ -4,13 +4,13 @@ set -euo pipefail
 usage() {
   cat <<'HELP'
 用法：./scripts/release_apk.sh [选项]
-默认测试并构建 debug 安装包，推送当前分支并发布 GitHub Release。
+默认测试并构建 debug 安装包，推送当前分支并在 97SmallSKY/QiFei 发布 GitHub Release。
   --version X.Y.Z       更新版本名和 README 标题，构建号默认加一
   --version-code N      指定正整数构建号，也可单独使用
   --variant debug|release  默认 debug，覆盖安装需要沿用原签名
   --title 文本          默认 QiFei v<版本名>
   --notes 文本          发布说明，默认取最近 v* 标签之后的非合并提交
-  --notes-file 路径     从文件读取发布说明，与 --notes 二选一
+  --notes-file 路径     从公开文件读取发布说明，与 --notes 二选一，禁止使用项目 .env
   --apk-base-url URL    自建 HTTPS 下载目录，默认使用 GitHub 附件
   --skip-tests          跳过单元测试
   --skip-publish        只在本地生成 dist/ 下的 APK 和 latest.json，不提交
@@ -52,18 +52,30 @@ while (($#)); do
 done
 [[ $variant == debug || $variant == release ]] || die "构建类型只能为 debug 或 release"
 [[ -z $notes_file || -z ${notes:-} ]] || die "--notes 和 --notes-file 只能选一个"
+project_dir="$(dirname "$0")/.."
 if [[ -n $notes_file ]]; then
   [[ -f $notes_file && -r $notes_file ]] || die "无法读取发布说明文件"
+  [[ ! $notes_file -ef "$project_dir/.env" ]] || die "禁止使用项目 .env 作为发布说明"
   notes=$(cat < "$notes_file")
 fi
-cd "$(dirname "$0")/.."
+cd "$project_dir"
 command -v python3 >/dev/null || die "需要 Python 3"
+repo=97SmallSKY/QiFei
+repo_url="https://github.com/$repo"
 if (( !dry_run && !skip_publish )); then
+  # origin 可单独配置推送地址。只接受唯一的启悱推送目标。
+  origin=$(git remote get-url --push --all origin) || die "无法读取 origin 推送地址"
+  origin=${origin%/}
+  case "${origin%.git}" in
+    "$repo_url"|"git@github.com:$repo"|"ssh://git@github.com/$repo") ;;
+    *) die "origin 必须只推送到 $repo_url" ;;
+  esac
   if (( !allow_dirty )); then
     changes=$(git status --porcelain)
     [[ -z $changes ]] || die "请先提交工作区改动，或指定 --allow-dirty"
   fi
-  gh auth status >/dev/null 2>&1 || die "请安装 GitHub CLI 并运行 gh auth login"
+  export GH_HOST=github.com
+  gh auth status --hostname github.com >/dev/null 2>&1 || die "请安装 GitHub CLI 并运行 gh auth login"
 fi
 
 versions=$(python3 - "$version" "$code" "$base_url" <<'PY'
@@ -96,7 +108,6 @@ tag="v$version"
 title=${title:-QiFei $tag}
 filename="QiFei-$tag-$variant.apk"
 DIST_APK="dist/$filename"
-repo_url=https://github.com/97SmallSKY/QiFei
 base_url=${base_url:-$repo_url/releases/download/$tag}
 apk_url="${base_url%/}/$filename"
 assemble=assembleDebug
@@ -105,6 +116,11 @@ flags=(--no-daemon --no-configuration-cache)
 printf '启悱 %s（构建号 %s，%s）\n' "$tag" "$code" "$variant"
 if (( dry_run )); then
   echo "预演，不会写文件或执行发布"
+  if (( !skip_publish )); then
+    echo "核对 origin 唯一推送目标为 $repo_url"
+    echo "gh auth status --hostname github.com"
+    echo "gh api repos/$repo/releases/tags/$tag --silent"
+  fi
   if (( bump && !skip_publish && !allow_dirty )); then
     echo "git add app/build.gradle.kts README.md"
     echo "git commit -m 'chore(release): bump version to $tag'"
@@ -114,13 +130,12 @@ if (( dry_run )); then
   echo "校验签名、权限和 SHA-256，输出 $DIST_APK 和 dist/latest.json"
   echo "下载地址 $apk_url"
   if (( !skip_publish )); then
-    echo "gh auth status"
     echo "git push origin HEAD"
     if (( overwrite )); then
-      echo "已有发布时执行 gh release upload $tag $DIST_APK --clobber"
-      echo "gh release edit $tag --title <标题> --notes-file -"
+      echo "已有发布时执行 gh release upload $tag $DIST_APK --repo $repo --clobber"
+      echo "gh release edit $tag --repo $repo --title <标题> --notes-file -"
     fi
-    echo "新建时执行 gh release create $tag $DIST_APK --target HEAD提交号 --title <标题> --notes-file -"
+    echo "新建时执行 gh release create $tag $DIST_APK --repo $repo --target HEAD提交号 --title <标题> --notes-file -"
   fi
   exit 0
 fi
@@ -161,7 +176,7 @@ if [[ -n $tools ]]; then export PATH="$tools:$PATH"; fi
 
 existing=0
 if (( !skip_publish )); then
-  if result=$(gh api "repos/{owner}/{repo}/releases/tags/$tag" --silent 2>&1); then
+  if result=$(gh api "repos/$repo/releases/tags/$tag" --silent 2>&1); then
     (( overwrite )) || die "$tag 已发布。如需替换附件，请使用 --overwrite"
     existing=1
   elif [[ $result != *"HTTP 404"* ]]; then
@@ -255,10 +270,10 @@ if (( !skip_publish )); then
   commit=$(git rev-parse HEAD)
   git push origin HEAD
   if (( existing )); then
-    gh release upload "$tag" "$DIST_APK" --clobber
-    printf '%s' "$notes" | gh release edit "$tag" --title "$title" --notes-file -
+    gh release upload "$tag" "$DIST_APK" --repo "$repo" --clobber
+    printf '%s' "$notes" | gh release edit "$tag" --repo "$repo" --title "$title" --notes-file -
   else
-    printf '%s' "$notes" | gh release create "$tag" "$DIST_APK" --target "$commit" --title "$title" --notes-file -
+    printf '%s' "$notes" | gh release create "$tag" "$DIST_APK" --repo "$repo" --target "$commit" --title "$title" --notes-file -
   fi
   echo "GitHub Release：$repo_url/releases/tag/$tag"
 else
