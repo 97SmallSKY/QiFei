@@ -134,6 +134,30 @@ class Wave1SecurityAndLogicTest {
     )
 
     @Test
+    fun delayedStopOfPreviousPageDoesNotEndTheNewPage() {
+        shadowOf(context.getSystemService(AppOpsManager::class.java)).setMode(
+            AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName, AppOpsManager.MODE_ALLOWED)
+        val usage = shadowOf(context.getSystemService(UsageStatsManager::class.java))
+        val cutoff = Calendar.getInstance().apply { clear(); set(2026, 11, 27, 23, 30) }.timeInMillis
+        fun page(seconds: Int, type: Int, instance: Int, name: String) {
+            usage.addEvent(EventBuilder.buildEvent().setPackage("com.tencent.mm").setClass(name)
+                .setInstanceId(instance).setTimeStamp(cutoff + seconds * 1000).setEventType(type).build())
+        }
+        page(0, Event.ACTIVITY_RESUMED, 1, "Inbox")
+        page(60, Event.ACTIVITY_PAUSED, 1, "Inbox")
+        page(61, Event.ACTIVITY_RESUMED, 2, "Chat")
+        page(62, Event.ACTIVITY_STOPPED, 1, "Inbox")
+        page(600, Event.ACTIVITY_PAUSED, 2, "Chat")
+        page(601, Event.ACTIVITY_RESUMED, 3, "Chat")
+        page(602, Event.ACTIVITY_STOPPED, 2, "Chat")
+        page(661, Event.ACTIVITY_PAUSED, 3, "Chat")
+        val report = EarlySleepBacktrackVerifier.auditLastNightSleep(context, nowMs = cutoff + 8 * 3600_000L)
+        assertEquals(659L, report.totalActiveSeconds)
+        assertTrue(report.violated)
+        assertEquals("23:41", report.lastActiveTimeLabel)
+    }
+
+    @Test
     fun preSleepAndLateAppsAreClippedNamedAndSummarizedAcrossMidnight() {
         val cutoff = Calendar.getInstance().apply { clear(); set(2026, 11, 27, 23, 30) }.timeInMillis
         val samples = mutableListOf<UsageEventSample>()

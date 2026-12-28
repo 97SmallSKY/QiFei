@@ -159,7 +159,9 @@ data class DailySleepInsight(
     }
 }
 
-data class UsageEventSample(val packageName: String, val eventType: Int, val timeStamp: Long)
+data class UsageEventSample(
+    val packageName: String, val eventType: Int, val timeStamp: Long, val className: String? = null
+)
 
 /**
  * Early sleep backtracking verifier using Android UsageStatsManager.queryEvents().
@@ -269,7 +271,7 @@ object EarlySleepBacktrackVerifier {
             while (events.hasNextEvent()) {
                 events.getNextEvent(event)
                 val pkg = event.packageName.orEmpty()
-                add(UsageEventSample(pkg, event.eventType, event.timeStamp))
+                add(UsageEventSample(pkg, event.eventType, event.timeStamp, event.className))
             }
         }
         val report = computeSleepAuditFromSamples(
@@ -294,11 +296,13 @@ object EarlySleepBacktrackVerifier {
         val after = mutableMapOf<String, Long>()
         var briefWakeups = 0
         var last: Long? = null
-        var active: String? = null
+        // Android 公开接口只提供页面类名。同类页面连续打开时，先把停止事件配给已暂停的页面。
+        val paused = mutableMapOf<Pair<String, String?>, Int>()
+        var active: Pair<String, String?>? = null
         var start = 0L
 
         fun finish(end: Long) {
-            val pkg = active ?: return
+            val pkg = active?.first ?: return
             active = null
             val pre = minOf(end, windowStartMs) - maxOf(start, preStart)
             if (pre >= 30_000) before[pkg] = (before[pkg] ?: 0L) + pre
@@ -310,17 +314,26 @@ object EarlySleepBacktrackVerifier {
             }
         }
 
-        for ((pkg, type, time) in samples.sortedBy { it.timeStamp }) {
+        for ((pkg, type, time, className) in samples.sortedBy { it.timeStamp }) {
             if (time >= windowEndMs) break
+            val page = pkg to className
             when (type) {
-                UsageEvents.Event.ACTIVITY_RESUMED -> if (pkg != active) {
+                UsageEvents.Event.ACTIVITY_RESUMED -> if (page != active) {
                     finish(time)
                     if (pkg.isNotEmpty() && pkg !in IGNORED_PACKAGES && pkg != selfPackage) {
                         start = time
-                        active = pkg
+                        active = page
                     }
                 }
-                UsageEvents.Event.ACTIVITY_PAUSED, UsageEvents.Event.ACTIVITY_STOPPED -> if (pkg == active) finish(time)
+                UsageEvents.Event.ACTIVITY_PAUSED -> {
+                    paused[page] = (paused[page] ?: 0) + 1
+                    if (page == active) finish(time)
+                }
+                UsageEvents.Event.ACTIVITY_STOPPED -> {
+                    val count = paused[page] ?: 0
+                    if (count > 0) paused[page] = count - 1
+                    else if (page == active) finish(time)
+                }
                 UsageEvents.Event.SCREEN_NON_INTERACTIVE, UsageEvents.Event.KEYGUARD_SHOWN,
                 UsageEvents.Event.DEVICE_SHUTDOWN -> finish(time)
             }
@@ -373,7 +386,7 @@ internal fun generateSandboxKey(alias: String): SecretKey {
  * Strictly local-only privacy sandbox for DAMP_DARK front-camera snapshots.
  * Never uploaded to Firestore or any external server; physically destroyed when ruleScore recovers.
  */
-class LocalPrivacySandbox(private val context: Context, ownerId: String? = null) {
+open class LocalPrivacySandbox(private val context: Context, ownerId: String? = null) {
 
     private companion object {
         const val KEYSTORE = "AndroidKeyStore"
@@ -513,6 +526,7 @@ class LocalPrivacySandbox(private val context: Context, ownerId: String? = null)
     private fun habitSuccessKey(habitId: String) = stringPreferencesKey("${prefix}habit_success_date_$habitId")
 
     private fun historyKey(id: String) = stringPreferencesKey("${prefix}habit_checkins_$id")
+    private val pendingKey = stringPreferencesKey("${prefix}pending_habit_write")
     private val undoKey = stringPreferencesKey("${prefix}habit_undo")
 
     private fun history(prefs: Preferences, id: String): List<Long> {
@@ -535,6 +549,7 @@ class LocalPrivacySandbox(private val context: Context, ownerId: String? = null)
                     it.name.startsWith("${prefix}habit_checkins_") || it.name.startsWith("${prefix}habit_success_date_")
                 }.forEach { prefs.remove(it) }
                 prefs.remove(undoKey)
+                prefs.remove(pendingKey)
                 prefs.remove(sleepAuditKey)
             }
             checkIns.forEach { (id, times) -> saveHistory(prefs, id, times) }
@@ -581,10 +596,30 @@ class LocalPrivacySandbox(private val context: Context, ownerId: String? = null)
 
     val habitActions = context.qifeiPrefs.data.map { it[undoKey] }.distinctUntilChanged().map { actions(it) }
 
-    suspend fun appendHabitCheckIn(habitId: String, epochMs: Long, action: LastHabitActionUndo? = null) {
+    // 同一账号一次只结算一笔。独立保存待核对的凭据，保留原始历史直到确认冲正。
+    internal suspend fun savePendingHabitWrite(action: LastHabitActionUndo, reversing: Boolean) {
+        context.qifeiPrefs.edit { prefs ->
+            prefs[pendingKey] = JSONObject().put("reversing", reversing)
+                .put("receipts", encodeActions(listOfNotNull(action, action.nextSameDay))).toString()
+        }
+    }
+
+    internal suspend fun pendingHabitWrite(): Pair<LastHabitActionUndo, Boolean>? {
+        val raw = context.qifeiPrefs.data.first()[pendingKey] ?: return null
+        val pending = JSONObject(raw)
+        val records = actions(pending.getString("receipts"))
+        return records.first().copy(nextSameDay = records.getOrNull(1)) to pending.getBoolean("reversing")
+    }
+
+    internal suspend fun discardPendingHabitWrite() {
+        context.qifeiPrefs.edit { it.remove(pendingKey) }
+    }
+
+    open suspend fun appendHabitCheckIn(habitId: String, epochMs: Long, action: LastHabitActionUndo? = null) {
         context.qifeiPrefs.edit { prefs ->
             if (action?.wasSuccess != false) saveHistory(prefs, habitId, history(prefs, habitId) + epochMs)
             if (action != null) {
+                prefs.remove(pendingKey)
                 val recent = actions(prefs).filter { ledgerDay(epochMs) - ledgerDay(it.checkinTimestampMs) < 365 }
                 prefs[undoKey] = encodeActions(recent + action)
                 action.auditDate?.let { prefs[sleepAuditKey] = it }
@@ -592,13 +627,11 @@ class LocalPrivacySandbox(private val context: Context, ownerId: String? = null)
         }
     }
 
-    // 先保存本机撤销结果。记账失败时仅还原本次编辑的键，保留同时修改的偏好。
-    suspend fun removeLastHabitCheckIn(habitId: String, action: LastHabitActionUndo? = null): suspend () -> Unit {
-        val keys = listOf(historyKey(habitId), habitSuccessKey(habitId), undoKey, sleepAuditKey)
-        val before = context.qifeiPrefs.data.first()
+    suspend fun removeLastHabitCheckIn(habitId: String, action: LastHabitActionUndo? = null) {
         context.qifeiPrefs.edit { prefs ->
             if (action?.wasSuccess != false) saveHistory(prefs, habitId, history(prefs, habitId).dropLast(1))
             if (action != null) {
+                prefs.remove(pendingKey)
                 val remaining = actions(prefs).filterNot { it.entryId == action.entryId }
                 prefs[undoKey] = encodeActions(remaining.map { record ->
                     if (record.entryId != action.nextSameDay?.entryId) record else record.copy(
@@ -608,14 +641,6 @@ class LocalPrivacySandbox(private val context: Context, ownerId: String? = null)
                     )
                 })
                 if (action.auditDate != null && action.auditDate == prefs[sleepAuditKey]) prefs.remove(sleepAuditKey)
-            }
-        }
-        return {
-            context.qifeiPrefs.edit { prefs ->
-                for (key in keys) {
-                    val value = before[key]
-                    if (value == null) prefs.remove(key) else prefs[key] = value
-                }
             }
         }
     }

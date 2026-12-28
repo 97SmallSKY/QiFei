@@ -16,6 +16,7 @@ import com.example.data.QiFeiDataSource
 import com.example.data.ScoreAction
 import com.example.data.streakSelection
 import com.example.data.HabitCheckIn
+import com.example.data.LastHabitActionUndo
 import com.example.data.LocalGuestQiFeiRepository
 import com.example.data.LocalPrivacySandbox
 import com.example.domain.*
@@ -34,6 +35,7 @@ import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.*
@@ -166,6 +168,53 @@ class HabitCadenceAndUndoTest {
         return repo.observeHabits().first().single { it.id == id }
     }
 
+    private suspend fun passArticulation() {
+        val session = SocraticSession(promptTitle = "复述练习", state = SocraticState.FEYNMAN_POLISH.name)
+        val id = repo.createSession(session).getOrThrow()
+        vm.savePassedArticulation(requireNotNull(repo.observeProfile().first()), session.copy(id = id),
+            CrystallizationCard(title = session.promptTitle, finalArticulation = "完整复述"))
+    }
+
+    @Test
+    fun snapCleanupFailureKeepsTheEarnedProgressAndReportsTheFailure() = runBlocking {
+        repo.ensureUserProfileInitialized(null).getOrThrow()
+        repo.applyRuleScoreChange(requireNotNull(repo.observeProfile().first()), -25, "准备恢复", "",
+            LedgerSourceModule.MANUAL_PLEDGE).getOrThrow()
+        open()
+        val weekly = repo.observeHabits().first().single { it.title == "深度思考" }
+        // 用非空目录模拟无法删除的抓拍文件。
+        val snap = File(context.filesDir, "qifei_private_sandbox/damp_snap.enc")
+        snap.mkdirs()
+        File(snap, "occupied").writeText("test")
+        passArticulation()
+        assertEquals(1, vm.privacySandbox.observeHabitCheckInHistory(weekly.id).first().size)
+        assertTrue(vm.feedback.value.errorMessage.orEmpty().contains("抓拍清理失败"))
+        assertEquals(60, repo.observeProfile().first()?.ruleScore)
+    }
+
+    @Test
+    fun localWriteFailureRestoresOnlyTheFailedGoalAndContinuesCrediting() = runBlocking {
+        repo.ensureUserProfileInitialized(null).getOrThrow()
+        val first = repo.createHabit(HabitRule(title = "推演", unit = "题/天", moduleType = "DEEP_THINKING")).getOrThrow()
+        val weekly = repo.observeHabits().first().single { it.title == "深度思考" }.id
+        val storageFailure = object : LocalPrivacySandbox(context) {
+            override suspend fun appendHabitCheckIn(habitId: String, epochMs: Long, action: LastHabitActionUndo?) {
+                if (habitId == first) throw java.io.IOException("无法写入打卡时间")
+                super.appendHabitCheckIn(habitId, epochMs, action)
+            }
+        }
+        vm = QiFeiViewModel(context, "游客", repo, privacySandbox = storageFailure)
+        vm.profileState.first { it is DataState.Success && it.data != null }
+        passArticulation()
+        val snapshot = repo.loadSnapshotForMigration()
+        assertEquals(0, snapshot.habits.single { it.id == first }.recentSuccesses)
+        assertTrue(vm.privacySandbox.observeHabitCheckInHistory(first).first().isEmpty())
+        assertEquals(1, snapshot.habits.single { it.id == weekly }.recentSuccesses)
+        assertEquals(1, vm.privacySandbox.observeHabitCheckInHistory(weekly).first().size)
+        assertEquals(5, snapshot.ledger.single().delta)
+        assertTrue(vm.feedback.value.errorMessage.orEmpty().contains("推演"))
+    }
+
     @Test
     fun passingArticulationAdvancesAllActiveGoalsOnlyUpToQuotaAndScoresOnce() = runBlocking {
         open()
@@ -218,21 +267,176 @@ class HabitCadenceAndUndoTest {
         }
     }
 
+    private fun interceptScore(
+        intercept: suspend (ScoreAction?, suspend () -> Result<Boolean>) -> Result<Boolean>
+    ) = object : QiFeiDataSource by repo {
+        override suspend fun applyRuleScoreChange(
+            currentProfile: UserProfile, delta: Int, reason: String, evidenceSummary: String,
+            sourceModule: LedgerSourceModule, provisional: Boolean, addedThinkMinutes: Int,
+            addedEpiphanies: Int, updateStreak: Boolean, succeededStreak: Boolean,
+            spawnPhysicalDebtOnViolation: Boolean, action: ScoreAction?
+        ): Result<Boolean> = intercept(action) {
+            repo.applyRuleScoreChange(currentProfile, delta, reason, evidenceSummary, sourceModule,
+                provisional, addedThinkMinutes, addedEpiphanies, updateStreak, succeededStreak,
+                spawnPhysicalDebtOnViolation, action)
+        }
+    }
+
+    @Test
+    fun committedCheckInAndUndoCanTakeSixteenSecondsToReturn() = runBlocking {
+        val dispatcher = UnconfinedTestDispatcher()
+        Dispatchers.setMain(dispatcher)
+        repo.ensureUserProfileInitialized(null).getOrThrow()
+        val habit = manual()
+        val waiting = kotlinx.coroutines.channels.Channel<Unit>(1)
+        vm = QiFeiViewModel(context, "游客", interceptScore { _, commit ->
+            val result = commit()
+            waiting.send(Unit)
+            delay(16_000)
+            result
+        })
+        withTimeout(5000) {
+            vm.profileState.first { it is DataState.Success && it.data != null }
+            for (checkIn in listOf(true, false)) {
+                if (checkIn) vm.recordHabitSuccess(habit) else vm.undoLastHabitAction(habit.id)
+                waiting.receive()
+                while (vm.pendingHabitOps.value.isNotEmpty()) {
+                    dispatcher.scheduler.advanceUntilIdle()
+                    delay(5)
+                }
+                message()
+                assertEquals(if (checkIn) 85 else 80, repo.observeProfile().first()?.ruleScore)
+                assertEquals(checkIn, vm.privacySandbox.observeHabitCheckInHistory(habit.id).first().isNotEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun lostCommitResponseIsCheckedAgainstTheOriginalLedgerId() = runBlocking {
+        repo.ensureUserProfileInitialized(null).getOrThrow()
+        val habit = manual()
+        vm = QiFeiViewModel(context, "游客", interceptScore { _, commit ->
+            commit().getOrThrow()
+            Result.failure(java.net.SocketTimeoutException("回执丢失"))
+        })
+        vm.profileState.first { it is DataState.Success && it.data != null }
+        vm.recordHabitSuccess(habit)
+        message()
+        val entry = repo.observeLedger().first().single()
+        assertEquals(entry.id, vm.privacySandbox.habitActions.first().single().entryId)
+        vm.undoLastHabitAction(habit.id)
+        message()
+        assertEquals(listOf("undo_${entry.id}", entry.id), repo.observeLedger().first().map { it.id })
+        assertTrue(vm.privacySandbox.observeHabitCheckInHistory(habit.id).first().isEmpty())
+        assertTrue(vm.privacySandbox.habitActions.first().isEmpty())
+    }
+
+    @Test
+    fun retryAfterAnUnconfirmedRejectionChecksTheLedgerAndPerformsOneUndo() = runBlocking {
+        repo.ensureUserProfileInitialized(null).getOrThrow()
+        val habit = manual()
+        var offline = true
+        val source = interceptScore { action, commit ->
+            if (offline && action is LastHabitActionUndo) Result.failure(java.io.IOException("网络中断"))
+            else commit()
+        }
+        vm = QiFeiViewModel(context, "游客", object : QiFeiDataSource by source {
+            override fun observeLedger(limit: Int?) = if (offline) kotlinx.coroutines.flow.flow<List<ScoreLedgerEntry>> {
+                throw java.io.IOException("账本暂不可读")
+            } else repo.observeLedger(limit)
+        })
+        withTimeout(5000) {
+            vm.profileState.first { it is DataState.Success && it.data != null }
+            vm.recordHabitSuccess(habit)
+            message()
+            vm.undoLastHabitAction(habit.id)
+            vm.feedback.first { it.errorMessage != null }
+            vm.pendingHabitOps.first { it.isEmpty() }
+            assertEquals(1, vm.privacySandbox.habitActions.first().size)
+            offline = false
+            vm.undoLastHabitAction(habit.id)
+            vm.pendingHabitOps.first { it.isEmpty() }
+            assertEquals(80, repo.observeProfile().first()?.ruleScore)
+            assertTrue(vm.privacySandbox.habitActions.first().isEmpty())
+        }
+    }
+
+    @Test
+    fun restartBeforeReversalKeepsTheOriginalCreditAndAllowsRetry() = runBlocking {
+        repo.ensureUserProfileInitialized(null).getOrThrow()
+        val habit = manual()
+        val waiting = CompletableDeferred<Unit>()
+        vm = QiFeiViewModel(context, "游客", interceptScore { action, commit ->
+            if (action is LastHabitActionUndo) {
+                waiting.complete(Unit)
+                awaitCancellation()
+            }
+            commit()
+        })
+        withTimeout(5000) {
+            vm.profileState.first { it is DataState.Success && it.data != null }
+            vm.recordHabitSuccess(habit)
+            message()
+            val receipt = vm.privacySandbox.habitActions.first().single()
+            vm.undoLastHabitAction(habit.id)
+            waiting.await()
+            vm.viewModelScope.cancel()
+            open()
+            assertEquals(85, repo.observeProfile().first()?.ruleScore)
+            assertEquals(receipt, vm.privacySandbox.habitActions.first().single())
+            assertEquals(listOf(receipt.checkinTimestampMs), vm.privacySandbox.observeHabitCheckInHistory(habit.id).first())
+            vm.undoLastHabitAction(habit.id)
+            message()
+            assertEquals(80, repo.observeProfile().first()?.ruleScore)
+            assertTrue(vm.privacySandbox.habitActions.first().isEmpty())
+        }
+    }
+
+    @Test
+    fun undoKeepsTheReceiptUntilConfirmationAndReconcilesOnRestart() = runBlocking {
+        repo.ensureUserProfileInitialized(null).getOrThrow()
+        val habit = manual()
+        val beforeCommit = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val afterCommit = CompletableDeferred<Unit>()
+        vm = QiFeiViewModel(context, "游客", interceptScore { action, commit ->
+            if (action !is LastHabitActionUndo) commit() else {
+                beforeCommit.complete(Unit)
+                release.await()
+                commit().getOrThrow()
+                afterCommit.complete(Unit)
+                awaitCancellation()
+            }
+        })
+        withTimeout(5000) {
+            vm.profileState.first { it is DataState.Success && it.data != null }
+            vm.recordHabitSuccess(habit)
+            message()
+            val receipt = vm.privacySandbox.habitActions.first().single()
+            val disk = LocalPrivacySandbox(context)
+            vm.undoLastHabitAction(habit.id)
+            beforeCommit.await()
+            assertTrue(vm.pendingHabitOps.value.getValue(habit.id).isEmpty())
+            assertEquals(listOf(receipt.checkinTimestampMs), disk.observeHabitCheckInHistory(habit.id).first())
+            assertEquals(receipt, disk.habitActions.first().single())
+            release.complete(Unit)
+            afterCommit.await()
+            vm.viewModelScope.cancel()
+            open()
+            disk.habitActions.first { it.isEmpty() }
+            assertTrue(disk.observeHabitCheckInHistory(habit.id).first().isEmpty())
+            assertEquals(80, repo.observeProfile().first()?.ruleScore)
+            assertEquals(2, repo.observeLedger().first().size)
+        }
+    }
+
     @Test
     fun optimisticCheckInAndUndoRollBackWhenRepositoryRejectsWrite() = runBlocking {
         repo.ensureUserProfileInitialized(null).getOrThrow()
         val habit = manual()
         val gate = kotlinx.coroutines.channels.Channel<Boolean>()
-        val delayed = object : QiFeiDataSource by repo {
-            override suspend fun applyRuleScoreChange(
-                currentProfile: UserProfile, delta: Int, reason: String, evidenceSummary: String,
-                sourceModule: LedgerSourceModule, provisional: Boolean, addedThinkMinutes: Int,
-                addedEpiphanies: Int, updateStreak: Boolean, succeededStreak: Boolean,
-                spawnPhysicalDebtOnViolation: Boolean, action: ScoreAction?
-            ): Result<Boolean> = if (gate.receive()) repo.applyRuleScoreChange(currentProfile, delta,
-                reason, evidenceSummary, sourceModule, provisional, addedThinkMinutes, addedEpiphanies,
-                updateStreak, succeededStreak, spawnPhysicalDebtOnViolation, action)
-                else Result.failure(java.io.IOException("保存失败"))
+        val delayed = interceptScore { _, commit ->
+            if (gate.receive()) commit() else Result.failure(java.io.IOException("保存失败"))
         }
         vm = QiFeiViewModel(context, "游客", delayed)
         withTimeout(5000) {

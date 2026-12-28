@@ -217,7 +217,10 @@ class QiFeiViewModel(
                 }
             }
             val res = repository.ensureUserProfileInitialized(displayName)
-            if (res.isSuccess) refreshSleepInsight()
+            if (res.isSuccess) {
+                refreshSleepInsight()
+                habitCheckInMutex.withLock { reconcilePendingHabit() }
+            }
             res.onFailure { e ->
                 postError(e.localizedMessage ?: "初始化书院档案失败")
             }
@@ -696,31 +699,50 @@ class QiFeiViewModel(
                 action = SessionCompletion(session, card)
             )
         }.getOrElse { return postError("结晶未能保存，请核对闭关进度后重试。") }
-        if (recovered && !clearLocalSnap()) return
         creditVerifiedHabits(HabitCompletionMode.AUTO_DEEP_THINKING, "深度思考",
-            "结晶蓄火成功！规则分 +5，已生成个人认知结晶卡与明日引子。" +
-                if (recovered) "已重回安全线并清除本地抓拍。" else "")
+            "结晶蓄火成功！规则分 +5，已生成个人认知结晶卡与明日引子。", recovered)
     }
 
     // 练习、抽查和账单已经分别结算。只追加周期进度，不生成第二笔账或手动撤销凭据。
-    private suspend fun creditVerifiedHabits(mode: HabitCompletionMode, name: String, message: String) {
+    private suspend fun creditVerifiedHabits(
+        mode: HabitCompletionMode, name: String, message: String, recovered: Boolean
+    ) {
+        val failures = mutableListOf<String>()
+        var credited = false
         habitCheckInMutex.withLock {
             val now = System.currentTimeMillis()
             val active = repository.observeHabits().first().filter {
                 it.resolvedStatus() == HabitStatus.ACTIVE && it.completionMode() == mode
             }
             val history = privacySandbox.observeHabitCheckInHistory(active.map { it.id }).first()
-            var credited = false
             for (habit in active) {
                 val cadence = HabitCadence.fromHabit(habit)
                 if (cadence.progressInCurrentPeriod(history.getValue(habit.id), now).completed) continue
-                repository.updateHabit(habit.id, mapOf("recentSuccesses" to (habit.recentSuccesses + 1).coerceAtMost(1000)))
-                    .getOrElse { return postError("已结算规则分，$name 进度未能保存，请核对记录。") }
-                privacySandbox.appendHabitCheckIn(habit.id, now)
-                credited = true
+                val count = (habit.recentSuccesses + 1).coerceAtMost(1000)
+                if (repository.updateHabit(habit.id, mapOf("recentSuccesses" to count)).isFailure) {
+                    failures += "「${habit.title}」"
+                    continue
+                }
+                try {
+                    privacySandbox.appendHabitCheckIn(habit.id, now)
+                    credited = true
+                } catch (_: IOException) {
+                    val restored = count == habit.recentSuccesses || repository.updateHabit(
+                        habit.id, mapOf("recentSuccesses" to habit.recentSuccesses)
+                    ).isSuccess
+                    failures += "「${habit.title}」" + if (restored) "" else "（近期成功次数未能恢复）"
+                }
             }
-            postBanner(message + if (credited) "已自动计入${name}进度。" else "")
         }
+        val result = message + if (credited) "已自动计入${name}进度。" else ""
+        val warning = buildString {
+            if (failures.isNotEmpty()) append("${failures.joinToString("、")}进度未能保存。")
+            if (recovered && !withContext(snapIo) { privacySandbox.destroyLocalSnap() }) {
+                append("本地抓拍清理失败，请检查设备存储。")
+            }
+        }
+        if (warning.isNotEmpty()) postError(result + warning)
+        else postBanner(result + if (recovered) "已重回安全线并清除本地抓拍。" else "")
     }
 
     // ==================== 2. MULTIMODAL INGESTION PIPELINE ====================
@@ -924,10 +946,7 @@ class QiFeiViewModel(
         clearMessages()
         viewModelScope.launch {
             try {
-                withTimeout(15_000L) { write() }
-            } catch (_: TimeoutCancellationException) {
-                currentCoroutineContext().ensureActive()
-                postError("未收到保存确认，请联网核对账本后再试。")
+                write()
             } catch (_: IOException) {
                 postError("本机保存失败，请检查存储空间后重试。")
             } finally {
@@ -937,7 +956,7 @@ class QiFeiViewModel(
     }
 
     fun recordHonestSlip(habit: HabitRule) {
-        submitOnce("slip:${habit.id}") { settleHabit(habit, false) }
+        optimisticHabitWrite(habit.id, history.value[habit.id].orEmpty()) { settleHabit(habit, false) }
     }
 
     fun refreshSleepInsight(nowMs: Long = System.currentTimeMillis()) =
@@ -984,9 +1003,58 @@ class QiFeiViewModel(
         }
     }
 
+    // 事务可能已经提交，即使客户端没收到回执也不能直接恢复旧进度。
+    private suspend fun writeHabitScore(write: suspend () -> Result<Boolean>): Result<Boolean> = try {
+        write()
+    } catch (timeout: TimeoutCancellationException) {
+        currentCoroutineContext().ensureActive()
+        Result.failure(timeout)
+    } catch (failure: IOException) {
+        Result.failure(failure)
+    }
+
+    private suspend fun habitCommitted(receipt: LastHabitActionUndo, reversing: Boolean): Boolean? {
+        val id = if (reversing) receipt.reversalId else receipt.entryId
+        val entry = if (repository is QiFeiRepository) {
+            repository.readLedgerEntry(id).getOrElse { return null }
+        } else {
+            val entries = repository.observeLedger(limit = null).catch { error ->
+                if (error !is IOException) throw error
+            }.firstOrNull() ?: return null
+            entries.find { it.id == id }
+        } ?: return false
+        // 首笔日账编号由日期决定，还要核对记账内容。
+        return if (reversing) entry.evidenceSummary == "冲正原记录 ${receipt.entryId}"
+        else entry.reason.endsWith("：${receipt.habitTitle}") && entry.scoreBefore == receipt.previousScore &&
+            entry.scoreAfter - entry.scoreBefore == receipt.deltaApplied
+    }
+
+    // 启动或再次操作前只核对未完成的本机写入，绝不重新记分。
+    private suspend fun reconcilePendingHabit(): Boolean {
+        try {
+            val (receipt, reversing) = privacySandbox.pendingHabitWrite() ?: return true
+            when (habitCommitted(receipt, reversing)) {
+                null -> postError("上次记账尚未确认，请联网后再试。")
+                false -> {
+                    privacySandbox.discardPendingHabitWrite()
+                    return true
+                }
+                true -> {
+                    if (reversing) privacySandbox.removeLastHabitCheckIn(receipt.habitId, receipt)
+                    else privacySandbox.appendHabitCheckIn(receipt.habitId, receipt.checkinTimestampMs, receipt)
+                    postBanner("已按账本恢复「${receipt.habitTitle}」的进度。")
+                }
+            }
+        } catch (_: IOException) {
+            postError("无法核对上次打卡，请检查本机存储后重试。")
+        }
+        return false
+    }
+
     private suspend fun settleHabit(habit: HabitRule, success: Boolean, report: EarlySleepAuditReport? = null) {
         if (habit.resolvedStatus() != HabitStatus.ACTIVE) return postError("请先启用习惯「${habit.title}」再打卡。")
         habitCheckInMutex.withLock {
+            if (!reconcilePendingHabit()) return
             val now = System.currentTimeMillis()
             val auditDate = report?.windowEndMs?.let { habitDateKey(Date(it)) }
             val cadence = HabitCadence.fromHabit(habit)
@@ -1014,15 +1082,33 @@ class QiFeiViewModel(
                 else -> "契约违约自报"
             }
             val action = HabitCheckIn(habit.id, now)
-            val recovered = repository.applyRuleScoreChange(
-                currentProfile = profile,
-                delta = if (success) habit.rewardPoints else -habit.penaltyPoints,
-                reason = "$reason：${habit.title}",
-                evidenceSummary = report?.let { "${it.checkedWindowLabel} 有效亮屏 ${it.totalActiveSeconds} 秒" } ?: if (success) "完成 1 次 · ${cadence.formatSummary()} · ${habit.targetDesc}"
-                    else "主动记录未完成，生成 20 个深蹲的运动补打卡。",
-                sourceModule = source, updateStreak = true, succeededStreak = success,
-                spawnPhysicalDebtOnViolation = !success, action = action
-            ).getOrElse { return postError(it.localizedMessage ?: "打卡未保存，请重试。") }
+            val result = writeHabitScore {
+                repository.applyRuleScoreChange(
+                    currentProfile = profile,
+                    delta = if (success) habit.rewardPoints else -habit.penaltyPoints,
+                    reason = "$reason：${habit.title}",
+                    evidenceSummary = report?.let { "${it.checkedWindowLabel} 有效亮屏 ${it.totalActiveSeconds} 秒" } ?: if (success) "完成 1 次 · ${cadence.formatSummary()} · ${habit.targetDesc}"
+                        else "主动记录未完成，生成 20 个深蹲的运动补打卡。",
+                    sourceModule = source, updateStreak = true, succeededStreak = success,
+                    spawnPhysicalDebtOnViolation = !success, action = action
+                )
+            }
+            result.onFailure { failure ->
+                // 仓库在事务读完原习惯后分配编号，读之前失败不会产生账目。
+                val receipt = try {
+                    action.receipt.copy(auditDate = auditDate)
+                } catch (_: UninitializedPropertyAccessException) {
+                    return postError(failure.localizedMessage ?: "打卡未保存，请重试。")
+                }
+                when (habitCommitted(receipt, reversing = false)) {
+                    true -> Unit // 档案观察器负责清理已恢复的抓拍。
+                    false -> return postError("打卡未保存，请重试。")
+                    null -> {
+                        privacySandbox.savePendingHabitWrite(receipt, reversing = false)
+                        return postError("打卡结果尚未确认，请联网核对，勿重复打卡。")
+                    }
+                }
+            }
             val undo = action.receipt.copy(auditDate = auditDate)
             try {
                 privacySandbox.appendHabitCheckIn(habit.id, now, undo)
@@ -1034,6 +1120,7 @@ class QiFeiViewModel(
                 return postError(if (reversed.isSuccess) "本机保存失败，已撤销记分。"
                     else "本机保存和分数撤销均失败，请核对账本，勿重复打卡。")
             }
+            val recovered = result.getOrDefault(false)
             if (recovered && !clearLocalSnap()) return
             checkHabitCalibration(habit.copy(
                 recentSuccesses = (undo.previousRecentSuccesses + if (success) 1 else 0).coerceAtMost(1000),
@@ -1052,6 +1139,7 @@ class QiFeiViewModel(
         val times = history.value[id].orEmpty()
         optimisticHabitWrite(id, if (last?.wasSuccess == false) times else times.dropLast(1)) {
             habitCheckInMutex.withLock {
+                if (!reconcilePendingHabit()) return@optimisticHabitWrite
                 val profile = currentProfileOrNull() ?: return@optimisticHabitWrite postError("档案尚未加载，请稍后重试。")
                 val actions = privacySandbox.habitActions.first()
                 val original = actions.lastOrNull { habitId == null || it.habitId == habitId } ?: run {
@@ -1086,19 +1174,31 @@ class QiFeiViewModel(
                     ledgerDay(it.checkinTimestampMs) == ledgerDay(original.checkinTimestampMs)
                 })
                 val reason = if (undo.wasSuccess) "撤销误打卡" else "撤销误记未完成"
-                val restore = privacySandbox.removeLastHabitCheckIn(undo.habitId, undo)
-                var committed = false
-                val recovered = try {
+                privacySandbox.savePendingHabitWrite(undo, reversing = true)
+                val result = writeHabitScore {
                     repository.applyRuleScoreChange(
                         currentProfile = profile, delta = -undo.deltaApplied,
                         reason = "$reason：${undo.habitTitle}", evidenceSummary = "冲正原记录 ${undo.entryId}",
                         sourceModule = LedgerSourceModule.MANUAL_PLEDGE,
                         spawnPhysicalDebtOnViolation = false, action = undo
-                    ).onSuccess { committed = true }
-                } finally {
-                    if (!committed) withContext(NonCancellable) { restore() }
-                }.getOrElse { return@optimisticHabitWrite postError(it.localizedMessage ?: "撤销失败，请重试。") }
-                if (recovered && !clearLocalSnap()) return@optimisticHabitWrite
+                    )
+                }
+                result.onFailure { failure ->
+                    when (habitCommitted(undo, reversing = true)) {
+                        true -> Unit
+                        false -> {
+                            privacySandbox.discardPendingHabitWrite()
+                            return@optimisticHabitWrite postError(failure.localizedMessage ?: "撤销失败，请重试。")
+                        }
+                        null -> return@optimisticHabitWrite postError("撤销结果尚未确认，已保留原打卡，请联网核对。")
+                    }
+                }
+                try {
+                    privacySandbox.removeLastHabitCheckIn(undo.habitId, undo)
+                } catch (_: IOException) {
+                    return@optimisticHabitWrite postError("账本已冲正，本机记录清理失败，重新打开时将再次核对。")
+                }
+                if (result.getOrDefault(false) && !clearLocalSnap()) return@optimisticHabitWrite
                 if (feedback.value.calibrationDialog?.first?.id == undo.habitId) dismissCalibrationDialog()
                 postBanner("已撤销「${undo.habitTitle}」的记录")
             }
@@ -1186,7 +1286,7 @@ class QiFeiViewModel(
                 result.withinBudget -> 3
                 else -> -6
             }
-            if (delta != 0) {
+            val recovered = if (delta != 0) {
                 val settle = saveAiResult {
                     repository.applyRuleScoreChange(
                         currentProfile = profile,
@@ -1199,15 +1299,14 @@ class QiFeiViewModel(
                         spawnPhysicalDebtOnViolation = delta < 0
                     )
                 }
-                val recovered = settle.getOrElse {
+                settle.getOrElse {
                     postError("回执已核验，规则分未能入账，请核对账本。")
                     return@launchAi
                 }
-                if (recovered && !clearLocalSnap()) return@launchAi
-            }
+            } else false
             if (!isPenaltyTransferCheck && result.verified && result.withinBudget) {
-                creditVerifiedHabits(HabitCompletionMode.AUTO_SPENDING_BUDGET, "预算控制", result.verdictMessage)
-            } else postBanner(result.verdictMessage)
+                creditVerifiedHabits(HabitCompletionMode.AUTO_SPENDING_BUDGET, "预算控制", result.verdictMessage, recovered)
+            } else if (!recovered || clearLocalSnap()) postBanner(result.verdictMessage)
         }
     }
 
@@ -1290,10 +1389,9 @@ class QiFeiViewModel(
                 postError("抽查结果和规则分未能保存，请核对记录。")
                 return@launchAi
             }
-            if (recovered && !clearLocalSnap()) return@launchAi
             if (grade.passed) creditVerifiedHabits(HabitCompletionMode.AUTO_DELAYED_REVIEW, "记忆抽查",
-                "微抽查通过！剩余 +${item.provisionalPoints} 分已转正：${grade.feedback}")
-            else postBanner("抽查未通过（-${item.provisionalPoints}）：${grade.feedback}")
+                "微抽查通过！剩余 +${item.provisionalPoints} 分已转正：${grade.feedback}", recovered)
+            else if (!recovered || clearLocalSnap()) postBanner("抽查未通过（-${item.provisionalPoints}）：${grade.feedback}")
         }
     }
 

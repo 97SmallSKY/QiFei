@@ -41,7 +41,9 @@ data class HabitReminderConfig(
                 HabitPeriodType.WEEKLY -> HabitReminderMode.WEEKLY_BUFFER
                 HabitPeriodType.MONTHLY, HabitPeriodType.CUSTOM_DAYS -> HabitReminderMode.PERIOD_END_BUFFER
             }
-            return HabitReminderConfig(settings.habitEveningReminderEnabled, settings.habitForced, mode)
+            val enabled = mode == HabitReminderMode.WEEKLY_BUFFER ||
+                (mode == HabitReminderMode.DAILY_TIMES && habit.title == "按时吃药") || settings.habitEveningReminderEnabled
+            return HabitReminderConfig(enabled, settings.habitForced, mode)
         }
 
         internal fun read(json: JSONObject): HabitReminderConfig = with(json) {

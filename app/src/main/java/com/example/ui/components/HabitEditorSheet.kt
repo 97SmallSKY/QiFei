@@ -93,7 +93,7 @@ internal fun HabitEditorSheet(
     val store = remember(context) { ReminderSettingsStore(context) }
     val settings by store.settings.collectAsStateWithLifecycle(initialValue = ReminderSettings())
     val configs by remember(owner) { store.configs(owner) }.collectAsStateWithLifecycle(initialValue = null)
-    val draft = habit.copy(moduleType = module.name, unit = cadence.encodeUnit(),
+    val draft = habit.copy(title = title.trim(), moduleType = module.name, unit = cadence.encodeUnit(),
         sleepCutoffHour = cutoff / 60, sleepCutoffMinute = cutoff % 60)
     val defaultReminder = HabitReminderConfig.forHabit(draft, settings)
     var reminderJson by rememberSaveable(mode, period) { mutableStateOf<String?>(null) }

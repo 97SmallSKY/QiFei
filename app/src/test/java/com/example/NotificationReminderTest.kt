@@ -91,6 +91,22 @@ class NotificationReminderTest {
     }
 
     @Test
+    fun legacyEveningSwitchDoesNotDisableMedicineOrWeeklyDefaults() = runBlocking {
+        val scheduler = ReminderScheduler(context)
+        val settings = ReminderSettings(habitEveningReminderEnabled = false)
+        scheduler.saveSettings(settings)
+        val medicine = HabitRule(id = "med", title = "按时吃药", moduleType = "DEEP_THINKING", unit = "次/天")
+        val weekly = medicine.copy(id = "weekly", title = "深度思考", unit = "题/周", targetValue = 2)
+        val queue = shadowOf(context.getSystemService(AlarmManager::class.java)!!)
+        scheduler.updateReminders("guest_local", listOf(medicine, weekly), emptySet(), emptyList())
+        assertEquals(2, queue.scheduledAlarms.size)
+        scheduler.saveHabitReminder("guest_local", "med", HabitReminderConfig(enabled = false))
+        assertEquals(1, queue.scheduledAlarms.size)
+        scheduler.saveSettings(settings.copy(remindersEnabled = false))
+        assertTrue(queue.scheduledAlarms.isEmpty())
+    }
+
+    @Test
     fun sleepTracksCutoffAndWeeklyAndPeriodRemindersUseCalendarDays() {
         fun at(day: Int, h: Int, m: Int = 0) = Calendar.getInstance().apply {
             clear()

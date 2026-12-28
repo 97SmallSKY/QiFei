@@ -358,6 +358,24 @@ private fun QiFeiRoot(
     }
 }
 
+internal fun nextDashboardRefresh(nowMs: Long, deadlines: List<Long>): Pair<Long, Boolean> {
+    val clock = Calendar.getInstance().apply {
+        timeInMillis = nowMs
+        set(Calendar.HOUR_OF_DAY, 6)
+        set(Calendar.MINUTE, 30)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }
+    val morning = clock.timeInMillis
+    if (morning <= nowMs) {
+        clock.add(Calendar.DATE, 1)
+        clock.set(Calendar.HOUR_OF_DAY, 0)
+        clock.set(Calendar.MINUTE, 0)
+    }
+    val next = deadlines.fold(clock.timeInMillis) { at, task -> if (task > nowMs) minOf(task, at) else at }
+    return next to (next == morning)
+}
+
 @Composable
 private fun QiFeiAuthenticatedShell(
     sharedText: String?,
@@ -439,15 +457,9 @@ private fun QiFeiAuthenticatedShell(
         val deadlines = reviews.map { it.unlockEpochMs } + cards.map { it.nextReforgeEpochMs }
         while (true) {
             value = System.currentTimeMillis()
-            val midnight = Calendar.getInstance().apply {
-                add(Calendar.DATE, 1)
-                set(Calendar.HOUR_OF_DAY, 0)
-                set(Calendar.MINUTE, 0)
-                set(Calendar.SECOND, 0)
-                set(Calendar.MILLISECOND, 0)
-            }.timeInMillis
-            val next = deadlines.filter { it in (value + 1) until midnight }.minOrNull() ?: midnight
+            val (next, refreshSleep) = nextDashboardRefresh(value, deadlines)
             delay(next - value)
+            if (refreshSleep) vm.refreshSleepInsight()
         }
     }
     val times by vm.history.collectAsStateWithLifecycle()

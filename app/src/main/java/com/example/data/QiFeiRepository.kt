@@ -313,6 +313,11 @@ class QiFeiRepository(
         it.update("backgroundPolicy", policy.name, "updatedAt", FieldValue.serverTimestamp()).await()
     }
 
+    // 提交回执丢失时只读原编号，不能把离线缓存中的缺失当成提交失败。
+    internal suspend fun readLedgerEntry(id: String): Result<ScoreLedgerEntry?> = write(OperationType.GET) { user ->
+        user.collection("scoreLedger").document(id).get(Source.SERVER).await().toObject(ScoreLedgerEntry::class.java)
+    }
+
     // 账本只追加。已撤销的首笔不能占住当天连胜，再次打卡时使用新的日账编号。
     private suspend fun CollectionReference.streakWindow(today: Int): Pair<Int?, DocumentReference> {
         val ordered = orderBy(FieldPath.documentId(), Query.Direction.DESCENDING)
