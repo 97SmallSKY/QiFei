@@ -14,7 +14,7 @@ usage() {
   --apk-base-url URL    自建 HTTPS 下载目录，默认使用 GitHub 附件
   --skip-tests          跳过单元测试
   --skip-publish        只在本地生成 dist/ 下的 APK 和 latest.json，不提交
-  --overwrite           替换同名 Release 附件并更新标题和说明
+  --overwrite           覆盖同名 APK 并更新标题和说明，已有不同名 APK 时退出
   --allow-dirty         允许未提交改动，不自动提交版本修改，只推送已有提交
   --dry-run             只预览，不修改文件、不构建、不推送
   -h, --help            显示帮助
@@ -119,7 +119,8 @@ if (( dry_run )); then
   if (( !skip_publish )); then
     echo "核对 origin 唯一推送目标为 $repo_url"
     echo "gh auth status --hostname github.com"
-    echo "gh api repos/$repo/releases/tags/$tag --silent"
+    echo "gh api repos/$repo/releases/tags/$tag --jq '.assets[].name'"
+    if (( overwrite )); then echo "若已有文件名与 $filename 不同的 APK，停止发布"; fi
   fi
   if (( bump && !skip_publish && !allow_dirty )); then
     echo "git add app/build.gradle.kts README.md"
@@ -176,8 +177,14 @@ if [[ -n $tools ]]; then export PATH="$tools:$PATH"; fi
 
 existing=0
 if (( !skip_publish )); then
-  if result=$(gh api "repos/$repo/releases/tags/$tag" --silent 2>&1); then
+  if result=$(gh api "repos/$repo/releases/tags/$tag" --jq '.assets[].name' 2>&1); then
     (( overwrite )) || die "$tag 已发布。如需替换附件，请使用 --overwrite"
+    # 启悱下载首个 APK，--clobber 只替换同名附件。
+    while IFS= read -r asset; do
+      if [[ $asset == *.[aA][pP][kK] && $asset != "$filename" ]]; then
+        die "构建类型冲突：$tag 已有 $asset，本次为 $filename。请沿用原安装包文件名或发布新版本。"
+      fi
+    done <<< "$result"
     existing=1
   elif [[ $result != *"HTTP 404"* ]]; then
     die "无法查询 GitHub 发布记录，请检查网络和仓库权限"
