@@ -72,6 +72,17 @@ class AiProviderStoreTest {
     }
 
     @Test
+    fun accountChooserKeepsOnlyLanguageAndNeverForwardsQueryOrFragmentTokens() {
+        val chooser = buildGoogleAccountChooserUrl(
+            "https://gemini.google.com/u/1/app/chat?hl=zh&access_token=querySecret&code=privateCode#access_token=fragmentSecret"
+        ).toHttpUrl()
+        assertEquals("https://gemini.google.com/app/chat?hl=zh", chooser.queryParameter("continue"))
+        for (secret in listOf("querySecret", "privateCode", "fragmentSecret")) {
+            assertFalse(chooser.toString().contains(secret))
+        }
+    }
+
+    @Test
     fun legacyEncryptedWebProfileDefaultsToBrowserThenRemembersWorkspace() = runBlocking {
         val legacy = """{"guest_local":{"active":"old","profiles":{"old":{
             "name":"旧网页","type":"WEB_BRIDGE","baseUrl":"","model":"","webUrl":"https://chatgpt.com/"

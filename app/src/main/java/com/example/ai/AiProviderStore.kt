@@ -109,8 +109,11 @@ fun AiProfileConfig.resolvedWebLaunchUrl(): String {
 fun buildGoogleAccountChooserUrl(targetUrl: String): String {
     val url = targetUrl.toHttpUrlOrNull()
     require(url != null && url.isGoogleSite) { "请选择不含账号密码的 Google HTTPS 地址。" }
+    // 账号选择页会收到完整的 continue 地址，查询参数只保留语言，片段不转发。
+    val continueUrl = url.googleTarget().query(null).fragment(null)
+    url.queryParameter("hl")?.let { continueUrl.addQueryParameter("hl", it) }
     return "https://accounts.google.com/AccountChooser".toHttpUrl().newBuilder()
-        .setQueryParameter("continue", url.googleTarget().build().toString()).build().toString()
+        .setQueryParameter("continue", continueUrl.build().toString()).build().toString()
 }
 
 class AiProviderStore internal constructor(
