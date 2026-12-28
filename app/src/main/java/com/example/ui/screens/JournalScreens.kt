@@ -2,7 +2,6 @@ package com.example.ui.screens
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -20,22 +19,25 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.*
+import com.example.ui.components.MarkdownBlock
+import com.example.ui.components.RichMarkdownBlockEditor
+import com.example.ui.components.buildInlineMarkdownAnnotatedString
+import com.example.ui.components.parseMarkdownBlocks
 import com.example.ui.theme.LocalQiFeiColors
 import java.io.IOException
 import java.text.SimpleDateFormat
@@ -83,6 +85,16 @@ private fun DeleteRecord(message: String, dismiss: () -> Unit, delete: () -> Uni
 internal fun PaperDialog(dismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     Dialog(onDismissRequest = dismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        val view = LocalView.current
+        val light = !LocalQiFeiColors.current.isDampDark
+        SideEffect {
+            (view.parent as? DialogWindowProvider)?.window?.let { window ->
+                WindowInsetsControllerCompat(window, view).apply {
+                    isAppearanceLightStatusBars = light
+                    isAppearanceLightNavigationBars = light
+                }
+            }
+        }
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Column(Modifier.statusBarsPadding().navigationBarsPadding().imePadding(), content = content)
         }
@@ -143,12 +155,17 @@ private fun MemoMenu(memo: QuickMemo, pin: (() -> Unit)? = null, delete: (() -> 
     }
 }
 
+private fun List<MarkdownBlock>.mediaSummary(): String {
+    val counts = filterIsInstance<MarkdownBlock.Media>().groupingBy { it.kind }.eachCount()
+    return counts.entries.joinToString(" ") { (kind, count) -> "$count ${kind.label}" }
+}
+
 @Composable
-private fun TaskLine(match: MatchResult, tag: String, toggle: () -> Unit) {
-    val checked = match.groupValues[1] != " "
+private fun TaskLine(task: MarkdownBlock.Todo, tag: String, toggle: () -> Unit) {
+    val checked = task.checked
     Row(verticalAlignment = Alignment.CenterVertically) {
         Checkbox(checked, { toggle() }, Modifier.size(32.dp).testTag(tag))
-        Text(match.groupValues[2], style = MaterialTheme.typography.bodyMedium,
+        Text(buildInlineMarkdownAnnotatedString(task.text), style = MaterialTheme.typography.bodyMedium,
             color = if (checked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
             textDecoration = if (checked) TextDecoration.LineThrough else null,
             maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -165,11 +182,10 @@ internal fun MemoEditorDialog(store: JournalAndGoalStore, memo: QuickMemo?, dism
     val colors = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
     val journal by store.records.collectAsStateWithLifecycle()
-    val bodyFocus = remember { FocusRequester() }
     val initial = remember(memo) { memo ?: QuickMemo(UUID.randomUUID().toString(), "", MemoMood.CALM,
         createdAtMs = System.currentTimeMillis(), updatedAtMs = 0) }
     var title by rememberSaveable { mutableStateOf(initial.title) }
-    var body by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(initial.content)) }
+    var body by rememberSaveable { mutableStateOf(initial.content) }
     var mood by rememberSaveable { mutableStateOf(initial.mood) }
     var pinned by rememberSaveable { mutableStateOf(initial.pinned) }
     var tags by rememberSaveable { mutableStateOf(initial.tags) }
@@ -178,8 +194,8 @@ internal fun MemoEditorDialog(store: JournalAndGoalStore, memo: QuickMemo?, dism
     var remove by remember { mutableStateOf(false) }
     val save = rememberSaveAction()
     val allTags = (tags + tagInput.split(Regex("[,，#\\s]+")).filter { it.isNotBlank() }).distinct()
-    val draft = initial.copy(title = title, content = body.text, tags = allTags, mood = mood, pinned = pinned)
-    val hasText = title.isNotBlank() || body.text.isNotBlank()
+    val draft = initial.copy(title = title, content = body, tags = allTags, mood = mood, pinned = pinned)
+    val hasText = title.isNotBlank() || body.isNotBlank()
     fun leave() {
         if (!hasText || draft == initial) dismiss()
         else save {
@@ -209,9 +225,8 @@ internal fun MemoEditorDialog(store: JournalAndGoalStore, memo: QuickMemo?, dism
             MemoMenu(draft, delete = if (memo == null) null else ({ remove = true }))
             TextButton(::leave, Modifier.testTag("memo_save"), enabled = hasText) { Text("保存便签") }
         }
-        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            val page = maxHeight
-            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp)) {
+        RichMarkdownBlockEditor(body, { body = it }, "memo_content", Modifier.weight(1f),
+            fullPage = true, memoPanel = ::togglePanel, header = {
                 val titleStyle = type.headlineSmall.copy(fontWeight = FontWeight.Bold, color = colors.onBackground)
                 BasicTextField(title, { title = it }, Modifier.fillMaxWidth().testTag("memo_title").padding(top = 16.dp),
                     singleLine = true, textStyle = titleStyle, cursorBrush = SolidColor(colors.primary),
@@ -222,9 +237,14 @@ internal fun MemoEditorDialog(store: JournalAndGoalStore, memo: QuickMemo?, dism
                         }
                     })
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("${stamp(initial.createdAtMs)} · 共 ${title.length + body.text.length} 字",
+                    val length = remember(body) { countMeaningfulThoughtChars(body) }
+                    val media = remember(body) {
+                        if ("qifei-media://" in body) parseMarkdownBlocks(body).mediaSummary() else ""
+                    }
+                    Text("${stamp(initial.createdAtMs)} · 共 ${title.length + length} 字" +
+                        if (media.isEmpty()) "" else " · $media",
                         Modifier.weight(1f), style = type.labelMedium, color = colors.onSurfaceVariant,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
                     TextButton({ togglePanel("心情") }) {
                         MoodDot(mood)
                         Text(mood.label, Modifier.padding(start = 6.dp), style = type.labelLarge)
@@ -237,76 +257,38 @@ internal fun MemoEditorDialog(store: JournalAndGoalStore, memo: QuickMemo?, dism
                             trailingIcon = { Icon(Icons.Filled.Close, "移除$tag", Modifier.size(14.dp)) })
                     }
                 }
-                val tasks = remember(body.text) {
-                    body.text.lineSequence().mapIndexedNotNull { i, line ->
-                        MemoChecklist.task.matchEntire(line)?.let { i to it }
-                    }.take(5).toList()
-                }
-                tasks.forEach { (i, match) ->
-                    TaskLine(match, "editor_task_$i") {
-                        body = body.copy(text = MemoChecklist.toggleLine(body.text, i))
-                    }
-                }
-                val style = type.bodyLarge.copy(fontSize = 16.sp, lineHeight = 26.sp, color = colors.onBackground)
-                BasicTextField(body, { body = it }, Modifier.fillMaxWidth().padding(top = 12.dp)
-                    .heightIn(min = (page - 108.dp).coerceAtLeast(80.dp)).focusRequester(bodyFocus).testTag("memo_content"),
-                    textStyle = style, cursorBrush = SolidColor(colors.primary), decorationBox = { field ->
-                        Box {
-                            if (body.text.isEmpty()) Text("开始写点什么…", style = style, color = colors.onSurfaceVariant)
-                            field()
+            }, panel = {
+                androidx.compose.animation.AnimatedVisibility(panel.isNotEmpty()) {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                        if (panel == "标签") Row(verticalAlignment = Alignment.CenterVertically) {
+                            BasicTextField(tagInput, { tagInput = it }, Modifier.weight(1f).testTag("memo_tag_input"),
+                                singleLine = true, textStyle = type.bodyLarge.copy(color = colors.onBackground),
+                                cursorBrush = SolidColor(colors.primary), decorationBox = { field ->
+                                    Box {
+                                        if (tagInput.isEmpty()) Text("#添加标签", color = colors.onSurfaceVariant)
+                                        field()
+                                    }
+                                })
+                            TextButton({ tags = allTags; tagInput = "" }) { Text("添加") }
                         }
-                    })
-            }
-        }
-        AnimatedVisibility(panel.isNotEmpty()) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                if (panel == "标签") Row(verticalAlignment = Alignment.CenterVertically) {
-                    BasicTextField(tagInput, { tagInput = it }, Modifier.weight(1f).testTag("memo_tag_input"),
-                        singleLine = true, textStyle = type.bodyLarge.copy(color = colors.onBackground),
-                        cursorBrush = SolidColor(colors.primary), decorationBox = { field ->
-                            Box {
-                                if (tagInput.isEmpty()) Text("#添加标签", color = colors.onSurfaceVariant)
-                                field()
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (panel == "心情") MemoMood.entries.forEach { option ->
+                                FilterChip(mood == option, { mood = option; panel = "" }, { Text(option.label) },
+                                    Modifier.testTag("memo_mood_$option"), leadingIcon = { MoodDot(option) })
                             }
-                        })
-                    TextButton({ tags = allTags; tagInput = "" }) { Text("添加") }
-                }
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (panel == "心情") MemoMood.entries.forEach { option ->
-                        FilterChip(mood == option, { mood = option; panel = "" }, { Text(option.label) },
-                            Modifier.testTag("memo_mood_$option"), leadingIcon = { MoodDot(option) })
-                    }
-                    if (panel == "标签") {
-                        val common = remember(journal.quickMemos) {
-                            journal.quickMemos.flatMap { it.tags }.groupingBy { it }.eachCount()
-                                .entries.sortedByDescending { it.value }.take(8).map { it.key }
-                        }
-                        common.filterNot { it in allTags }.forEach { tag ->
-                            SuggestionChip({ tags = tags + tag }, { Text("#$tag") })
+                            if (panel == "标签") {
+                                val common = remember(journal.quickMemos) {
+                                    journal.quickMemos.flatMap { it.tags }.groupingBy { it }.eachCount()
+                                        .entries.sortedByDescending { it.value }.take(8).map { it.key }
+                                }
+                                common.filterNot { it in allTags }.forEach { tag ->
+                                    SuggestionChip({ tags = tags + tag }, { Text("#$tag") })
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
-        HorizontalDivider(color = LocalQiFeiColors.current.borderSubtle)
-        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceEvenly) {
-            listOf("待办" to "- [ ] ", "标题" to "## ", "列表" to "- ", "引用" to "> ").forEach { (label, prefix) ->
-                TextButton({
-                    val inserted = MemoChecklist.insertPrefix(body.text, prefix)
-                    body = TextFieldValue(inserted, TextRange(inserted.length))
-                    bodyFocus.requestFocus()
-                }, Modifier.weight(1f).then(if (label == "待办") Modifier.testTag("memo_tool_todo") else Modifier),
-                    contentPadding = PaddingValues(6.dp)) { Text(label) }
-            }
-            TextButton({ togglePanel("心情") }, Modifier.weight(1.3f).testTag("memo_tool_mood"), contentPadding = PaddingValues(6.dp)) {
-                MoodDot(mood)
-                Text("心情", Modifier.padding(start = 4.dp))
-            }
-            TextButton({ togglePanel("标签") }, Modifier.weight(1f).testTag("memo_tool_tag"), contentPadding = PaddingValues(6.dp)) {
-                Text("标签")
-            }
-        }
+            })
     }
 }
 
@@ -378,32 +360,40 @@ private fun MemoCard(memo: QuickMemo, edit: () -> Unit, remove: () -> Unit, upda
         shape = RoundedCornerShape(16.dp), border = BorderStroke(0.8.dp, colors.outlineVariant.copy(alpha = 0.45f)),
         color = if (memo.pinned) colors.primaryContainer.copy(alpha = 0.28f) else colors.surfaceContainerLow) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            val lines = remember(memo.content) { memo.content.lines() }
-            val first = if (memo.title.isBlank()) lines.indexOfFirst { it.isNotBlank() } else -1
+            val blocks = remember(memo.content) { parseMarkdownBlocks(memo.content) }
+            val preview = remember(blocks) {
+                var line = 0
+                blocks.mapNotNull { block ->
+                    val index = line
+                    line += 1 + if (block is MarkdownBlock.CodeBlock) block.markdown().count { it == '\n' } else 0
+                    if (block is MarkdownBlock.Todo || block.text.isNotBlank()) index to block else null
+                }.take(6)
+            }
+            val first = if (memo.title.isBlank()) preview.firstOrNull() else null
             fun check(i: Int) = update(memo.copy(content = MemoChecklist.toggleLine(memo.content, i)))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                val task = lines.getOrNull(first)?.let { MemoChecklist.task.matchEntire(it) }
-                if (task != null) Checkbox(task.groupValues[1] != " ", { check(first) },
-                    Modifier.size(28.dp).testTag("memo_task_${memo.id}_$first"))
-                Text(MemoChecklist.displayTitle(memo), Modifier.weight(1f), style = type.titleMedium,
+                val task = first?.second as? MarkdownBlock.Todo
+                if (first != null && task != null) Checkbox(task.checked, { check(first.first) },
+                    Modifier.size(28.dp).testTag("memo_task_${memo.id}_${first.first}"))
+                val title = first?.second?.text ?: memo.title
+                Text(buildInlineMarkdownAnnotatedString(title), Modifier.weight(1f), style = type.titleMedium,
                     fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    textDecoration = if (task != null && task.groupValues[1] != " ") TextDecoration.LineThrough else null)
+                    textDecoration = if (task?.checked == true) TextDecoration.LineThrough else null)
                 if (memo.pinned) Icon(Icons.Filled.PushPin, "已置顶", Modifier.size(15.dp), tint = colors.primary)
                 MemoMenu(memo, { update(memo.copy(pinned = !memo.pinned)) }, remove)
             }
-            val preview = lines.asSequence().withIndex().drop(first + 1).filter { it.value.isNotBlank() }.take(5).toList()
-            if (preview.any { MemoChecklist.task.matches(it.value) }) {
-                Column {
-                    preview.forEach { (index, line) ->
-                        val match = MemoChecklist.task.matchEntire(line)
-                        if (match != null) TaskLine(match, "memo_task_${memo.id}_$index") { check(index) }
-                        else Text(line, style = type.bodyMedium, color = colors.onSurfaceVariant,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
+            val media = remember(blocks) { blocks.mediaSummary() }
+            if (media.isNotEmpty()) Text(media, Modifier.background(LocalQiFeiColors.current.jadeContainer, CircleShape)
+                .padding(horizontal = 10.dp, vertical = 4.dp), style = type.labelMedium)
+            preview.drop(if (first == null) 0 else 1).take(5).forEach { (index, block) ->
+                if (block is MarkdownBlock.Todo) {
+                    TaskLine(block, "memo_task_${memo.id}_$index") { check(index) }
+                } else {
+                    val text = if (block is MarkdownBlock.CodeBlock) AnnotatedString(block.code)
+                        else buildInlineMarkdownAnnotatedString(block.text)
+                    Text(text, style = type.bodyMedium, color = colors.onSurfaceVariant,
+                        maxLines = if (preview.size == 1) 6 else 2, overflow = TextOverflow.Ellipsis)
                 }
-            } else if (preview.isNotEmpty()) {
-                Text(MemoChecklist.previewBody(memo), style = type.bodyMedium, color = colors.onSurfaceVariant,
-                    maxLines = 6, overflow = TextOverflow.Ellipsis)
             }
             if (memo.tags.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)) {

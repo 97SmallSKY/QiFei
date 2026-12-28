@@ -25,6 +25,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.FitnessCenter
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreHoriz
@@ -65,14 +67,13 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import com.example.data.countMeaningfulThoughtChars
 import com.example.domain.CrystallizationCard
 import com.example.domain.DifficultyTrack
 import com.example.domain.MentorStyle
@@ -83,10 +84,11 @@ import com.example.domain.SocraticState
 import com.example.domain.SocraticStateEngine
 import com.example.domain.UserProfile
 import com.example.domain.reforgeId
+import com.example.ui.components.RichMarkdownBlockEditor
+import com.example.ui.components.RichMarkdownViewer
 import com.example.ui.components.rememberVoiceCapture
 import com.example.ui.theme.EmberGlow
 import com.example.ui.theme.LocalQiFeiColors
-import com.example.ui.theme.PineInkPrimary
 import java.util.Locale
 import kotlinx.coroutines.delay
 
@@ -377,7 +379,7 @@ private fun ColumnScope.ActiveSocraticWorkspace(
     val effort = remember(draftText, stuckPoint, session.track) {
         SocraticStateEngine.effortDraftProgress(draftText, stuckPoint, session.resolvedTrack())
     }
-    val enoughDraft = draftText.trim().length >= 8
+    val enoughDraft = remember(draftText) { countMeaningfulThoughtChars(draftText) >= 8 }
     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
         itemVerticalAlignment = Alignment.CenterVertically) {
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.testTag("socratic_steps")) {
@@ -398,7 +400,7 @@ private fun ColumnScope.ActiveSocraticWorkspace(
     }
     Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(session.promptTitle.practiceTitle, style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
+        RichMarkdownViewer(session.promptTitle.practiceTitle, Modifier.semantics(mergeDescendants = true) { heading() }, style = MaterialTheme.typography.titleLarge)
         if (state == SocraticState.ASSESSING_EFFORT && !aiBusy) {
             OutlinedButton(
                 onClick = { onResumeAssessment(session) },
@@ -437,17 +439,10 @@ private fun ColumnScope.ActiveSocraticWorkspace(
         }
 
         if (state != SocraticState.FEYNMAN_POLISH) {
-            OutlinedTextField(
-                value = draftText,
-                onValueChange = {
-                    draftText = it.take(4000)
-                    draftChanged = true
-                },
-                label = { Text("思考草稿") },
-                placeholder = { Text("写下尝试过的办法和推理过程…") },
-                minLines = 6,
-                modifier = Modifier.fillMaxWidth().testTag("socratic_draft_input")
-            )
+            ThoughtEditor("思考草稿", "写下尝试过的办法和推理过程…", "socratic_draft_input", draftText, {
+                draftText = it
+                draftChanged = true
+            })
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("${effort.currentChars} / ${effort.minChars} 字", style = MaterialTheme.typography.labelMedium)
                 Text(
@@ -511,23 +506,16 @@ private fun ColumnScope.ActiveSocraticWorkspace(
                 HintRevealCard("AI 追问", session.feynmanProbe)
             }
 
-            OutlinedTextField(
-                value = feynmanText,
-                onValueChange = {
-                    feynmanText = it.take(4000)
-                    feynmanChanged = true
-                },
-                label = { Text("用自己的话复述") },
-                supportingText = { Text("输入 10 至 4000 字，或录音后提交。") },
-                minLines = 4,
-                modifier = Modifier.fillMaxWidth().testTag("feynman_input")
-            )
-
             val voice = rememberVoiceCapture()
+            var recordingNote by remember { mutableStateOf(false) }
+            ThoughtEditor("用自己的话复述", "输入 10 至 4000 字，或录音后提交。", "feynman_input", feynmanText, {
+                feynmanText = it
+                feynmanChanged = true
+            }, voiceEnabled = !voice.recording, onRecording = { recordingNote = it })
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton(
                     onClick = voice.toggle,
-                    enabled = !aiBusy || voice.recording,
+                    enabled = !recordingNote && (!aiBusy || voice.recording),
                     contentPadding = PaddingValues(8.dp),
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("feynman_voice_button")
                 ) {
@@ -551,7 +539,7 @@ private fun ColumnScope.ActiveSocraticWorkspace(
                         savePendingDrafts()
                         onSubmitFeynman(feynmanText, voice.bytes, (elapsedMillis() / 1000).toInt())
                     },
-                    enabled = !aiBusy && !voice.recording && (feynmanText.trim().length >= 10 || voice.bytes != null),
+                    enabled = !aiBusy && !recordingNote && !voice.recording && (countMeaningfulThoughtChars(feynmanText) >= 10 || voice.bytes != null),
                     contentPadding = PaddingValues(8.dp),
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("submit_feynman_button")
                 ) {
@@ -615,18 +603,32 @@ private fun CandleFocusTimer(running: Boolean, elapsedMillis: () -> Long, onTogg
 }
 
 @Composable
-private fun HintRevealCard(title: String, body: String, highlightBlanks: Boolean = false) {
-    val hint = remember(body, highlightBlanks) {
-        buildAnnotatedString {
-            append(body)
-            if (highlightBlanks) {
-                val blank = SpanStyle(color = PineInkPrimary, background = EmberGlow, fontWeight = FontWeight.Bold)
-                Regex("【___】|___").findAll(body).forEach { match ->
-                    addStyle(blank, match.range.first, match.range.last + 1)
-                }
+private fun ThoughtEditor(
+    label: String, placeholder: String, tag: String, value: String, change: (String) -> Unit,
+    voiceEnabled: Boolean = true, onRecording: (Boolean) -> Unit = {}
+) {
+    var full by rememberSaveable { mutableStateOf(false) }
+    val colors = MaterialTheme.colorScheme
+    val editor: @Composable () -> Unit = {
+        Row(Modifier.fillMaxWidth().padding(start = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(label, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = colors.primary)
+            IconButton({ full = !full }) {
+                if (full) Icon(Icons.Default.FullscreenExit, "退出全屏")
+                else Icon(Icons.Default.Fullscreen, "全屏专注写作")
             }
         }
+        RichMarkdownBlockEditor(value, change, tag, maxLength = 4000, placeholder = placeholder,
+            fullPage = full, voiceEnabled = voiceEnabled, onRecording = onRecording)
     }
+    if (full) PaperDialog({ full = false }) { editor() }
+    else Surface(shape = MaterialTheme.shapes.large, color = colors.surfaceContainerLow,
+        border = BorderStroke(1.dp, colors.outlineVariant)) {
+        Column { editor() }
+    }
+}
+
+@Composable
+private fun HintRevealCard(title: String, body: String, highlightBlanks: Boolean = false) {
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.52f),
@@ -635,7 +637,7 @@ private fun HintRevealCard(title: String, body: String, highlightBlanks: Boolean
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(title, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onPrimaryContainer, fontWeight = FontWeight.Bold)
-            Text(hint, style = MaterialTheme.typography.bodyMedium)
+            RichMarkdownViewer(body, highlightBlanks = highlightBlanks, style = MaterialTheme.typography.bodyMedium)
         }
     }
 }

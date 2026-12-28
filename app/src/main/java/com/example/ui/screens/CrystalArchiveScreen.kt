@@ -53,7 +53,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.example.data.DataBackupSyncManager
 import com.example.domain.CrystalArchiveEngine
@@ -61,6 +60,8 @@ import com.example.domain.CrystallizationCard
 import com.example.domain.UserProfile
 import com.example.notify.ReminderSettingsPanel
 import com.example.ui.components.PermissionCenterCard
+import com.example.ui.components.RichMarkdownViewer
+import com.example.ui.components.buildInlineMarkdownAnnotatedString
 import com.example.ui.theme.LocalQiFeiColors
 import com.example.update.AppUpdatePanel
 import java.io.File
@@ -243,7 +244,7 @@ internal fun CrystalArchiveScreen(
                             .padding(horizontal = 8.dp, vertical = 3.dp), color = colors.onErrorContainer,
                             style = MaterialTheme.typography.labelMedium)
                     }
-                    Text(card.title.practiceTitle, style = MaterialTheme.typography.titleLarge,
+                    Text(buildInlineMarkdownAnnotatedString(card.title.practiceTitle), style = MaterialTheme.typography.titleLarge,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                     AhaQuote(card.ahaMoment, full = false)
                     if (card.unripeFruit) {
@@ -277,8 +278,7 @@ private fun AhaQuote(text: String, full: Boolean) {
         Spacer(Modifier.fillMaxHeight().width(3.dp).background(ink.jadePositive))
         Column(Modifier.padding(start = 12.dp)) {
             if (full) Text("核心顿悟", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
-            Text(text, style = MaterialTheme.typography.bodyLarge, lineHeight = 26.sp,
-                maxLines = if (full) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis)
+            RichMarkdownViewer(text, maxLines = if (full) Int.MAX_VALUE else 3)
         }
     }
 }
@@ -298,7 +298,7 @@ internal fun CrystalNoteDetailDialog(
         }
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(22.dp)) {
-            Text(card.title.practiceTitle, style = MaterialTheme.typography.headlineMedium)
+            Text(buildInlineMarkdownAnnotatedString(card.title.practiceTitle), style = MaterialTheme.typography.headlineMedium)
             card.createdAt?.let {
                 Text(SimpleDateFormat("yyyy年M月d日 HH:mm", Locale.CHINA).format(it.toDate()),
                     style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
@@ -337,7 +337,7 @@ private fun SettingsEntry(title: String, icon: ImageVector, tag: String, onClick
 private fun CrystalSection(label: String, content: String) {
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-        Text(content, style = MaterialTheme.typography.bodyLarge, lineHeight = 26.sp)
+        RichMarkdownViewer(content)
     }
 }
 
