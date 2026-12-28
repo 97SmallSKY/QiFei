@@ -21,7 +21,8 @@ enum class MemoMood(val label: String) {
 
 data class QuickMemo(
     val id: String, val content: String, val mood: MemoMood, val pinned: Boolean = false,
-    val tags: List<String> = emptyList(), val createdAtMs: Long, val updatedAtMs: Long
+    val tags: List<String> = emptyList(), val createdAtMs: Long, val updatedAtMs: Long,
+    val title: String = ""
 )
 
 enum class SoftGoalStage(val label: String) {
@@ -60,6 +61,7 @@ data class JournalSnapshot(
             JSONObject().put("id", it.id).put("content", it.content).put("mood", it.mood.name)
                 .put("pinned", it.pinned).put("tags", JSONArray(it.tags))
                 .put("createdAtMs", it.createdAtMs).put("updatedAtMs", it.updatedAtMs)
+                .apply { if (it.title.isNotEmpty()) put("title", it.title) }
         }))
         .put("longTermGoals", JSONArray(longTermGoals.map { goal ->
             JSONObject().put("id", goal.id).put("title", goal.title).put("vision", goal.vision)
@@ -88,8 +90,10 @@ data class JournalSnapshot(
                 val tags = it.getJSONArray("tags")
                 QuickMemo(it.getString("id"), it.getString("content"), MemoMood.valueOf(it.getString("mood")),
                     it.getBoolean("pinned"), List(tags.length(), tags::getString),
-                    it.getLong("createdAtMs"), it.getLong("updatedAtMs")).also { memo ->
-                    require(memo.content.isNotBlank() && memo.updatedAtMs >= 0)
+                    it.getLong("createdAtMs"), it.getLong("updatedAtMs"),
+                    if (it.has("title")) requireNotNull(it.get("title") as? String) else ""
+                ).also { memo ->
+                    require((memo.title.isNotBlank() || memo.content.isNotBlank()) && memo.updatedAtMs >= 0)
                 }
             },
             root.records("longTermGoals") { goal ->
@@ -171,4 +175,28 @@ class JournalAndGoalStore(private val file: File) {
     suspend fun deleteGoal(id: String) = update { before ->
         before.copy(longTermGoals = before.longTermGoals.filterNot { it.id == id })
     }
+}
+
+internal object MemoChecklist {
+    val task = Regex("""^\s*- \[([ xX])\] (.*)$""")
+    private val heading = Regex("""^#{1,6} +""")
+
+    fun toggleLine(content: String, lineIndex: Int): String {
+        val lines = content.split('\n').toMutableList()
+        val line = lines.getOrNull(lineIndex) ?: return content
+        val mark = task.matchEntire(line.removeSuffix("\r"))?.groups?.get(1) ?: return content
+        lines[lineIndex] = line.replaceRange(mark.range, if (mark.value == " ") "x" else " ")
+        return lines.joinToString("\n")
+    }
+
+    fun insertPrefix(content: String, prefix: String) =
+        content + (if (content.isEmpty() || content.endsWith('\n')) "" else "\n") + prefix
+
+    fun displayTitle(memo: QuickMemo): String = memo.title.ifBlank {
+        val first = memo.content.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().trimStart()
+        (task.matchEntire(first)?.groupValues?.get(2) ?: first.replaceFirst(heading, "")).trimEnd()
+    }
+
+    fun previewBody(memo: QuickMemo) = if (memo.title.isNotBlank()) memo.content else
+        memo.content.lineSequence().dropWhile { it.isBlank() }.drop(1).joinToString("\n")
 }

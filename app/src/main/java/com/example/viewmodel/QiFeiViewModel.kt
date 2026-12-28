@@ -10,6 +10,7 @@ import com.example.ai.AiProviderStore
 import com.example.ai.AiProviderType
 import com.example.data.DampAmbientAudioPlayer
 import com.example.data.DebtRedemption
+import com.example.data.DailySleepInsight
 import com.example.data.EarlySleepAuditReport
 import com.example.data.EarlySleepBacktrackVerifier
 import com.example.data.GradedReview
@@ -153,6 +154,8 @@ class QiFeiViewModel(
         (state as? DataState.Success)?.data.orEmpty().map { it.id }.sorted()
     }.distinctUntilChanged().flatMapLatest { ids -> privacySandbox.observeHabitCheckInHistory(ids) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+    val sleepInsights: StateFlow<Map<String, DailySleepInsight>> = privacySandbox.observeSleepInsights()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyMap())
     val habitActions = privacySandbox.habitActions.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     private val pendingHistory = MutableStateFlow<Map<String, List<Long>>>(emptyMap())
     val pendingHabitOps = pendingHistory.asStateFlow()

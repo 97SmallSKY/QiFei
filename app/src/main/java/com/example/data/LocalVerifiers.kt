@@ -537,6 +537,21 @@ open class LocalPrivacySandbox internal constructor(
 
     private fun insightKey(date: String) = stringPreferencesKey("${prefix}sleep_insight_$date")
 
+    fun observeSleepInsights(): Flow<Map<String, DailySleepInsight>> = habitPreferences.map { prefs ->
+        val start = "${prefix}sleep_insight_"
+        buildMap {
+            for ((key, raw) in prefs.asMap()) {
+                if (!key.name.startsWith(start) || raw !is String) continue
+                val insight = try {
+                    DailySleepInsight.read(JSONObject(raw))
+                } catch (_: org.json.JSONException) {
+                    continue
+                }
+                if (key.name == start + insight.dateKey) put(insight.dateKey, insight)
+            }
+        }
+    }.distinctUntilChanged()
+
     fun sleepInsight(date: String): Flow<DailySleepInsight?> = preferences.data
         .map { it[insightKey(date)] }.distinctUntilChanged().map { raw -> raw?.let { DailySleepInsight.read(JSONObject(it)) } }
 

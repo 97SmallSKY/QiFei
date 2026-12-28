@@ -135,7 +135,7 @@ class Wave4VaultAndArchiveTest {
         find("reforge_card_fruit").performClick()
         assertEquals("fruit", opened)
         find("note_fruit").performClick()
-        find("share_markdown_fruit").performClick()
+        onNodeWithTag("share_markdown_fruit").performClick()
         waitUntil(timeoutMillis = 5000) { shadowOf(app).peekNextStartedActivity() != null }
         val chooser = shadowOf(app).nextStartedActivity
         assertEquals(Intent.ACTION_CHOOSER, chooser.action)

@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -21,6 +22,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.DailySleepInsight
 import com.example.data.JournalAndGoalStore
 import com.example.R
 import com.example.domain.*
@@ -58,11 +60,26 @@ internal fun TodayDashboardScreen(
     onUndo: (String) -> Unit = {},
     journal: JournalAndGoalStore? = null,
     onOpenGoals: () -> Unit = {},
-    onTool: (HabitTool) -> Unit = {}
+    onTool: (HabitTool) -> Unit = {},
+    habitHistory: Map<String, List<Long>> = emptyMap(),
+    ledger: List<ScoreLedgerEntry> = emptyList(),
+    sleepInsights: Map<String, DailySleepInsight> = emptyMap(),
+    onStartFromTeaser: (String, String) -> Unit = { _, _ -> }
 ) {
     var writing by rememberSaveable { mutableStateOf(false) }
     if (writing && journal != null) MemoSheet(journal) { writing = false }
-    val goals = journal?.records?.collectAsStateWithLifecycle()?.value?.longTermGoals.orEmpty()
+    val records = journal?.records?.collectAsStateWithLifecycle()?.value
+    val goals = records?.longTermGoals.orEmpty()
+    val memos = records?.quickMemos.orEmpty()
+    val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(now))
+    val days = remember(habits, habitHistory, ledger, cards, memos, sleepInsights) {
+        CalendarFootprintEngine.aggregate(habits, habitHistory, ledger, cards, memos, sleepInsights)
+    }
+    var selectedDate by rememberSaveable { mutableStateOf<String?>(null) }
+    selectedDate?.let { selected ->
+        FootprintCalendarDialog(today, selected, days, journal, { selectedDate = it },
+            onStartFromTeaser, onLaunchReforge) { selectedDate = null }
+    }
     val overdue = goals.count { it.needsReflection(now) }
     val midnight = Calendar.getInstance().apply {
         timeInMillis = now
@@ -98,8 +115,8 @@ internal fun TodayDashboardScreen(
     val type = MaterialTheme.typography
     val low = profile?.petRunaway == true || profile?.resolvedThemeState() == ThemeState.DAMP_DARK
 
-    LazyColumn(Modifier.fillMaxSize().testTag("today_list"), contentPadding = PaddingValues(20.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)) {
+    LazyColumn(Modifier.fillMaxSize().testTag("today_list"), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -124,6 +141,7 @@ internal fun TodayDashboardScreen(
                 }
             }
         }
+        item { WeekFootprintStrip(today, days) { selectedDate = it } }
         item {
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("今日待办已完成 $done/$total", style = type.labelLarge, color = colors.primary)
@@ -131,11 +149,11 @@ internal fun TodayDashboardScreen(
                 Text("连胜 ${profile?.streakDays ?: 0} 天", style = type.labelLarge)
             }
             LinearProgressIndicator(progress = { done.toFloat() / total },
-                modifier = Modifier.fillMaxWidth().padding(top = 10.dp))
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
         }
         item {
             Surface(color = colors.primaryContainer, shape = MaterialTheme.shapes.large) {
-                Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically,
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(current?.promptTitle?.practiceTitle ?: if (thought) "今天的思考已完成" else "挑一道题，先自己想一想",
@@ -192,6 +210,11 @@ internal fun TodayDashboardScreen(
                         }
                     }
                 }
+            }
+            if (sleep) sleepInsights[today]?.let { insight ->
+                Text(insight.briefSummary, Modifier.fillMaxWidth().clickable { selectedDate = today }
+                    .padding(horizontal = 14.dp, vertical = 8.dp), style = type.bodySmall,
+                    color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         if (reforge.isNotEmpty() || quizzes.isNotEmpty() || exercises > 0) item {

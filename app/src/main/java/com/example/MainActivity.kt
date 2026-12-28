@@ -665,6 +665,13 @@ private fun QiFeiAuthenticatedShell(
                                         0 -> TodayDashboardScreen(
                                             profile, sessions, habits, cards, reviews, debts, completed, now, isGuestMode,
                                             journal = vm.journal,
+                                            habitHistory = times,
+                                            ledger = (vm.fullLedger.collectAsStateWithLifecycle().value as? DataState.Success)?.data ?: ledger,
+                                            sleepInsights = vm.sleepInsights.collectAsStateWithLifecycle().value,
+                                            onStartFromTeaser = { domain, teaser ->
+                                                vm.startSocraticSession(domain, teaser, DifficultyTrack.REGULAR)
+                                                practice()
+                                            },
                                             onOpenGoals = { openGoals = true; selectedTab = 2 },
                                             onSync = {
                                                 if (isGuestMode) googlePromptFeature = "开启云同步"

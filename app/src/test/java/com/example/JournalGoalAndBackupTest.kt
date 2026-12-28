@@ -303,8 +303,9 @@ class JournalGoalAndBackupTest {
         onNodeWithText("今日待办已完成 0/1").assertExists()
         onNodeWithText("记一笔").performClick()
         onNodeWithTag("memo_content").performTextInput("新的想法")
-        onNodeWithText("顿悟").performClick()
-        onNodeWithText("保存便签").performScrollTo().performClick()
+        onNodeWithTag("memo_tool_mood").performClick()
+        onNodeWithTag("memo_mood_INSIGHT").performScrollTo().assertTextEquals("顿悟").performClick()
+        onNodeWithText("保存便签").performClick()
         waitUntil(timeoutMillis = 5000) { journal.records.value.quickMemos.isNotEmpty() }
         assertEquals(MemoMood.INSIGHT, journal.records.value.quickMemos.single().mood)
         val prompt = "长期目标 · 有 1 项很久没写反思了，随便记两句？"
@@ -323,7 +324,7 @@ class JournalGoalAndBackupTest {
         }
         onNodeWithText("便签").performClick()
         onNodeWithText(memo.content).assertExists()
-        onNodeWithText("+ 记一笔").assertHasClickAction()
+        onNodeWithTag("memo_fab").assertContentDescriptionEquals("记一笔").assertHasClickAction()
         onNodeWithTag("archive_settings").performClick()
         onNodeWithTag("archive_backup").performScrollTo().performClick()
         waitUntil(timeoutMillis = 5000) { onAllNodesWithTag("backup_panel").fetchSemanticsNodes().isNotEmpty() }
