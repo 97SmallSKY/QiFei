@@ -50,6 +50,9 @@ internal fun ReminderSettingsPanel(onDismiss: () -> Unit) {
     val store = remember(context) { ReminderSettingsStore(context) }
     val saved by store.settings.collectAsStateWithLifecycle(initialValue = null)
     val nextReview by store.nextReview.collectAsStateWithLifecycle(initialValue = null)
+    val plan by store.active.collectAsStateWithLifecycle(initialValue = null to emptyList())
+    val (owner, habits) = plan
+    val configs by remember(owner) { store.configs(owner.orEmpty()) }.collectAsStateWithLifecycle(initialValue = emptyMap())
     val settings = saved ?: return
     val reviewAt = nextReview
     val colors = MaterialTheme.colorScheme
@@ -82,6 +85,31 @@ internal fun ReminderSettingsPanel(onDismiss: () -> Unit) {
                 ReminderSwitch("强制通知模式", settings.forcedModeEnabled) { save(settings.copy(forcedModeEnabled = it)) }
                 Text("普通通知可滑掉。开启强制模式后，选为「强制」的提醒会驻留并强震动，系统允许时会在锁屏上全屏响铃，直到你处理、延后或跳过。",
                     style = type.bodySmall, color = colors.onSurfaceVariant)
+
+                Text("各习惯专属提醒", style = type.titleMedium)
+                if (habits.isEmpty()) Text("启用习惯后，可以在这里单独开关提醒。", style = type.bodySmall)
+                else Text("在习惯编辑页修改时间。单独预约后不再发送晚间汇总提醒。", style = type.bodySmall)
+                if (owner != null) for (habit in habits) {
+                    val config = configs[habit.id] ?: HabitReminderConfig.forHabit(habit, settings)
+                    val time = SimpleDateFormat("HH:mm", Locale.CHINA)
+                    val label = when (config.mode) {
+                        HabitReminderMode.BEFORE_SLEEP_CUTOFF -> "熄灯前 ${config.offsetMinutes} 分钟"
+                        HabitReminderMode.DAILY_TIMES -> "每天"
+                        HabitReminderMode.WEEKLY_BUFFER -> "每周" + "日一二三四五六"[config.dayOfWeek - 1]
+                        HabitReminderMode.PERIOD_END_BUFFER -> "截止前 ${config.daysBeforeEnd} 天"
+                    }
+                    val times = config.copy(enabled = true).triggers(habit).joinToString("、") { time.format(Date(it)) }
+                    Surface(shape = MaterialTheme.shapes.large, color = colors.surfaceContainer) {
+                        Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
+                            ReminderSwitch(habit.title, config.enabled) { enabled ->
+                                scope.launch { scheduler.saveHabitReminder(owner, habit.id, config.copy(enabled = enabled)) }
+                            }
+                            Text("$label · $times · " + if (config.forced && settings.forcedModeEnabled) "强制响铃" else "普通通知")
+                        }
+                    }
+                }
+                Text("默认提醒偏好", style = type.titleMedium)
+                if (habits.isNotEmpty()) Text("早睡和晚间的固定时刻只在没有进行中习惯时生效。", style = type.bodySmall)
 
                 ReminderScene(
                     "早睡提醒", settings.bedtimeReminderEnabled, settings.bedtimeForced,

@@ -3,6 +3,7 @@ package com.example.data
 import android.util.JsonReader
 import android.util.JsonToken
 import com.example.domain.HabitStatus
+import com.example.notify.HabitReminderConfig
 import com.example.notify.ReminderSettings
 import java.io.IOException
 import org.json.JSONArray
@@ -16,7 +17,8 @@ internal data class QiFeiFullBackup(
     val habitCheckIns: Map<String, List<Long>>,
     val journal: JournalSnapshot,
     val reminders: ReminderSettings,
-    val schemaVersion: Int = 1
+    val schemaVersion: Int = 1,
+    val habitReminders: Map<String, HabitReminderConfig> = emptyMap()
 ) {
     val profile = requireNotNull(data.profile)
 
@@ -25,6 +27,9 @@ internal data class QiFeiFullBackup(
         return journal.writeTo(core).put("schemaVersion", schemaVersion)
             .put("habitCheckIns", JSONObject().apply {
                 habitCheckIns.forEach { (id, times) -> put(id, JSONArray(times)) }
+            })
+            .put("habitReminders", JSONObject().apply {
+                habitReminders.forEach { (id, config) -> put(id, config.json()) }
             })
             .put("reminders", with(reminders) {
                 JSONObject().put("remindersEnabled", remindersEnabled).put("forcedModeEnabled", forcedModeEnabled)
@@ -69,7 +74,8 @@ internal data class QiFeiFullBackup(
         val goals = (journal.longTermGoals + incoming.journal.longTermGoals).groupBy { it.id }.values.map { versions ->
             versions.maxBy { it.updatedAtMs }.copy(reflections = versions.flatMap { it.reflections }.distinctBy { it.id })
         }
-        return copy(data = merged, habitCheckIns = history, journal = JournalSnapshot(memos, goals))
+        val configs = incoming.habitReminders.mapKeys { plan.references.getValue(it.key) } + habitReminders
+        return copy(data = merged, habitCheckIns = history, journal = JournalSnapshot(memos, goals), habitReminders = configs)
     }
 }
 
@@ -142,7 +148,13 @@ internal fun parseBackup(rawJson: String, ownerId: String): QiFeiFullBackup {
                 getBoolean("reviewForced"), getBoolean("forcedVibrateOnly"), getInt("snoozeMinutes")
             )
         }
-        val backup = QiFeiFullBackup(data, history, JournalSnapshot.read(root), reminders)
+        if (!root.has("habitReminders")) root.put("habitReminders", JSONObject())
+        val configJson = root.getJSONObject("habitReminders")
+        val configs = configJson.keys().asSequence().associateWith { id ->
+            require(id in history)
+            HabitReminderConfig.read(configJson.getJSONObject(id))
+        }
+        val backup = QiFeiFullBackup(data, history, JournalSnapshot.read(root), reminders, habitReminders = configs)
         require(matches(root, backup.json()))
         return backup
     } catch (e: JSONException) {

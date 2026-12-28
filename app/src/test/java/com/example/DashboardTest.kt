@@ -20,11 +20,23 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import java.util.Calendar
 import java.util.Date
 
 @RunWith(RobolectricTestRunner::class)
 @OptIn(ExperimentalTestApi::class)
 class DashboardTest {
+    @Test
+    fun dashboardRefreshesSleepAt0630WithoutMissingEarlierTasksOrMidnight() {
+        val morning = Calendar.getInstance().apply { clear(); set(2026, 11, 28, 6, 30) }.timeInMillis
+        val midnight = Calendar.getInstance().apply { clear(); set(2026, 11, 29, 0, 0) }.timeInMillis
+        val earlier = morning - 10_000
+        assertEquals(morning to true, nextDashboardRefresh(morning - 60_000, emptyList()))
+        assertEquals(earlier to false, nextDashboardRefresh(morning - 60_000, listOf(earlier)))
+        assertEquals(morning to true, nextDashboardRefresh(earlier, listOf(earlier, morning)))
+        assertEquals(midnight to false, nextDashboardRefresh(morning, emptyList()))
+    }
+
     @Test
     fun signInPageOffersBothGoogleRoutesAndLocalAccess() = runComposeUiTest {
         FirebaseApp.initializeApp(ApplicationProvider.getApplicationContext())

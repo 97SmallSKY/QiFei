@@ -94,6 +94,8 @@ import com.example.domain.CalibrationAction
 import com.example.domain.CrystallizationCard
 import com.example.domain.DifficultyTrack
 import com.example.domain.GoalCalibrationEngine
+import com.example.domain.HabitCompletionMode
+import com.example.domain.completionMode
 import com.example.domain.HabitCadence
 import com.example.domain.SocraticState
 import com.example.domain.ThemeState
@@ -125,6 +127,7 @@ import com.example.viewmodel.QiFeiViewModel
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
+import java.util.Calendar
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
@@ -355,6 +358,24 @@ private fun QiFeiRoot(
     }
 }
 
+internal fun nextDashboardRefresh(nowMs: Long, deadlines: List<Long>): Pair<Long, Boolean> {
+    val clock = Calendar.getInstance().apply {
+        timeInMillis = nowMs
+        set(Calendar.HOUR_OF_DAY, 6)
+        set(Calendar.MINUTE, 30)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }
+    val morning = clock.timeInMillis
+    if (morning <= nowMs) {
+        clock.add(Calendar.DATE, 1)
+        clock.set(Calendar.HOUR_OF_DAY, 0)
+        clock.set(Calendar.MINUTE, 0)
+    }
+    val next = deadlines.fold(clock.timeInMillis) { at, task -> if (task > nowMs) minOf(task, at) else at }
+    return next to (next == morning)
+}
+
 @Composable
 private fun QiFeiAuthenticatedShell(
     sharedText: String?,
@@ -427,18 +448,22 @@ private fun QiFeiAuthenticatedShell(
     var requestedSession by rememberSaveable { mutableStateOf<String?>(null) }
     var lastSession by rememberSaveable { mutableStateOf<String?>(null) }
     var focusSeconds by rememberSaveable { mutableIntStateOf(0) }
-    val now by produceState(System.currentTimeMillis(), reviews, cards, debts) {
+    var resumedAt by remember { mutableStateOf(System.currentTimeMillis()) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        resumedAt = System.currentTimeMillis()
+        vm.refreshSleepInsight(resumedAt)
+    }
+    val now by produceState(resumedAt, reviews, cards, debts, selectedTab, resumedAt) {
         val deadlines = reviews.map { it.unlockEpochMs } + cards.map { it.nextReforgeEpochMs }
         while (true) {
             value = System.currentTimeMillis()
-            val nextMinute = value + 60_000 - value % 60_000
-            val nextDeadline = deadlines.filter { it in (value + 1) until nextMinute }.minOrNull()
-            delay((nextDeadline ?: nextMinute) - value)
+            val (next, refreshSleep) = nextDashboardRefresh(value, deadlines)
+            delay(next - value)
+            if (refreshSleep) vm.refreshSleepInsight()
         }
     }
-    val habitIds = remember(habits) { habits.map { it.id } }
-    val histories = remember(vm, habitIds) { vm.privacySandbox.observeHabitCheckInHistory(habitIds) }
-    val times by histories.collectAsStateWithLifecycle(initialValue = emptyMap())
+    val times by vm.history.collectAsStateWithLifecycle()
+    val pending by vm.pendingHabitOps.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(vm) {
         try {
@@ -451,18 +476,19 @@ private fun QiFeiAuthenticatedShell(
             // 等待首批数据和周期打卡历史就绪，首次加载不当作用户修改。
             val states = listOf(profileState, habitsState, ledgerState, sessionsState, cardsState, cluesState, debtsState, reviewsState)
             val current = (habitsState as? DataState.Success)?.data
-            if (states.all { it is DataState.Success } && current?.all { it.id in times } == true) states to times else null
+            if (pending.isEmpty() && states.all { it is DataState.Success } && current?.all { it.id in times } == true) states to times else null
         }.filterNotNull())
     }
-    val actions by vm.privacySandbox.habitActions.collectAsStateWithLifecycle(initialValue = emptyList())
-    val progress = remember(habits, times, now) {
+    val actions by vm.habitActions.collectAsStateWithLifecycle()
+    val progress = remember(habits, times, now, pending) {
         val current = System.currentTimeMillis()
         habits.associate { habit ->
-            habit.id to HabitCadence.fromHabit(habit).progressInCurrentPeriod(times[habit.id].orEmpty(), current)
+            habit.id to HabitCadence.fromHabit(habit).progressInCurrentPeriod(pending[habit.id] ?: times[habit.id].orEmpty(), current)
         }
     }
-    val completed = progress.filterValues { it.completed }.keys
-    LaunchedEffect(vm, habitsState, completed, reviewsState) {
+    val completed = remember(progress) { progress.filterValues { it.completed }.keys }
+    LaunchedEffect(vm, habitsState, completed, reviewsState, pending) {
+        if (pending.isNotEmpty()) return@LaunchedEffect
         ReminderScheduler(context).updateReminders(
             ownerId ?: "guest_local", (habitsState as? DataState.Success)?.data,
             completed, (reviewsState as? DataState.Success)?.data
@@ -480,10 +506,12 @@ private fun QiFeiAuthenticatedShell(
             consumeReminder()
         }
     }
-    val undoable = remember(habits, actions, progress, now) {
+    val undoable = remember(habits, actions, progress, now, pending) {
         val last = actions.associateBy { it.habitId }
         habits.filter { habit ->
-            if ((progress[habit.id]?.doneCount ?: 0) > 0) return@filter true
+            if (habit.id in pending) return@filter false
+            if (habit.completionMode() == HabitCompletionMode.MANUAL &&
+                (progress[habit.id]?.doneCount ?: 0) > 0) return@filter true
             val time = last[habit.id]?.checkinTimestampMs ?: return@filter false
             time >= HabitCadence.fromHabit(habit).currentWindowBounds(now).first
         }.mapTo(mutableSetOf()) { it.id }
@@ -643,7 +671,8 @@ private fun QiFeiAuthenticatedShell(
                                                 else scope.launch { snackbarHostState.showSnackbar(userEmail ?: "已登录 Google 账号") }
                                             },
                                             onThink = ::practice,
-                                            periodProgress = progress, undoableIds = undoable, onUndo = vm::undoLastHabitAction,
+                                            onTool = { requestedTool = it; selectedTab = 2 },
+                                            pendingIds = pending.keys, periodProgress = progress, undoableIds = undoable, onUndo = vm::undoLastHabitAction,
                                             onSuccess = vm::recordHabitSuccess,
                                             onSleep = {
                                                 if (EarlySleepBacktrackVerifier.hasUsageStatsPermission(context)) vm.runEarlySleepBacktrack(it)
@@ -714,12 +743,13 @@ private fun QiFeiAuthenticatedShell(
                                         )
 
                                         2 -> ContractsAndPetScreen(
+                                            onThink = { practice() },
                                             journal = vm.journal,
                                             goalClock = now, requestedGoals = openGoals, onGoalsOpened = { openGoals = false },
                                             requestedTool = requestedTool,
                                             onToolOpened = { requestedTool = null },
                                             completedIds = completed,
-                                            periodProgress = progress, undoableIds = undoable, onUndo = vm::undoLastHabitAction,
+                                            pendingIds = pending.keys, periodProgress = progress, undoableIds = undoable, onUndo = vm::undoLastHabitAction,
                                             requestedReviewId = requestedReviewId,
                                             onReviewOpened = { requestedReviewId = null },
                                             profile = profile,
@@ -729,6 +759,8 @@ private fun QiFeiAuthenticatedShell(
                                             ledger = ledger,
                                             fullLedger = vm.fullLedger,
                                             lastSleepAudit = feedback.lastSleepAudit,
+                                            sleepSandbox = vm.privacySandbox,
+                                            reminderOwner = ownerId ?: "guest_local",
                                             lastReceiptAudit = feedback.lastReceiptAudit,
                                             calibrationDialog = feedback.calibrationDialog,
                                             aiBusy = feedback.aiBusy,

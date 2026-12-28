@@ -53,10 +53,12 @@ internal fun TodayDashboardScreen(
     onLaunchReforge: (CrystallizationCard) -> Unit, onOpenReview: (DelayedReviewItem) -> Unit,
     onExercise: () -> Unit, lastSessionId: String? = null, focusSeconds: Int = 0,
     periodProgress: Map<String, PeriodProgress> = emptyMap(),
+    pendingIds: Set<String> = emptySet(),
     undoableIds: Set<String> = emptySet(),
     onUndo: (String) -> Unit = {},
     journal: JournalAndGoalStore? = null,
-    onOpenGoals: () -> Unit = {}
+    onOpenGoals: () -> Unit = {},
+    onTool: (HabitTool) -> Unit = {}
 ) {
     var writing by rememberSaveable { mutableStateOf(false) }
     if (writing && journal != null) MemoSheet(journal) { writing = false }
@@ -154,29 +156,33 @@ internal fun TodayDashboardScreen(
             }
         }
         items(active, key = { "habit_${it.id}" }) { habit ->
-            val sleep = habit.resolvedModuleType() == HabitModuleType.EARLY_SLEEP
+            val mode = habit.completionMode()
+            val sleep = mode == HabitCompletionMode.AUTO_EARLY_SLEEP
             val complete = habit.id in completedIds
             var menu by remember { mutableStateOf(false) }
             Surface(shape = MaterialTheme.shapes.medium) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(enabled = !complete, onClick = { if (sleep) onSleep(habit) else onSuccess(habit) },
+                    if (mode == HabitCompletionMode.MANUAL) IconButton(enabled = !complete, onClick = { onSuccess(habit) },
                         modifier = Modifier.testTag("today_check_${habit.id}")) {
                         Icon(when {
                             complete -> Icons.Filled.CheckCircle
-                            sleep -> Icons.Filled.Bedtime
                             else -> Icons.Outlined.RadioButtonUnchecked
                         }, if (complete) "已打卡" else "完成${habit.displayTitle}", tint = colors.primary)
                     }
                     Column(Modifier.weight(1f)) {
                         Text(habit.displayTitle, style = type.titleMedium)
+                        mode.hint?.let { Text(it, style = type.bodySmall, color = colors.onSurfaceVariant) }
                         if (sleep && !complete) Text("%02d:%02d 前入睡".format(habit.sleepCutoffHour, habit.sleepCutoffMinute),
                             style = type.bodySmall, color = colors.onSurfaceVariant)
                         periodProgress[habit.id]?.let { HabitProgress(habit, it) }
+                        if (habit.id in pendingIds) Text("正在保存…", style = MaterialTheme.typography.bodySmall)
                     }
                     if (habit.id in undoableIds) TextButton(onClick = { onUndo(habit.id) },
                         modifier = Modifier.testTag("today_undo_${habit.id}")) { Text("撤销") }
-                    if (!complete && sleep) TextButton(onClick = { onSleep(habit) }) { Text("核验昨晚") }
+                    if (!complete && mode != HabitCompletionMode.MANUAL) {
+                        VerificationButton(mode, { onSleep(habit) }, { onThink(current?.id) }, onTool)
+                    }
                     else if (!complete) Box {
                         IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreHoriz, "习惯操作") }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -216,6 +222,26 @@ internal fun TodayDashboardScreen(
                 Text("长期目标 · 有 $overdue 项很久没写反思了，随便记两句？", style = type.bodySmall)
             }
         }
+    }
+}
+
+internal val HabitCompletionMode.hint: String?
+    get() = when (this) {
+        HabitCompletionMode.AUTO_EARLY_SLEEP -> "核验昨晚手机使用后自动结算"
+        HabitCompletionMode.AUTO_DEEP_THINKING -> "完成思考复述后自动计次"
+        HabitCompletionMode.AUTO_DELAYED_REVIEW -> "通过记忆抽查后自动计次"
+        HabitCompletionMode.AUTO_SPENDING_BUDGET -> "账单核验通过且未超预算后自动计次"
+        HabitCompletionMode.MANUAL -> null
+    }
+
+@Composable
+internal fun VerificationButton(mode: HabitCompletionMode, sleep: () -> Unit, think: () -> Unit, tool: (HabitTool) -> Unit) {
+    when (mode) {
+        HabitCompletionMode.AUTO_EARLY_SLEEP -> TextButton(sleep) { Text("核验昨晚") }
+        HabitCompletionMode.AUTO_DEEP_THINKING -> TextButton(think) { Text("去思考一题") }
+        HabitCompletionMode.AUTO_DELAYED_REVIEW -> TextButton({ tool(HabitTool.REVIEW) }) { Text("去 30 秒抽查") }
+        HabitCompletionMode.AUTO_SPENDING_BUDGET -> TextButton({ tool(HabitTool.RECEIPT) }) { Text("去核验账单") }
+        HabitCompletionMode.MANUAL -> Unit
     }
 }
 

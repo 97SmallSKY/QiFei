@@ -134,6 +134,126 @@ class Wave1SecurityAndLogicTest {
     )
 
     @Test
+    fun repeatedShortWeChatPagesCountAsOneSessionOnBothSidesOfCutoff() {
+        val events = buildList {
+            for (index in -2 until 10) {
+                val page = if (index % 2 == 0) "Inbox" else "Chat"
+                val start = bedtime + index * 20_000L
+                add(UsageEventSample("com.tencent.mm", Event.ACTIVITY_RESUMED, start, page))
+                add(UsageEventSample("com.tencent.mm", Event.ACTIVITY_PAUSED, start + 20_000, page))
+            }
+        }
+        val report = audit(*events.toTypedArray())
+        assertTrue(report.violated)
+        assertEquals(200L, report.totalActiveSeconds)
+        assertEquals("微信", report.lateApps.single().appName)
+        assertEquals(40, report.preSleepApps.single().seconds)
+        assertEquals(0, report.briefWakeupsCount)
+        assertEquals(3, report.delayMinutes)
+    }
+
+    @Test
+    fun slowPageTransitionDoesNotSplitUsageOrCountPausedTime() {
+        val report = audit(
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_RESUMED, bedtime, "Inbox"),
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_PAUSED, bedtime + 20_000, "Inbox"),
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_RESUMED, bedtime + 22_000, "Chat"),
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_PAUSED, bedtime + 42_000, "Chat")
+        )
+        assertEquals(40L, report.totalActiveSeconds)
+        assertEquals(bedtime + 42_000, report.lastActiveEpochMs)
+    }
+
+    @Test
+    fun lockShutdownAndAppSwitchSeparateShortWeChatVisits() {
+        val report = audit(
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_RESUMED, bedtime),
+            UsageEventSample("", Event.KEYGUARD_SHOWN, bedtime + 20_000),
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_RESUMED, bedtime + 20_000),
+            UsageEventSample("", Event.DEVICE_SHUTDOWN, bedtime + 40_000),
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_RESUMED, bedtime + 40_000),
+            UsageEventSample("app.chat", Event.ACTIVITY_RESUMED, bedtime + 60_000),
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_RESUMED, bedtime + 80_000),
+            UsageEventSample("", Event.SCREEN_NON_INTERACTIVE, bedtime + 100_000)
+        )
+        assertEquals(0L, report.totalActiveSeconds)
+        assertEquals(5, report.briefWakeupsCount)
+    }
+
+    @Test
+    fun delayedStopOfPreviousPageDoesNotEndTheNewPage() {
+        shadowOf(context.getSystemService(AppOpsManager::class.java)).setMode(
+            AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName, AppOpsManager.MODE_ALLOWED)
+        val usage = shadowOf(context.getSystemService(UsageStatsManager::class.java))
+        val cutoff = Calendar.getInstance().apply { clear(); set(2026, 11, 27, 23, 30) }.timeInMillis
+        fun page(seconds: Int, type: Int, instance: Int, name: String) {
+            usage.addEvent(EventBuilder.buildEvent().setPackage("com.tencent.mm").setClass(name)
+                .setInstanceId(instance).setTimeStamp(cutoff + seconds * 1000).setEventType(type).build())
+        }
+        page(0, Event.ACTIVITY_RESUMED, 1, "Inbox")
+        page(60, Event.ACTIVITY_PAUSED, 1, "Inbox")
+        page(61, Event.ACTIVITY_RESUMED, 2, "Chat")
+        page(62, Event.ACTIVITY_STOPPED, 1, "Inbox")
+        page(600, Event.ACTIVITY_PAUSED, 2, "Chat")
+        page(601, Event.ACTIVITY_RESUMED, 3, "Chat")
+        page(602, Event.ACTIVITY_STOPPED, 2, "Chat")
+        page(661, Event.ACTIVITY_PAUSED, 3, "Chat")
+        val report = EarlySleepBacktrackVerifier.auditLastNightSleep(context, nowMs = cutoff + 8 * 3600_000L)
+        assertEquals(659L, report.totalActiveSeconds)
+        assertTrue(report.violated)
+        assertEquals("23:41", report.lastActiveTimeLabel)
+    }
+
+    @Test
+    fun preSleepAndLateAppsAreClippedNamedAndSummarizedAcrossMidnight() {
+        val cutoff = Calendar.getInstance().apply { clear(); set(2026, 11, 27, 23, 30) }.timeInMillis
+        val samples = mutableListOf<UsageEventSample>()
+        fun session(pkg: String, from: Int, to: Int) {
+            samples += UsageEventSample(pkg, Event.ACTIVITY_RESUMED, cutoff + from * 60_000L)
+            samples += UsageEventSample(pkg, Event.ACTIVITY_PAUSED, cutoff + to * 60_000L)
+        }
+        session("tv.danmaku.bili", -110, -52)
+        session("com.tencent.mm", -19, 0)
+        session("com.android.launcher3", 0, 44)
+        session("com.ss.android.ugc.aweme", 44, 72)
+        val report = EarlySleepBacktrackVerifier.computeSleepAuditFromSamples(samples, cutoff,
+            cutoff + 7 * 3600_000L, context.packageName, 3, "23:30 – 06:30")
+        assertEquals("22:00–23:30", report.preSleepWindowLabel)
+        assertEquals(listOf("哔哩哔哩", "微信"), report.preSleepApps.map { it.appName })
+        assertEquals(38, report.preSleepApps.first().minutes)
+        assertEquals("抖音", report.lateApps.single().appName)
+        assertEquals(1680L, report.totalActiveSeconds)
+        assertEquals(72, report.delayMinutes)
+        assertEquals("00:42", report.lastActiveTimeLabel)
+        assertTrue(report.summary.contains("1 小时 12 分钟"))
+        assertTrue(report.summary.contains("微信"))
+        assertTrue(report.summary.contains("抖音"))
+        assertTrue(report.summary.contains("00:42"))
+    }
+
+    @Test
+    fun foregroundSummaryPersistsOnlyLocallyWithoutSettling() = runBlocking {
+        val local = LocalPrivacySandbox(context, "silent")
+        val vm = QiFeiViewModel(context, "游客", repository, privacySandbox = local)
+        vm.profileState.first { it is DataState.Success && it.data != null }
+        vm.habitsState.first { it is DataState.Success && it.data.isNotEmpty() }
+        shadowOf(context.getSystemService(AppOpsManager::class.java)).setMode(
+            AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName, AppOpsManager.MODE_ALLOWED)
+        val morning = Calendar.getInstance().apply { clear(); set(2026, 11, 28, 7, 0) }.timeInMillis
+        withTimeout(5000) { vm.refreshSleepInsight(morning).join() }
+        val insight = requireNotNull(LocalPrivacySandbox(context, "silent").sleepInsight("2026-12-28").first())
+        assertEquals("2026-12-28", insight.dateKey)
+        assertEquals(0, insight.delayMinutes)
+        assertTrue(insight.briefSummary.contains("按时"))
+        assertNull(LocalPrivacySandbox(context, "other").sleepInsight(insight.dateKey).first())
+        assertNull(vm.feedback.value.bannerMessage)
+        assertNull(vm.feedback.value.errorMessage)
+        vm.viewModelScope.cancel()
+        assertNull(local.lastSleepAuditDate.first())
+        assertTrue(repository.observeLedger().first().isEmpty())
+    }
+
+    @Test
     fun preWindowUseIsClippedAndStoppedClosesSessionWithoutPause() {
         val report = audit(
             UsageEventSample("app.earlier", Event.ACTIVITY_RESUMED, bedtime - 600_000),

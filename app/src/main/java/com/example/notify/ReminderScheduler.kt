@@ -8,8 +8,12 @@ import android.os.Build
 import androidx.datastore.preferences.core.edit
 import com.example.MainActivity
 import com.example.data.DiagnosticEvent
+import com.example.data.LocalPrivacySandbox
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.example.domain.DelayedReviewItem
 import com.example.domain.HabitCadence
+import com.example.domain.HabitPeriodType
 import com.example.domain.HabitModuleType
 import com.example.domain.HabitRule
 import com.example.domain.HabitStatus
@@ -62,14 +66,16 @@ internal class ReminderScheduler(private val context: Context) {
         }
     }
 
-    private fun schedule(reminder: Reminder, at: Long, settings: ReminderSettings, delayed: Boolean = false): Boolean {
+    private fun schedule(reminder: Reminder, at: Long, settings: ReminderSettings, delayed: Boolean = false,
+                         itemForced: Boolean? = null): Boolean {
         val operation = ReminderAlarmReceiver.trigger(context, reminder, delayed)
         if (!settings.enabled(reminder.kind)) {
             alarms.cancel(operation)
             QiFeiNotificationManager.cancel(context, reminder)
             return false
         }
-        return scheduleExactOrFallback(at, operation, settings.urgent(reminder.kind))
+        return scheduleExactOrFallback(at, operation, if (itemForced == null) settings.urgent(reminder.kind)
+            else settings.forcedModeEnabled && itemForced)
     }
 
     private fun daily(reminder: Reminder, settings: ReminderSettings) {
@@ -106,19 +112,46 @@ internal class ReminderScheduler(private val context: Context) {
         } else ""
     }
 
-    // 使用界面已有的打卡结果，只保存各个活跃目标下次需要打卡的时间，不保存习惯名称和题面。
+    suspend fun saveHabitReminder(owner: String, id: String, config: HabitReminderConfig?) = withContext(Dispatchers.IO) {
+        if (store.configs(owner).first()[id] == config) return@withContext
+        store.putConfig(owner, id, config)
+        if (local.data.first()[reminderOwner] == owner) restore()
+    }
+
+    private fun cancelItem(reminder: Reminder) {
+        alarms.cancel(ReminderAlarmReceiver.trigger(context, reminder))
+        alarms.cancel(ReminderAlarmReceiver.trigger(context, reminder, true))
+        QiFeiNotificationManager.cancel(context, reminder)
+    }
+
     suspend fun updateReminders(
-        owner: String?, habits: List<HabitRule>?, completed: Set<String>, reviews: List<DelayedReviewItem>?
-    ) {
+        owner: String?, habits: List<HabitRule>?, completed: Set<String>, reviews: List<DelayedReviewItem>?,
+        settingsRestored: Boolean = false
+    ) = withContext(Dispatchers.IO) {
         val previous = local.data.first()
         val changed = previous[reminderOwner] != owner
         val now = System.currentTimeMillis()
-        val active = habits?.filter { it.resolvedStatus() == HabitStatus.ACTIVE }
+        val active = habits?.filter { it.resolvedStatus() == HabitStatus.ACTIVE }?.sortedBy { it.id }
+        val encoded = active?.let(::encodeActiveHabits)
+        val resets = active?.joinToString(",") {
+            if (it.id in completed) HabitCadence.fromHabit(it).currentWindowBounds(now).second.toString() else "0"
+        }
         val waiting = reviews?.filter { it.resolvedStatus() == ReviewStatus.WAITING }
         val ids = waiting?.mapTo(mutableSetOf()) { it.id }
+        val known = previous.reviews()
+        val reviewsChanged = waiting != null && (known.keys != ids || waiting.any {
+            it.unlockEpochMs > now && known[it.id] != it.unlockEpochMs
+        })
+        val planChanged = settingsRestored || changed || (active != null && encoded != previous[activeHabitKey])
+        if (!planChanged && !reviewsChanged && (active == null || resets == previous[habitResetTimes])) return@withContext
+        val removedItems = decodeActiveHabits(previous[activeHabitKey]).filter { old ->
+            changed || (active != null && active.none { it.id == old.id })
+        }.map { it.id }
+        for (id in removedItems) for (slot in 0..2) cancelItem(Reminder.habit(id, slot))
         val removed = previous.reviews().keys.filter { changed || (ids != null && it !in ids) }
         val dropped = previous.snoozes().keys.filter {
-            changed || (it.kind == ReminderKind.REVIEW && ids != null && it.id !in ids)
+            changed || (it.kind == ReminderKind.HABIT_ITEM && it.id.substringBeforeLast(':') in removedItems) ||
+                (it.kind == ReminderKind.REVIEW && ids != null && it.id !in ids)
         }
         val cancelled = removed.map { Reminder(ReminderKind.REVIEW, it) }.toMutableList()
         if (changed) cancelled.addAll(listOf(bedtime, evening))
@@ -129,6 +162,7 @@ internal class ReminderScheduler(private val context: Context) {
         for (reminder in dropped) alarms.cancel(ReminderAlarmReceiver.trigger(context, reminder, true))
         local.edit { prefs ->
             if (changed) {
+                prefs.remove(activeHabitKey)
                 prefs.remove(reminderOwner)
                 prefs.remove(habitResetTimes)
                 prefs.remove(sleepCutoff)
@@ -137,31 +171,53 @@ internal class ReminderScheduler(private val context: Context) {
             for (id in removed) prefs.remove(reviewKey(id))
             for (reminder in dropped) prefs.remove(snoozeKey(reminder))
             if (active != null) {
-                prefs[habitResetTimes] = active.joinToString(",") {
-                    if (it.id in completed) HabitCadence.fromHabit(it).currentWindowBounds(now).second.toString() else "0"
-                }
+                prefs[activeHabitKey] = requireNotNull(encoded)
+                prefs[habitResetTimes] = requireNotNull(resets)
                 val sleep = active.firstOrNull { it.resolvedModuleType() == HabitModuleType.EARLY_SLEEP }
                 if (sleep == null) prefs.remove(sleepCutoff)
                 else prefs[sleepCutoff] = sleep.sleepCutoffHour * 60 + sleep.sleepCutoffMinute
             }
-            waiting?.forEach { if (it.unlockEpochMs > now) prefs[reviewKey(it.id)] = it.unlockEpochMs }
+            waiting?.forEach { prefs[reviewKey(it.id)] = if (it.unlockEpochMs > now) it.unlockEpochMs else 0L }
         }
-        if (owner != null) restore()
+        if (owner != null && (planChanged || reviewsChanged)) restore()
     }
 
-    suspend fun restore() {
+    suspend fun restore() = withContext(Dispatchers.IO) {
         val settings = store.settings.first()
         val prefs = local.data.first()
-        if (prefs[reminderOwner] == null) return
-        daily(bedtime, settings)
-        daily(evening, settings)
+        val owner = prefs[reminderOwner] ?: return@withContext
+        val configs = store.configs(owner).first()
+        val active = decodeActiveHabits(prefs[activeHabitKey])
+        // 有独立计划时不再叠加旧版汇总通知。
+        if (active.isEmpty()) {
+            daily(bedtime, settings)
+            daily(evening, settings)
+        } else {
+            alarms.cancel(ReminderAlarmReceiver.trigger(context, bedtime))
+            alarms.cancel(ReminderAlarmReceiver.trigger(context, evening))
+        }
+        val items = mutableMapOf<Reminder, Boolean>()
+        for (habit in active) {
+            val config = configs[habit.id] ?: HabitReminderConfig.forHabit(habit, settings)
+            val times = config.triggers(habit)
+            for (slot in 0..2) {
+                val reminder = Reminder.habit(habit.id, slot)
+                val time = times.getOrNull(slot)
+                if (time == null || !settings.remindersEnabled) cancelItem(reminder)
+                else {
+                    items[reminder] = config.forced
+                    schedule(reminder, time, settings, itemForced = config.forced)
+                }
+            }
+        }
         for ((id, time) in prefs.reviews()) {
             val review = Reminder(ReminderKind.REVIEW, id)
             if (time > 0) schedule(review, time, settings)
             else if (!settings.enabled(ReminderKind.REVIEW)) QiFeiNotificationManager.cancel(context, review)
         }
         for ((reminder, time) in prefs.snoozes()) {
-            if (!schedule(reminder, time, settings, delayed = true)) {
+            if ((reminder.kind == ReminderKind.HABIT_ITEM && reminder !in items) ||
+                !schedule(reminder, time, settings, delayed = true, itemForced = items[reminder])) {
                 local.edit { it.remove(snoozeKey(reminder)) }
             }
         }
@@ -170,7 +226,14 @@ internal class ReminderScheduler(private val context: Context) {
     suspend fun snooze(reminder: Reminder, minutes: Int) {
         val settings = store.settings.first()
         val at = System.currentTimeMillis() + minutes * 60_000L
-        if (schedule(reminder, at, settings, delayed = true)) {
+        val forced = if (reminder.kind == ReminderKind.HABIT_ITEM) {
+            val (owner, active) = store.active.first()
+            val habit = active.find { it.id == reminder.id.substringBeforeLast(':') } ?: return
+            val config = store.configs(owner ?: return).first()[habit.id] ?: HabitReminderConfig.forHabit(habit, settings)
+            if (!config.enabled) return
+            config.forced
+        } else null
+        if (schedule(reminder, at, settings, delayed = true, itemForced = forced)) {
             local.edit { it[snoozeKey(reminder)] = at }
             notifyLog(context, DiagnosticEvent.REMINDER_SNOOZED)
         }
@@ -187,7 +250,45 @@ internal class ReminderScheduler(private val context: Context) {
         } else if (reminder.kind == ReminderKind.BEDTIME || reminder.kind == ReminderKind.HABIT) {
             daily(reminder, settings)
         }
+        var urgent = settings.urgent(reminder.kind)
         val reason = when (reminder.kind) {
+            ReminderKind.HABIT_ITEM -> {
+                val owner = prefs[reminderOwner] ?: return
+                val id = reminder.id.substringBeforeLast(':')
+                val slot = reminder.id.substringAfterLast(':').toInt()
+                val active = decodeActiveHabits(prefs[activeHabitKey])
+                val habit = active.firstOrNull { it.id == id } ?: return
+                val config = store.configs(owner).first()[id] ?: HabitReminderConfig.forHabit(habit, settings)
+                val now = System.currentTimeMillis()
+                val next = config.triggers(habit, now).getOrNull(slot) ?: return
+                if (!delayed) schedule(reminder, next, settings, itemForced = config.forced)
+                urgent = settings.forcedModeEnabled && config.forced
+                val cadence = HabitCadence.fromHabit(habit)
+                val history = LocalPrivacySandbox(context, owner.takeUnless { it == "guest_local" })
+                    .observeHabitCheckInHistory(id).first()
+                val progress = cadence.progressInCurrentPeriod(history, now)
+                if (cadence.periodType != HabitPeriodType.DAILY && progress.completed) return
+                when (config.mode) {
+                    HabitReminderMode.BEFORE_SLEEP_CUTOFF -> {
+                        val cutoff = "%02d:%02d".format(habit.sleepCutoffHour, habit.sleepCutoffMinute)
+                        val at = Calendar.getInstance()
+                        val left = Math.floorMod(habit.sleepCutoffHour * 60 + habit.sleepCutoffMinute -
+                            at.get(Calendar.HOUR_OF_DAY) * 60 - at.get(Calendar.MINUTE), 1440)
+                        val duration = if (left == 60) "1 小时" else "$left 分钟"
+                        if (left in 1..config.offsetMinutes) "距离 $cutoff 熄灯还有 $duration，准备收心休息吧。"
+                        else "$cutoff 熄灯，准备收心休息吧。"
+                    }
+                    HabitReminderMode.DAILY_TIMES -> {
+                        val (hour, minute) = config.times[slot]
+                        "%s时间到了（%02d:%02d）".format(habit.title, hour, minute)
+                    }
+                    HabitReminderMode.WEEKLY_BUFFER, HabitReminderMode.PERIOD_END_BUFFER -> {
+                        val period = if (config.mode == HabitReminderMode.WEEKLY_BUFFER) "本周" else "本周期"
+                        "「${habit.title}」$period" + "已完成 ${progress.doneCount}/${progress.targetCount} 次，" +
+                            if (progress.remainingDays == 1) "今天是最后一天。" else "还有 ${progress.remainingDays - 1} 天缓冲时间。"
+                    }
+                }
+            }
             ReminderKind.BEDTIME -> {
                 notifyLog(context, DiagnosticEvent.BEDTIME_DUE)
                 val cutoff = prefs[sleepCutoff]
@@ -216,7 +317,7 @@ internal class ReminderScheduler(private val context: Context) {
                 "强制闹铃测试。可以静音、延后或跳过本次。"
             }
         }
-        QiFeiNotificationManager.show(context, reminder.copy(reason = reason), settings.urgent(reminder.kind), settings)
+        QiFeiNotificationManager.show(context, reminder.copy(reason = reason), urgent, settings)
     }
 
     suspend fun testGentle(): String {

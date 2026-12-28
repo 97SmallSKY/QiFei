@@ -25,6 +25,7 @@ import java.io.File
 import java.io.IOException
 import java.util.Date
 import java.util.UUID
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -80,7 +81,12 @@ class LocalGuestQiFeiRepository(
     private val snapshot = MutableStateFlow(GuestDataSnapshot())
     private var loadedVersion = -1L
 
-    private suspend fun readLocked(): GuestDataSnapshot {
+    // 在同一后台线程内完成文件读写并释放锁，再把结果交回界面。
+    private suspend fun <T> withGuestFile(block: suspend () -> T): T = withContext(Dispatchers.IO) {
+        guestFileMutex.withLock { block() }
+    }
+
+    private fun readLocked(): GuestDataSnapshot {
         if (loadedVersion != guestFileVersion) {
             loadFromDiskLocked()
             loadedVersion = guestFileVersion
@@ -88,7 +94,7 @@ class LocalGuestQiFeiRepository(
         return snapshot.value
     }
 
-    suspend fun loadSnapshotForMigration(): GuestDataSnapshot = guestFileMutex.withLock { readLocked() }
+    suspend fun loadSnapshotForMigration(): GuestDataSnapshot = withGuestFile { readLocked() }
 
     // 首次上传前在本机记住目标账号。断网、退出或进程重建后只允许原账号续传。
     internal suspend fun prepareGuestImport(owner: String): Result<GuestDataSnapshot?> = guestWrite {
@@ -98,18 +104,16 @@ class LocalGuestQiFeiRepository(
         snapshot.value
     }
 
-    suspend fun clearLocalGuestFile() = guestFileMutex.withLock {
-        if (loadedVersion != guestFileVersion) return@withLock false
-        withContext(Dispatchers.IO) {
-            if (storageFile.exists() && !storageFile.delete()) return@withContext false
-            loadedVersion = ++guestFileVersion
-            snapshot.value = GuestDataSnapshot()
-            true
-        }
+    suspend fun clearLocalGuestFile() = withGuestFile {
+        if (loadedVersion != guestFileVersion) return@withGuestFile false
+        if (storageFile.exists() && !storageFile.delete()) return@withGuestFile false
+        loadedVersion = ++guestFileVersion
+        snapshot.value = GuestDataSnapshot()
+        true
     }
 
     private suspend fun <T> guestWrite(block: suspend GuestDataSnapshot.() -> T): Result<T> = try {
-        guestFileMutex.withLock { Result.success(readLocked().block()) }
+        withGuestFile { Result.success(readLocked().block()) }
     } catch (e: CancellationException) {
         throw e
     } catch (e: IOException) {
@@ -139,7 +143,7 @@ class LocalGuestQiFeiRepository(
         }
 
     private val records = flow {
-        guestFileMutex.withLock { readLocked() }
+        withGuestFile { readLocked() }
         emitAll(snapshot)
     }
 
@@ -211,6 +215,7 @@ class LocalGuestQiFeiRepository(
             is HabitCheckIn -> {
                 val habit = checkNotNull(habits.find { it.id == action.habitId }) { "习惯已删除，未记账。" }
                 action.record(habit, base, delta, entry.id, debtId)
+                coroutineContext[HabitWriteJournal]?.save(action.receipt)
                 val updated = if (delta < 0) habit.copy(recentFailures = (habit.recentFailures + 1).coerceAtMost(1000))
                     else habit.copy(recentSuccesses = (habit.recentSuccesses + 1).coerceAtMost(1000))
                 next = next.copy(habits = listOf(updated.copy(updatedAt = now)) + (habits - habit))
@@ -394,7 +399,7 @@ class LocalGuestQiFeiRepository(
 
     // ==================== ATOMIC LOCAL JSON PERSISTENCE ====================
 
-    private suspend fun persistToDiskLocked(next: GuestDataSnapshot) = withContext(Dispatchers.IO) {
+    private fun persistToDiskLocked(next: GuestDataSnapshot) {
         val root = codec.encode(next)
         next.migrationOwner?.let { root.put("migrationOwner", it) }
         storageFile.parentFile?.mkdirs()
@@ -406,10 +411,10 @@ class LocalGuestQiFeiRepository(
         snapshot.value = next
     }
 
-    private suspend fun loadFromDiskLocked() = withContext(Dispatchers.IO) {
+    private fun loadFromDiskLocked() {
         if (!storageFile.exists() || storageFile.length() == 0L) {
             snapshot.value = GuestDataSnapshot()
-            return@withContext
+            return
         }
         try {
             val root = JSONObject(storageFile.readText(Charsets.UTF_8))
@@ -424,7 +429,7 @@ class LocalGuestQiFeiRepository(
 
     private val codec = SnapshotJson(GUEST_UID)
 
-    internal suspend fun restoreSnapshot(data: GuestDataSnapshot) = guestFileMutex.withLock {
+    internal suspend fun restoreSnapshot(data: GuestDataSnapshot) = withGuestFile {
         check(readLocked().migrationOwner == null) { "请先完成游客迁移。" }
         persistToDiskLocked(data)
     }

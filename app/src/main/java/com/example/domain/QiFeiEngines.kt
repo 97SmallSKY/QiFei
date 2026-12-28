@@ -4,6 +4,20 @@ import java.util.Calendar
 import java.util.TimeZone
 import kotlin.math.roundToInt
 
+enum class HabitCompletionMode {
+    AUTO_EARLY_SLEEP, AUTO_DEEP_THINKING, AUTO_DELAYED_REVIEW, AUTO_SPENDING_BUDGET, MANUAL
+}
+
+fun HabitRule.completionMode(): HabitCompletionMode = when (resolvedModuleType()) {
+    HabitModuleType.EARLY_SLEEP -> HabitCompletionMode.AUTO_EARLY_SLEEP
+    HabitModuleType.DELAYED_REVIEW -> HabitCompletionMode.AUTO_DELAYED_REVIEW
+    HabitModuleType.SPENDING_BUDGET -> HabitCompletionMode.AUTO_SPENDING_BUDGET
+    HabitModuleType.DEEP_THINKING -> if (domain == "深度思考" || title == "深度思考" ||
+        title == "每日深度闭关一题" || unit.startsWith("题")) HabitCompletionMode.AUTO_DEEP_THINKING
+        else HabitCompletionMode.MANUAL
+    HabitModuleType.PHYSICAL_DEBT -> HabitCompletionMode.MANUAL
+}
+
 enum class HabitPeriodType { DAILY, WEEKLY, MONTHLY, CUSTOM_DAYS }
 
 data class PeriodProgress(

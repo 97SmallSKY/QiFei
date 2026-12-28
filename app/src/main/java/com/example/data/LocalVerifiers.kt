@@ -5,6 +5,7 @@ import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioAttributes
@@ -18,6 +19,7 @@ import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Log
+import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -60,7 +62,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -77,7 +81,89 @@ private val Context.qifeiPrefs by preferencesDataStore(name = "qifei_local_prefs
 private val KEY_DRIP_MUTED = booleanPreferencesKey("damp_drip_sound_muted")
 private val KEY_GUEST_MODE_ENABLED = booleanPreferencesKey("guest_mode_enabled")
 
-data class UsageEventSample(val packageName: String, val eventType: Int, val timeStamp: Long)
+class AppLabelResolver(private val context: Context) {
+    @Suppress("DEPRECATION")
+    fun resolve(pkg: String): String {
+        val pm = context.packageManager
+        val label = try {
+            pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+        } catch (_: PackageManager.NameNotFoundException) {
+            null
+        }
+        return label?.takeUnless { it.isBlank() || it == pkg } ?: fallback(pkg)
+    }
+
+    companion object {
+        private val labels = mapOf(
+            "com.tencent.mm" to "微信", "com.tencent.mobileqq" to "QQ", "com.ss.android.ugc.aweme" to "抖音",
+            "com.smile.gifmaker" to "快手", "com.kuaishou.nebula" to "快手极速版", "tv.danmaku.bili" to "哔哩哔哩",
+            "com.xingin.xhs" to "小红书", "com.sina.weibo" to "微博", "com.zhihu.android" to "知乎",
+            "com.taobao.taobao" to "淘宝", "com.jingdong.app.mall" to "京东", "com.xunmeng.pinduoduo" to "拼多多",
+            "com.sankuai.meituan" to "美团", "com.eg.android.AlipayGphone" to "支付宝",
+            "com.netease.cloudmusic" to "网易云音乐", "com.tencent.qqmusic" to "QQ音乐",
+            "com.dragon.read" to "番茄小说", "com.qidian.QDReader" to "起点读书", "com.douban.frodo" to "豆瓣",
+            "com.ss.android.article.news" to "今日头条", "com.tencent.qqlive" to "腾讯视频",
+            "com.qiyi.video" to "爱奇艺", "com.youku.phone" to "优酷", "com.hunantv.imgo.activity" to "芒果TV",
+            "com.tencent.tmgp.sgame" to "王者荣耀", "com.tencent.tmgp.pubgmhd" to "和平精英",
+            "com.miHoYo.Yuanshen" to "原神", "com.miHoYo.GenshinImpact" to "原神",
+            "com.miHoYo.hkrpg" to "崩坏：星穹铁道", "com.HoYoverse.hkrpgoversea" to "崩坏：星穹铁道",
+            "com.android.chrome" to "Chrome 浏览器", "com.microsoft.emmx" to "Edge 浏览器",
+            "com.apple.mobilesafari" to "Safari 浏览器", "com.android.browser" to "系统浏览器",
+            "com.heytap.browser" to "系统浏览器", "com.huawei.browser" to "系统浏览器",
+            "com.openai.chatgpt" to "ChatGPT", "com.anthropic.claude" to "Claude",
+            "com.google.android.apps.bard" to "Gemini", "com.deepseek.chat" to "DeepSeek",
+            "com.google.android.youtube" to "YouTube", "com.twitter.android" to "X (Twitter)",
+            "com.reddit.frontpage" to "Reddit", "org.telegram.messenger" to "Telegram", "com.discord" to "Discord",
+            "com.tencent.weread" to "微信读书", "com.baidu.searchbox" to "百度", "com.ss.android.ugc.aweme.lite" to "抖音极速版",
+            "com.ss.android.lark" to "飞书", "com.alibaba.android.rimet" to "钉钉", "com.tencent.wework" to "企业微信"
+        )
+
+        fun fallback(pkg: String): String = labels[pkg] ?: pkg.substringAfterLast('.')
+            .replace('_', ' ').replace('-', ' ').replaceFirstChar { it.titlecase() }
+    }
+}
+
+data class AppUsageSummary(val packageName: String, val appName: String, val minutes: Int, val seconds: Int) {
+    val description get() = "$appName（" + (if (minutes > 0) "${minutes}分钟" else "") +
+        (if (seconds > 0) "${seconds}秒" else "") + "）"
+}
+
+data class DailySleepInsight(
+    val dateKey: String, val cutoffLabel: String, val lastActiveTimeLabel: String?, val delayMinutes: Int,
+    val violated: Boolean, val lateActiveSeconds: Long, val lateApps: List<AppUsageSummary>,
+    val preSleepWindowLabel: String, val preSleepApps: List<AppUsageSummary>, val briefSummary: String,
+    val capturedAtMs: Long
+) {
+    fun json(): JSONObject {
+        fun apps(items: List<AppUsageSummary>) = JSONArray().apply {
+            items.forEach { put(JSONObject().put("packageName", it.packageName).put("appName", it.appName)
+                .put("minutes", it.minutes).put("seconds", it.seconds)) }
+        }
+        return JSONObject().put("dateKey", dateKey).put("cutoffLabel", cutoffLabel)
+            .put("lastActiveTimeLabel", lastActiveTimeLabel).put("delayMinutes", delayMinutes)
+            .put("violated", violated).put("lateActiveSeconds", lateActiveSeconds).put("lateApps", apps(lateApps))
+            .put("preSleepWindowLabel", preSleepWindowLabel).put("preSleepApps", apps(preSleepApps))
+            .put("briefSummary", briefSummary).put("capturedAtMs", capturedAtMs)
+    }
+
+    companion object {
+        fun read(json: JSONObject): DailySleepInsight = with(json) {
+            fun apps(key: String): List<AppUsageSummary> {
+                val items = getJSONArray(key)
+                return List(items.length()) { i -> with(items.getJSONObject(i)) {
+                    AppUsageSummary(getString("packageName"), getString("appName"), getInt("minutes"), getInt("seconds"))
+                } }
+            }
+            DailySleepInsight(getString("dateKey"), getString("cutoffLabel"), opt("lastActiveTimeLabel") as? String,
+                getInt("delayMinutes"), getBoolean("violated"), getLong("lateActiveSeconds"), apps("lateApps"),
+                getString("preSleepWindowLabel"), apps("preSleepApps"), getString("briefSummary"), getLong("capturedAtMs"))
+        }
+    }
+}
+
+data class UsageEventSample(
+    val packageName: String, val eventType: Int, val timeStamp: Long, val className: String? = null
+)
 
 /**
  * Early sleep backtracking verifier using Android UsageStatsManager.queryEvents().
@@ -91,13 +177,25 @@ data class EarlySleepAuditReport(
     val topOffenderPackage: String?,
     val violated: Boolean,
     val summary: String,
-    val windowEndMs: Long? = null
-)
+    val windowEndMs: Long? = null,
+    val lastActiveEpochMs: Long? = null,
+    val insight: DailySleepInsight? = null
+) {
+    val lastActiveTimeLabel get() = insight?.lastActiveTimeLabel
+    val delayMinutes get() = insight?.delayMinutes ?: 0
+    val lateApps get() = insight?.lateApps.orEmpty()
+    val preSleepApps get() = insight?.preSleepApps.orEmpty()
+    val preSleepWindowLabel get() = insight?.preSleepWindowLabel.orEmpty()
+    val insightSummary get() = insight?.briefSummary.orEmpty()
+}
 
 object EarlySleepBacktrackVerifier {
 
     private val IGNORED_PACKAGES = setOf(
-        "com.android.systemui",
+        "com.android.systemui", "com.android.launcher", "com.android.launcher3", "com.miui.home",
+        "com.google.android.apps.nexuslauncher", "com.oppo.launcher", "com.huawei.android.launcher",
+        "com.sec.android.app.launcher", "com.android.phone", "com.android.keyguard", "com.android.contacts",
+        "com.coloros.alarmclock", "com.sec.android.app.clockpackage",
         "com.android.deskclock",
         "com.google.android.deskclock",
         "com.android.dialer",
@@ -121,7 +219,8 @@ object EarlySleepBacktrackVerifier {
         cutoffMinute: Int = 30,
         endHour: Int = 6,
         endMinute: Int = 30,
-        maxAllowedMinutes: Int = 3
+        maxAllowedMinutes: Int = 3,
+        nowMs: Long = System.currentTimeMillis()
     ): EarlySleepAuditReport {
         val windowLabel = "%02d:%02d – %02d:%02d".format(cutoffHour, cutoffMinute, endHour, endMinute)
         if (!hasUsageStatsPermission(context)) {
@@ -137,13 +236,13 @@ object EarlySleepBacktrackVerifier {
             )
         }
 
-        val now = Calendar.getInstance()
         val endCal = Calendar.getInstance().apply {
+            timeInMillis = nowMs
             set(Calendar.HOUR_OF_DAY, endHour)
             set(Calendar.MINUTE, endMinute)
             set(Calendar.SECOND, 0)
             set(Calendar.MILLISECOND, 0)
-            if (timeInMillis > now.timeInMillis) {
+            if (timeInMillis > nowMs) {
                 add(Calendar.DAY_OF_YEAR, -1)
             }
         }
@@ -173,12 +272,13 @@ object EarlySleepBacktrackVerifier {
         val samples = buildList {
             while (events.hasNextEvent()) {
                 events.getNextEvent(event)
-                val pkg = event.packageName ?: continue
-                add(UsageEventSample(pkg, event.eventType, event.timeStamp))
+                val pkg = event.packageName.orEmpty()
+                add(UsageEventSample(pkg, event.eventType, event.timeStamp, event.className))
             }
         }
         val report = computeSleepAuditFromSamples(
-            samples, startCal.timeInMillis, endCal.timeInMillis, context.packageName, maxAllowedMinutes, windowLabel
+            samples, startCal.timeInMillis, endCal.timeInMillis, context.packageName, maxAllowedMinutes, windowLabel,
+            AppLabelResolver(context)::resolve
         )
         AppDiagnosticLogger.info(if (report.violated) SLEEP_MISSED else SLEEP_PASS)
         return report
@@ -190,59 +290,107 @@ object EarlySleepBacktrackVerifier {
         windowEndMs: Long,
         selfPackage: String,
         maxAllowedMinutes: Int,
-        windowLabel: String
+        windowLabel: String,
+        label: (String) -> String = AppLabelResolver.Companion::fallback
     ): EarlySleepAuditReport {
-        val activeStarts = mutableMapOf<String, Long>()
-        val durationByPkg = mutableMapOf<String, Long>()
+        val preStart = windowStartMs - 90 * 60_000L
+        val before = mutableMapOf<String, Long>()
+        val after = mutableMapOf<String, Long>()
         var briefWakeups = 0
+        var last: Long? = null
+        // Android 公开接口只提供页面类名。同类页面连续打开时，先把停止事件配给已暂停的页面。
+        val paused = mutableMapOf<Pair<String, String?>, Int>()
+        var active: Pair<String, String?>? = null
+        var start = 0L
 
-        fun recordSession(pkg: String, start: Long, end: Long) {
-            val duration = end - maxOf(start, windowStartMs)
-            if (duration <= 0L) return
-            if (duration < 30_000L) {
-                briefWakeups++
-            } else {
-                durationByPkg[pkg] = (durationByPkg[pkg] ?: 0L) + duration
-            }
+        // 先按应用累计连续页面的前台时间，暂停到下一页恢复之间的空隙不算亮屏。
+        var sessionPackage: String? = null
+        var sessionEnd = 0L
+        var pre = 0L
+        var late = 0L
+
+        fun endPage(time: Long) {
+            if (active == null) return
+            active = null
+            pre += (minOf(time, windowStartMs) - maxOf(start, preStart)).coerceAtLeast(0L)
+            late += (time - maxOf(start, windowStartMs)).coerceAtLeast(0L)
+            sessionEnd = time
         }
 
-        for (event in samples.sortedBy { it.timeStamp }) {
-            if (event.timeStamp >= windowEndMs) break
-            val pkg = event.packageName
-            if (pkg in IGNORED_PACKAGES || pkg == selfPackage) continue
-            when (event.eventType) {
-                UsageEvents.Event.ACTIVITY_RESUMED -> activeStarts.putIfAbsent(pkg, event.timeStamp)
-                UsageEvents.Event.ACTIVITY_PAUSED, UsageEvents.Event.ACTIVITY_STOPPED -> {
-                    val started = activeStarts.remove(pkg) ?: continue
-                    recordSession(pkg, started, event.timeStamp)
+        fun finish() {
+            val pkg = sessionPackage ?: return
+            if (pre >= 30_000) before[pkg] = (before[pkg] ?: 0L) + pre
+            if (late in 1..29_999L) briefWakeups++
+            if (late >= 30_000) {
+                after[pkg] = (after[pkg] ?: 0L) + late
+                last = sessionEnd
+            }
+            sessionPackage = null
+            pre = 0L
+            late = 0L
+        }
+
+        for ((pkg, type, time, className) in samples.sortedBy { it.timeStamp }) {
+            if (time >= windowEndMs) break
+            val page = pkg to className
+            when (type) {
+                UsageEvents.Event.ACTIVITY_RESUMED -> if (page != active) {
+                    endPage(time)
+                    if (sessionPackage != pkg) finish()
+                    if (pkg.isNotEmpty() && pkg !in IGNORED_PACKAGES && pkg != selfPackage) {
+                        sessionPackage = pkg
+                        start = time
+                        active = page
+                    }
+                }
+                UsageEvents.Event.ACTIVITY_PAUSED -> {
+                    paused[page] = (paused[page] ?: 0) + 1
+                    if (page == active) endPage(time)
+                }
+                UsageEvents.Event.ACTIVITY_STOPPED -> {
+                    val count = paused[page] ?: 0
+                    if (count > 0) paused[page] = count - 1
+                    else if (page == active) endPage(time)
+                }
+                UsageEvents.Event.SCREEN_NON_INTERACTIVE, UsageEvents.Event.KEYGUARD_SHOWN,
+                UsageEvents.Event.DEVICE_SHUTDOWN -> {
+                    endPage(time)
+                    finish()
                 }
             }
         }
-        for ((pkg, started) in activeStarts) recordSession(pkg, started, windowEndMs)
+        endPage(windowEndMs)
+        finish()
 
-        val totalMs = durationByPkg.values.sum()
-        val totalSeconds = totalMs / 1000L
-        val topOffender = durationByPkg.maxByOrNull { it.value }?.key
-        val violated = totalMs > maxAllowedMinutes * 60_000L
-
-        val summary = if (violated) {
-            "昨晚 $windowLabel 检测到主动亮屏沉迷 ${totalSeconds / 60} 分 ${totalSeconds % 60} 秒" +
-                (topOffender?.let { "（主要应用：${it.substringAfterLast('.')}）" } ?: "") +
-                "，已超 $maxAllowedMinutes 分钟红线，判定违约。"
-        } else {
-            "昨晚 $windowLabel 有效亮屏 ${totalSeconds} 秒（过滤无意看时间 $briefWakeups 次），顺利守约早睡！"
+        fun topApps(durations: Map<String, Long>) = durations.entries.sortedByDescending { it.value }.take(3)
+            .map { (pkg, ms) -> AppUsageSummary(pkg, label(pkg), (ms / 60_000).toInt(), (ms / 1000 % 60).toInt()) }
+        val preApps = topApps(before)
+        val lateApps = topApps(after)
+        val total = after.values.sum()
+        val violated = total > maxAllowedMinutes * 60_000L
+        val clock = SimpleDateFormat("HH:mm", Locale.US)
+        val cutoff = clock.format(Date(windowStartMs))
+        val preLabel = "${clock.format(Date(preStart))}–$cutoff"
+        val lastLabel = last?.let { clock.format(Date(it)) }
+        val delay = if (violated) ((requireNotNull(last) - windowStartMs) / 60_000).toInt() else 0
+        val duration = when {
+            delay < 60 -> "$delay 分钟"
+            delay % 60 == 0 -> "${delay / 60} 小时"
+            else -> "${delay / 60} 小时 ${delay % 60} 分钟"
         }
-
-        return EarlySleepAuditReport(
-            permissionGranted = true,
-            checkedWindowLabel = windowLabel,
-            totalActiveSeconds = totalSeconds,
-            briefWakeupsCount = briefWakeups,
-            topOffenderPackage = topOffender,
-            violated = violated,
-            summary = summary,
-            windowEndMs = windowEndMs
-        )
+        val summary = buildString {
+            append("昨晚 $preLabel ")
+            if (preApps.isEmpty()) append("没有记录到持续使用的应用")
+            else append("主要使用了" + preApps.joinToString("、") { it.description })
+            append("。$cutoff 后")
+            if (lateApps.isEmpty()) append("没有持续使用手机")
+            else append("使用了" + lateApps.joinToString("、") { it.description } + "，最后用到 $lastLabel")
+            append(if (violated) "，晚睡 $duration。" else "，按时达标。")
+        }
+        val insight = DailySleepInsight(SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(windowEndMs)),
+            cutoff, lastLabel, delay, violated, total / 1000, lateApps, preLabel, preApps, summary, System.currentTimeMillis())
+        return EarlySleepAuditReport(true, windowLabel, total / 1000, briefWakeups, lateApps.firstOrNull()?.packageName,
+            violated, summary, windowEndMs, last, insight)
     }
 }
 
@@ -260,7 +408,12 @@ internal fun generateSandboxKey(alias: String): SecretKey {
  * Strictly local-only privacy sandbox for DAMP_DARK front-camera snapshots.
  * Never uploaded to Firestore or any external server; physically destroyed when ruleScore recovers.
  */
-class LocalPrivacySandbox(private val context: Context, ownerId: String? = null) {
+open class LocalPrivacySandbox internal constructor(
+    private val context: Context,
+    ownerId: String?,
+    private val preferences: DataStore<Preferences>
+) {
+    constructor(context: Context, ownerId: String? = null) : this(context, ownerId, context.qifeiPrefs)
 
     private companion object {
         const val KEYSTORE = "AndroidKeyStore"
@@ -369,28 +522,38 @@ class LocalPrivacySandbox(private val context: Context, ownerId: String? = null)
     }
 
     fun observeDripMuted(): Flow<Boolean> =
-        context.qifeiPrefs.data.map { prefs -> prefs[KEY_DRIP_MUTED] ?: false }
+        preferences.data.map { prefs -> prefs[KEY_DRIP_MUTED] ?: false }
 
     suspend fun setDripMuted(muted: Boolean) {
-        context.qifeiPrefs.edit { it[KEY_DRIP_MUTED] = muted }
+        preferences.edit { it[KEY_DRIP_MUTED] = muted }
     }
 
     fun observeGuestMode(): Flow<Boolean> =
-        context.qifeiPrefs.data.map { prefs -> prefs[KEY_GUEST_MODE_ENABLED] ?: false }
+        preferences.data.map { prefs -> prefs[KEY_GUEST_MODE_ENABLED] ?: false }
 
     suspend fun setGuestMode(enabled: Boolean) {
-        context.qifeiPrefs.edit { it[KEY_GUEST_MODE_ENABLED] = enabled }
+        preferences.edit { it[KEY_GUEST_MODE_ENABLED] = enabled }
     }
 
-    val lastSleepAuditDate: Flow<String?> = context.qifeiPrefs.data.map { it[sleepAuditKey] }
+    private fun insightKey(date: String) = stringPreferencesKey("${prefix}sleep_insight_$date")
+
+    fun sleepInsight(date: String): Flow<DailySleepInsight?> = preferences.data
+        .map { it[insightKey(date)] }.distinctUntilChanged().map { raw -> raw?.let { DailySleepInsight.read(JSONObject(it)) } }
+
+    suspend fun saveSleepInsight(insight: DailySleepInsight) {
+        preferences.edit { it[insightKey(insight.dateKey)] = insight.json().toString() }
+    }
+
+    val lastSleepAuditDate: Flow<String?> = preferences.data.map { it[sleepAuditKey] }
 
     suspend fun setLastSleepAuditDate(date: String) {
-        context.qifeiPrefs.edit { it[sleepAuditKey] = date }
+        preferences.edit { it[sleepAuditKey] = date }
     }
 
     private fun habitSuccessKey(habitId: String) = stringPreferencesKey("${prefix}habit_success_date_$habitId")
 
     private fun historyKey(id: String) = stringPreferencesKey("${prefix}habit_checkins_$id")
+    private val pendingKey = stringPreferencesKey("${prefix}pending_habit_write")
     private val undoKey = stringPreferencesKey("${prefix}habit_undo")
 
     private fun history(prefs: Preferences, id: String): List<Long> {
@@ -400,19 +563,31 @@ class LocalPrivacySandbox(private val context: Context, ownerId: String? = null)
         return listOfNotNull(SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(date, ParsePosition(0))?.time)
     }
 
+    // DataStore 1.1.7 先递增版本，再替换文件。此时新订阅会把旧值当成新版本，漏掉提交。
+    // 首次收到数据后排到正在进行的写入之后读取。原样返回不会重写文件，后续直接接收变更。
+    private val habitPreferences = flow {
+        var initial = true
+        preferences.data.collect { snapshot ->
+            val current = if (initial) preferences.updateData { it } else snapshot
+            initial = false
+            emit(current)
+        }
+    }
+
     fun observeHabitCheckInHistory(habitId: String): Flow<List<Long>> =
-        context.qifeiPrefs.data.map { history(it, habitId) }
+        habitPreferences.map { history(it, habitId) }.distinctUntilChanged()
 
     fun observeHabitCheckInHistory(ids: List<String>): Flow<Map<String, List<Long>>> =
-        context.qifeiPrefs.data.map { prefs -> ids.associateWith { history(prefs, it) } }
+        habitPreferences.map { prefs -> ids.associateWith { history(prefs, it) } }.distinctUntilChanged()
 
     internal suspend fun restoreCheckIns(checkIns: Map<String, List<Long>>, mode: BackupRestoreMode) {
-        context.qifeiPrefs.edit { prefs ->
+        preferences.edit { prefs ->
             if (mode == BackupRestoreMode.REPLACE) {
                 prefs.asMap().keys.filter {
                     it.name.startsWith("${prefix}habit_checkins_") || it.name.startsWith("${prefix}habit_success_date_")
                 }.forEach { prefs.remove(it) }
                 prefs.remove(undoKey)
+                prefs.remove(pendingKey)
                 prefs.remove(sleepAuditKey)
             }
             checkIns.forEach { (id, times) -> saveHistory(prefs, id, times) }
@@ -426,8 +601,10 @@ class LocalPrivacySandbox(private val context: Context, ownerId: String? = null)
     }
 
     // 只在本机保存撤销所需的原始值，云端账本和习惯文档不增加字段。
-    private fun actions(prefs: Preferences): List<LastHabitActionUndo> {
-        val records = JSONArray(prefs[undoKey] ?: "[]")
+    private fun actions(prefs: Preferences) = actions(prefs[undoKey])
+
+    private fun actions(raw: String?): List<LastHabitActionUndo> {
+        val records = JSONArray(raw ?: "[]")
         return List(records.length()) { index ->
             val item = records.getJSONObject(index)
             LastHabitActionUndo(
@@ -455,12 +632,32 @@ class LocalPrivacySandbox(private val context: Context, ownerId: String? = null)
         }
     }.toString()
 
-    val habitActions = context.qifeiPrefs.data.map(::actions)
+    val habitActions = habitPreferences.map { it[undoKey] }.distinctUntilChanged().map { actions(it) }
 
-    suspend fun appendHabitCheckIn(habitId: String, epochMs: Long, action: LastHabitActionUndo? = null) {
-        context.qifeiPrefs.edit { prefs ->
+    // 同一账号一次只结算一笔。独立保存待核对的凭据，保留原始历史直到确认冲正。
+    internal suspend fun savePendingHabitWrite(action: LastHabitActionUndo, reversing: Boolean) {
+        preferences.edit { prefs ->
+            prefs[pendingKey] = JSONObject().put("reversing", reversing)
+                .put("receipts", encodeActions(listOfNotNull(action, action.nextSameDay))).toString()
+        }
+    }
+
+    internal suspend fun pendingHabitWrite(): Pair<LastHabitActionUndo, Boolean>? {
+        val raw = habitPreferences.first()[pendingKey] ?: return null
+        val pending = JSONObject(raw)
+        val records = actions(pending.getString("receipts"))
+        return records.first().copy(nextSameDay = records.getOrNull(1)) to pending.getBoolean("reversing")
+    }
+
+    internal suspend fun discardPendingHabitWrite() {
+        preferences.edit { it.remove(pendingKey) }
+    }
+
+    open suspend fun appendHabitCheckIn(habitId: String, epochMs: Long, action: LastHabitActionUndo? = null) {
+        preferences.edit { prefs ->
             if (action?.wasSuccess != false) saveHistory(prefs, habitId, history(prefs, habitId) + epochMs)
             if (action != null) {
+                prefs.remove(pendingKey)
                 val recent = actions(prefs).filter { ledgerDay(epochMs) - ledgerDay(it.checkinTimestampMs) < 365 }
                 prefs[undoKey] = encodeActions(recent + action)
                 action.auditDate?.let { prefs[sleepAuditKey] = it }
@@ -469,9 +666,10 @@ class LocalPrivacySandbox(private val context: Context, ownerId: String? = null)
     }
 
     suspend fun removeLastHabitCheckIn(habitId: String, action: LastHabitActionUndo? = null) {
-        context.qifeiPrefs.edit { prefs ->
+        preferences.edit { prefs ->
             if (action?.wasSuccess != false) saveHistory(prefs, habitId, history(prefs, habitId).dropLast(1))
             if (action != null) {
+                prefs.remove(pendingKey)
                 val remaining = actions(prefs).filterNot { it.entryId == action.entryId }
                 prefs[undoKey] = encodeActions(remaining.map { record ->
                     if (record.entryId != action.nextSameDay?.entryId) record else record.copy(
@@ -486,20 +684,20 @@ class LocalPrivacySandbox(private val context: Context, ownerId: String? = null)
     }
 
     fun completedHabitIds(ids: List<String>, day: String): Flow<Set<String>> =
-        context.qifeiPrefs.data.map { prefs ->
+        habitPreferences.map { prefs ->
             ids.filterTo(mutableSetOf()) { prefs[habitSuccessKey(it)] == day }
         }
 
     suspend fun getHabitSuccessDate(habitId: String): String? =
-        context.qifeiPrefs.data.first()[habitSuccessKey(habitId)]
+        habitPreferences.first()[habitSuccessKey(habitId)]
 
     suspend fun markHabitSuccessToday(habitId: String, dateKey: String) {
-        context.qifeiPrefs.edit { it[habitSuccessKey(habitId)] = dateKey }
+        preferences.edit { it[habitSuccessKey(habitId)] = dateKey }
     }
 
     suspend fun importGuestCheckIns(habitIds: Map<String, String>) {
         val guest = LocalPrivacySandbox(context)
-        context.qifeiPrefs.edit { prefs ->
+        preferences.edit { prefs ->
             // Dates use yyyy-MM-dd. Several equivalent guest habits can share one cloud ID.
             fun moveDate(source: Preferences.Key<String>, target: Preferences.Key<String>) {
                 val date = prefs[source] ?: return

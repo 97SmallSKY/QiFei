@@ -105,6 +105,11 @@ class Wave3ContractsAndPetTest {
         assertEquals((13..26).toList(), RuleScoreEngine.buildScoreTimeline(longer, 26))
     }
 
+    private suspend fun addManualHabit(): HabitRule {
+        val id = repository.createHabit(HabitRule(title = "吃药", moduleType = "DEEP_THINKING", domain = "日常自律", unit = "次/天")).getOrThrow()
+        return repository.observeHabits().first().single { it.id == id }
+    }
+
     private suspend fun readyViewModel(): QiFeiViewModel {
         val vm = viewModel.value
         withTimeout(5_000) { vm.profileState.first { it is DataState.Success && it.data != null } }
@@ -126,7 +131,7 @@ class Wave3ContractsAndPetTest {
         ).getOrThrow()
         val habitId = repository.createHabit(
             HabitRule(
-                title = "每日背词", moduleType = HabitModuleType.DELAYED_REVIEW.name,
+                title = "每日背词", moduleType = HabitModuleType.DEEP_THINKING.name,
                 targetValue = 20, unit = "词", rewardPoints = 7, recentSuccesses = 11, recentFailures = 2
             )
         ).getOrThrow()
@@ -138,7 +143,7 @@ class Wave3ContractsAndPetTest {
         vm.recordHabitSuccess(habit)
         vm.recordHabitSuccess(habit)
         val feedback = withTimeout(5_000) {
-            vm.feedback.first { it.bannerMessage == "今日已完成「每日背词」守约打卡，明天继续保持！" }
+            vm.feedback.first { it.bannerMessage != null && it.calibrationDialog != null }
         }
         val (updated, diagnosis) = requireNotNull(feedback.calibrationDialog)
         assertEquals(12, updated.recentSuccesses)
@@ -153,7 +158,7 @@ class Wave3ContractsAndPetTest {
         assertEquals(2, saved.ledger.size)
         val credit = saved.ledger.first()
         assertEquals(7, credit.delta)
-        assertEquals(LedgerSourceModule.DELAYED_REVIEW, credit.resolvedSourceModule())
+        assertEquals(LedgerSourceModule.SOCRATIC, credit.resolvedSourceModule())
         assertFalse(vm.privacySandbox.hasSnap())
         val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         assertEquals(today, LocalPrivacySandbox(context).getHabitSuccessDate(habitId))
@@ -169,19 +174,20 @@ class Wave3ContractsAndPetTest {
     @Test
     fun yesterdayDoesNotBlockTodayAndEachActiveHabitHasItsOwnDate() = runBlocking {
         val vm = readyViewModel()
+        val thinking = addManualHabit()
         val habits = repository.observeHabits().first()
-        val thinking = habits.single { it.resolvedModuleType() == HabitModuleType.DEEP_THINKING }
         val sleep = habits.single { it.resolvedModuleType() == HabitModuleType.EARLY_SLEEP }
         vm.privacySandbox.markHabitSuccessToday(thinking.id, "2000-01-01")
         vm.recordHabitSuccess(thinking)
         vm.awaitBanner()
-        vm.recordHabitSuccess(sleep)
+        enableFreshSleepAudit(vm)
+        vm.runEarlySleepBacktrack(sleep)
         vm.awaitBanner()
         val saved = repository.loadSnapshotForMigration()
         assertEquals(listOf(LedgerSourceModule.EARLY_SLEEP, LedgerSourceModule.SOCRATIC),
             saved.ledger.map { it.resolvedSourceModule() })
         assertEquals(90, saved.profile?.ruleScore)
-        assertTrue(saved.habits.all { it.recentSuccesses == 1 })
+        assertEquals(2, saved.habits.count { it.recentSuccesses == 1 })
     }
 
     private suspend fun enableFreshSleepAudit(vm: QiFeiViewModel) {
@@ -197,6 +203,9 @@ class Wave3ContractsAndPetTest {
         val sleep = repository.observeHabits().first().single { it.resolvedModuleType() == HabitModuleType.EARLY_SLEEP }
         enableFreshSleepAudit(vm)
         vm.recordHabitSuccess(sleep)
+        assertTrue(vm.feedback.value.errorMessage.orEmpty().contains("不能手动打卡"))
+        vm.clearMessages()
+        vm.runEarlySleepBacktrack(sleep)
         vm.awaitBanner()
         vm.runEarlySleepBacktrack(sleep)
         assertTrue(vm.awaitBanner().contains("仅刷新报告"))
@@ -222,7 +231,7 @@ class Wave3ContractsAndPetTest {
         try {
             withTimeout(5_000) { next.profileState.first { it is DataState.Success && it.data != null } }
             next.recordHabitSuccess(reopened.observeHabits().first().single { it.id == sleep.id })
-            assertEquals("今日已完成「${sleep.title}」守约打卡，明天继续保持！", next.awaitBanner())
+            assertTrue(next.feedback.value.errorMessage.orEmpty().contains("不能手动打卡"))
             assertEquals(85, reopened.observeProfile().first()?.ruleScore)
             assertEquals(1, reopened.observeLedger().first().size)
         } finally {
@@ -354,7 +363,7 @@ class Wave3ContractsAndPetTest {
         val promoted = requireNotNull(repository.observeProfile().first())
         assertEquals(2, promoted.petLevel)
         assertEquals(3, promoted.totalEpiphanies)
-        vm.recordHabitSuccess(repository.observeHabits().first().first())
+        vm.recordHabitSuccess(addManualHabit())
         vm.awaitBanner()
         assertEquals(2, repository.observeProfile().first()?.petLevel)
         assertEquals(1, RuleScoreEngine.updatePet(profile, 94, false, 3).petLevel)
@@ -396,7 +405,7 @@ class Wave3ContractsAndPetTest {
     @Test
     fun waterlinePetAndActiveContractRenderAndOnlyCheckInAwardsPoints() = runBlocking {
         val vm = readyViewModel()
-        val habit = repository.observeHabits().first().first()
+        val habit = addManualHabit()
         val profile = UserProfile(ruleScore = 87, punishmentThreshold = 70, totalEpiphanies = 2)
         val points = listOf(87, 62, 80).map { ScoreLedgerEntry(id = "score-$it", scoreAfter = it) }
         runComposeUiTest {

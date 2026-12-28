@@ -98,7 +98,8 @@ internal class DataBackupSyncManager(
             else -> error("数据源不支持备份")
         }
         val history = sandbox.observeHabitCheckInHistory(data.habits.map { it.id }).first()
-        return QiFeiFullBackup(data, history, journal.load(), reminders.settings.first())
+        return QiFeiFullBackup(data, history, journal.load(), reminders.settings.first(),
+            habitReminders = reminders.configs(owner).first().filterKeys { it in history })
     }
 
     fun exportBackupJson(snapshot: QiFeiFullBackup): String = snapshot.json().toString(2)
@@ -118,7 +119,9 @@ internal class DataBackupSyncManager(
         journal.update { target.journal }
         sandbox.restoreCheckIns(target.habitCheckIns, mode)
         reminders.save(target.reminders)
-        ReminderScheduler(app).restore()
+        reminders.replaceConfigs(owner, target.habitReminders)
+        ReminderScheduler(app).updateReminders(owner, target.data.habits, emptySet(), target.data.reviews,
+            settingsRestored = true)
     }
 
     suspend fun syncNowToServer() = transfer(null)
@@ -190,7 +193,7 @@ internal class DataBackupSyncManager(
                 if (!config.autoSyncEnabled || config.endpoint.isBlank()) return@collectLatest
                 coroutineScope {
                     launch {
-                        merge(changes.drop(1), journal.records.drop(1), reminders.settings.drop(1))
+                        merge(changes.drop(1), journal.records.drop(1), reminders.settings.drop(1), reminders.configs(owner).drop(1))
                             .debounce(15_000L).collect { syncNowToServer() }
                     }
                     while (true) {
