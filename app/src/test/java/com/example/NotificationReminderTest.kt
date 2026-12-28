@@ -32,6 +32,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.LocalGuestQiFeiRepository
+import com.example.data.LocalPrivacySandbox
 import com.example.domain.DelayedReviewItem
 import com.example.domain.HabitRule
 import com.example.domain.HabitStatus
@@ -134,6 +135,10 @@ class NotificationReminderTest {
         val goals = listOf(HabitRule(id = "med", title = "按时吃药", moduleType = "DEEP_THINKING", unit = "次/天"),
             HabitRule(id = "think", title = "深度思考", moduleType = "DEEP_THINKING", unit = "题/周", targetValue = 2))
         val config = HabitReminderConfig(times = listOf(8 to 0, 12 to 0, 20 to 0))
+        val history = LocalPrivacySandbox(context)
+        val now = System.currentTimeMillis()
+        history.appendHabitCheckIn("think", now - 1)
+        history.appendHabitCheckIn("think", now)
         scheduler.saveHabitReminder("guest_local", "med", config)
         scheduler.updateReminders("guest_local", goals, setOf("think"), emptyList())
         val queue = shadowOf(context.getSystemService(AlarmManager::class.java)!!)
@@ -147,6 +152,11 @@ class NotificationReminderTest {
         val weekly = items.single { it.id.startsWith("think:") }
         scheduler.fire(weekly, false)
         assertTrue(notifications.activeNotifications.isEmpty())
+        // 调度摘要仍显示 2/2，撤销后的真实进度为 1/2。
+        history.removeLastHabitCheckIn("think")
+        scheduler.fire(weekly, false)
+        assertTrue(notifications.activeNotifications.single().notification.extras.getString(Notification.EXTRA_TEXT)!!.contains("1/2"))
+        history.removeLastHabitCheckIn("think")
         scheduler.updateReminders("guest_local", goals, emptySet(), emptyList())
         scheduler.fire(weekly, false)
         assertTrue(notifications.activeNotifications.single().notification.extras.getString(Notification.EXTRA_TEXT)!!.contains("0/2"))

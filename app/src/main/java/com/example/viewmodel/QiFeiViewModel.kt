@@ -14,6 +14,7 @@ import com.example.data.EarlySleepAuditReport
 import com.example.data.EarlySleepBacktrackVerifier
 import com.example.data.GradedReview
 import com.example.data.HabitCheckIn
+import com.example.data.HabitWriteJournal
 import com.example.data.IngestedClueResult
 import com.example.data.LastHabitActionUndo
 import com.example.data.DataBackupSyncManager
@@ -1033,7 +1034,12 @@ class QiFeiViewModel(
     private suspend fun reconcilePendingHabit(): Boolean {
         try {
             val (receipt, reversing) = privacySandbox.pendingHabitWrite() ?: return true
-            when (habitCommitted(receipt, reversing)) {
+            val committed = habitCommitted(receipt, reversing)
+            // 历史保存失败后，补偿撤销也可能已入账。只补回仍然有效的原账。
+            val shouldApply = if (!reversing && committed == true) {
+                habitCommitted(receipt, reversing = true)?.not()
+            } else committed
+            when (shouldApply) {
                 null -> postError("上次记账尚未确认，请联网后再试。")
                 false -> {
                     privacySandbox.discardPendingHabitWrite()
@@ -1082,43 +1088,46 @@ class QiFeiViewModel(
                 else -> "契约违约自报"
             }
             val action = HabitCheckIn(habit.id, now)
-            val result = writeHabitScore {
-                repository.applyRuleScoreChange(
-                    currentProfile = profile,
-                    delta = if (success) habit.rewardPoints else -habit.penaltyPoints,
-                    reason = "$reason：${habit.title}",
-                    evidenceSummary = report?.let { "${it.checkedWindowLabel} 有效亮屏 ${it.totalActiveSeconds} 秒" } ?: if (success) "完成 1 次 · ${cadence.formatSummary()} · ${habit.targetDesc}"
-                        else "主动记录未完成，生成 20 个深蹲的运动补打卡。",
-                    sourceModule = source, updateStreak = true, succeededStreak = success,
-                    spawnPhysicalDebtOnViolation = !success, action = action
-                )
+            val result = withContext(HabitWriteJournal(privacySandbox, auditDate)) {
+                writeHabitScore {
+                    repository.applyRuleScoreChange(
+                        currentProfile = profile,
+                        delta = if (success) habit.rewardPoints else -habit.penaltyPoints,
+                        reason = "$reason：${habit.title}",
+                        evidenceSummary = report?.let { "${it.checkedWindowLabel} 有效亮屏 ${it.totalActiveSeconds} 秒" } ?: if (success) "完成 1 次 · ${cadence.formatSummary()} · ${habit.targetDesc}"
+                            else "主动记录未完成，生成 20 个深蹲的运动补打卡。",
+                        sourceModule = source, updateStreak = true, succeededStreak = success,
+                        spawnPhysicalDebtOnViolation = !success, action = action
+                    )
+                }
             }
             result.onFailure { failure ->
-                // 仓库在事务读完原习惯后分配编号，读之前失败不会产生账目。
-                val receipt = try {
-                    action.receipt.copy(auditDate = auditDate)
-                } catch (_: UninitializedPropertyAccessException) {
-                    return postError(failure.localizedMessage ?: "打卡未保存，请重试。")
-                }
+                val receipt = privacySandbox.pendingHabitWrite()?.first
+                    ?: return postError(failure.localizedMessage ?: "打卡未保存，请重试。")
                 when (habitCommitted(receipt, reversing = false)) {
-                    true -> Unit // 档案观察器负责清理已恢复的抓拍。
-                    false -> return postError("打卡未保存，请重试。")
-                    null -> {
-                        privacySandbox.savePendingHabitWrite(receipt, reversing = false)
-                        return postError("打卡结果尚未确认，请联网核对，勿重复打卡。")
+                    true -> Unit
+                    false -> {
+                        privacySandbox.discardPendingHabitWrite()
+                        return postError("打卡未保存，请重试。")
                     }
+                    null -> return postError("打卡结果尚未确认，请联网核对，勿重复打卡。")
                 }
             }
             val undo = action.receipt.copy(auditDate = auditDate)
             try {
                 privacySandbox.appendHabitCheckIn(habit.id, now, undo)
             } catch (_: IOException) {
-                val reversed = repository.applyRuleScoreChange(
-                    profile, -undo.deltaApplied, "撤销保存失败的打卡：${habit.title}", "冲正原记录 ${undo.entryId}",
-                    LedgerSourceModule.MANUAL_PLEDGE, spawnPhysicalDebtOnViolation = false, action = undo
-                )
-                return postError(if (reversed.isSuccess) "本机保存失败，已撤销记分。"
-                    else "本机保存和分数撤销均失败，请核对账本，勿重复打卡。")
+                val reversed = writeHabitScore {
+                    repository.applyRuleScoreChange(
+                        profile, -undo.deltaApplied, "撤销保存失败的打卡：${habit.title}", "冲正原记录 ${undo.entryId}",
+                        LedgerSourceModule.MANUAL_PLEDGE, spawnPhysicalDebtOnViolation = false, action = undo
+                    )
+                }
+                if (reversed.isSuccess || habitCommitted(undo, reversing = true) == true) {
+                    privacySandbox.discardPendingHabitWrite()
+                    return postError("本机保存失败，已撤销记分。")
+                }
+                return postError("本机保存失败，撤销尚未确认。已保留打卡凭据，重新打开时将核对账本。")
             }
             val recovered = result.getOrDefault(false)
             if (recovered && !clearLocalSnap()) return

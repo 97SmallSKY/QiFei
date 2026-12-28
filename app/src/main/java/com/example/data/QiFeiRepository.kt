@@ -32,6 +32,9 @@ import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -40,7 +43,20 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.tasks.await
+
+// 仓库读到真实分数并分配账目编号后才能生成凭据。只随本次打卡传递账号存储和核验日期。
+internal class HabitWriteJournal(
+    private val storage: LocalPrivacySandbox,
+    private val auditDate: String?
+) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<HabitWriteJournal>
+
+    suspend fun save(receipt: LastHabitActionUndo) {
+        storage.savePendingHabitWrite(receipt.copy(auditDate = auditDate), reversing = false)
+    }
+}
 
 internal fun streakSelection(today: Int, days: List<String>, reversals: Set<String>): Pair<Int?, String> {
     val daily = dailyLedgerId(today)
@@ -363,6 +379,7 @@ class QiFeiRepository(
         val today = ledgerDay()
         val (previous, daily) = if (updateStreak || action is LastHabitActionUndo) ledger.streakWindow(today)
             else null to ledger.document(dailyLedgerId(today))
+        val journal = coroutineContext[HabitWriteJournal]
         val debtRef = if (delta < 0 && spawnPhysicalDebtOnViolation) user.collection("debts").document() else null
         db.runTransaction { transaction ->
             // 两台设备在同日首次记分时，第二笔事务重读当天账目，只增加分数。
@@ -381,6 +398,8 @@ class QiFeiRepository(
                     val field = if (delta < 0) "recentFailures" else "recentSuccesses"
                     val habit = checkNotNull(transaction.get(ref).toObject(HabitRule::class.java)) { "习惯已删除，未记账。" }
                     action.record(habit, base, delta, entryRef.id, debtRef?.id)
+                    // Firestore 在后台同步执行事务回调。重试时用本次读取的档案和编号覆盖旧凭据。
+                    if (journal != null) runBlocking { journal.save(action.receipt) }
                     val count = if (delta < 0) habit.recentFailures else habit.recentSuccesses
                     transaction.update(ref, field, (count + 1).coerceAtMost(1000), "updatedAt", now)
                 }

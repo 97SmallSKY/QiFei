@@ -25,6 +25,7 @@ import java.io.File
 import java.io.IOException
 import java.util.Date
 import java.util.UUID
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -81,7 +82,7 @@ class LocalGuestQiFeiRepository(
     private var loadedVersion = -1L
 
     // 在同一后台线程内完成文件读写并释放锁，再把结果交回界面。
-    private suspend fun <T> withGuestFile(block: () -> T): T = withContext(Dispatchers.IO) {
+    private suspend fun <T> withGuestFile(block: suspend () -> T): T = withContext(Dispatchers.IO) {
         guestFileMutex.withLock { block() }
     }
 
@@ -111,7 +112,7 @@ class LocalGuestQiFeiRepository(
         true
     }
 
-    private suspend fun <T> guestWrite(block: GuestDataSnapshot.() -> T): Result<T> = try {
+    private suspend fun <T> guestWrite(block: suspend GuestDataSnapshot.() -> T): Result<T> = try {
         withGuestFile { Result.success(readLocked().block()) }
     } catch (e: CancellationException) {
         throw e
@@ -214,6 +215,7 @@ class LocalGuestQiFeiRepository(
             is HabitCheckIn -> {
                 val habit = checkNotNull(habits.find { it.id == action.habitId }) { "习惯已删除，未记账。" }
                 action.record(habit, base, delta, entry.id, debtId)
+                coroutineContext[HabitWriteJournal]?.save(action.receipt)
                 val updated = if (delta < 0) habit.copy(recentFailures = (habit.recentFailures + 1).coerceAtMost(1000))
                     else habit.copy(recentSuccesses = (habit.recentSuccesses + 1).coerceAtMost(1000))
                 next = next.copy(habits = listOf(updated.copy(updatedAt = now)) + (habits - habit))

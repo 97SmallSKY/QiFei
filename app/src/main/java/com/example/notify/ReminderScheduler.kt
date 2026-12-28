@@ -267,8 +267,7 @@ internal class ReminderScheduler(private val context: Context) {
                 val history = LocalPrivacySandbox(context, owner.takeUnless { it == "guest_local" })
                     .observeHabitCheckInHistory(id).first()
                 val progress = cadence.progressInCurrentPeriod(history, now)
-                val reset = prefs[habitResetTimes]?.split(',')?.getOrNull(active.indexOf(habit))?.toLongOrNull() ?: 0L
-                if (cadence.periodType != HabitPeriodType.DAILY && (progress.completed || reset > now)) return
+                if (cadence.periodType != HabitPeriodType.DAILY && progress.completed) return
                 when (config.mode) {
                     HabitReminderMode.BEFORE_SLEEP_CUTOFF -> {
                         val cutoff = "%02d:%02d".format(habit.sleepCutoffHour, habit.sleepCutoffMinute)

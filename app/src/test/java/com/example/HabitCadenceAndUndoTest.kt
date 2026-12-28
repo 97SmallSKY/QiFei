@@ -362,6 +362,101 @@ class HabitCadenceAndUndoTest {
     }
 
     @Test
+    fun restartAfterCheckInCommitRestoresTimeAndUndoWithoutScoringAgain() = runBlocking {
+        repo.ensureUserProfileInitialized(null).getOrThrow()
+        val habit = manual()
+        val committed = CompletableDeferred<Long>()
+        vm = QiFeiViewModel(context, "游客", interceptScore { action, commit ->
+            commit().getOrThrow()
+            committed.complete((action as HabitCheckIn).timestampMs)
+            awaitCancellation()
+        }, privacySandbox = LocalPrivacySandbox(context, "interruptedCredit"))
+        withTimeout(5000) {
+            vm.profileState.first { it is DataState.Success && it.data != null }
+            vm.recordHabitSuccess(habit)
+            val time = committed.await()
+            vm.viewModelScope.coroutineContext.job.cancelAndJoin()
+            val reopened = LocalGuestQiFeiRepository(context)
+            val disk = LocalPrivacySandbox(context, "interruptedCredit")
+            val entry = reopened.observeLedger().first().single()
+            val pending = requireNotNull(disk.pendingHabitWrite()).first
+            assertEquals(entry.id, pending.entryId)
+            assertEquals(time, pending.checkinTimestampMs)
+            vm = QiFeiViewModel(context, "游客", reopened, privacySandbox = disk)
+            vm.profileState.first { it is DataState.Success && it.data != null }
+            val history = disk.observeHabitCheckInHistory(habit.id)
+            assertEquals(listOf(time), history.first { it.isNotEmpty() })
+            assertEquals(85, reopened.observeProfile().first()?.ruleScore)
+            assertEquals(entry.id, disk.habitActions.first().single().entryId)
+            assertNull(disk.pendingHabitWrite())
+            vm.undoLastHabitAction(habit.id)
+            vm.pendingHabitOps.first { it.isEmpty() }
+            assertTrue(history.first().isEmpty())
+            assertEquals(80, reopened.observeProfile().first()?.ruleScore)
+        }
+    }
+
+    private fun failedHistoryWrite(owner: String) = object : LocalPrivacySandbox(context, owner) {
+        override suspend fun appendHabitCheckIn(habitId: String, epochMs: Long, action: LastHabitActionUndo?) {
+            throw java.io.IOException("打卡历史写入失败")
+        }
+    }
+
+    @Test
+    fun restartAfterHistoryAndReversalFailRestoresTheOriginalCredit() = runBlocking {
+        repo.ensureUserProfileInitialized(null).getOrThrow()
+        val habit = manual()
+        val offline = interceptScore { action, commit ->
+            if (action is LastHabitActionUndo) Result.failure(java.io.IOException("撤销未送达")) else commit()
+        }
+        vm = QiFeiViewModel(context, "游客", offline, privacySandbox = failedHistoryWrite("failedUndo"))
+        withTimeout(5000) {
+            vm.profileState.first { it is DataState.Success && it.data != null }
+            vm.recordHabitSuccess(habit)
+            vm.pendingHabitOps.first { it.isEmpty() }
+            assertNotNull(vm.feedback.value.errorMessage)
+            vm.viewModelScope.coroutineContext.job.cancelAndJoin()
+            val disk = LocalPrivacySandbox(context, "failedUndo")
+            vm = QiFeiViewModel(context, "游客", repo, privacySandbox = disk)
+            val receipt = disk.habitActions.first { it.isNotEmpty() }.single()
+            assertEquals(repo.observeLedger().first().single().id, receipt.entryId)
+            assertEquals(listOf(receipt.checkinTimestampMs), disk.observeHabitCheckInHistory(habit.id).first())
+            assertEquals(85, repo.observeProfile().first()?.ruleScore)
+            assertNull(disk.pendingHabitWrite())
+        }
+    }
+
+    @Test
+    fun restartAfterCompensationCommitDoesNotRestoreCancelledCredit() = runBlocking {
+        repo.ensureUserProfileInitialized(null).getOrThrow()
+        val habit = manual()
+        val reversed = CompletableDeferred<Unit>()
+        val interrupted = interceptScore { action, commit ->
+            val result = commit()
+            if (action is LastHabitActionUndo) {
+                result.getOrThrow()
+                reversed.complete(Unit)
+                awaitCancellation()
+            }
+            result
+        }
+        vm = QiFeiViewModel(context, "游客", interrupted, privacySandbox = failedHistoryWrite("lostUndo"))
+        withTimeout(5000) {
+            vm.profileState.first { it is DataState.Success && it.data != null }
+            vm.recordHabitSuccess(habit)
+            reversed.await()
+            vm.viewModelScope.coroutineContext.job.cancelAndJoin()
+            val disk = LocalPrivacySandbox(context, "lostUndo")
+            vm = QiFeiViewModel(context, "游客", repo, privacySandbox = disk)
+            while (disk.pendingHabitWrite() != null) delay(10)
+            assertTrue(disk.observeHabitCheckInHistory(habit.id).first().isEmpty())
+            assertTrue(disk.habitActions.first().isEmpty())
+            assertEquals(80, repo.observeProfile().first()?.ruleScore)
+            assertEquals(listOf(-5, 5), repo.observeLedger().first().map { it.delta })
+        }
+    }
+
+    @Test
     fun restartBeforeReversalKeepsTheOriginalCreditAndAllowsRetry() = runBlocking {
         repo.ensureUserProfileInitialized(null).getOrThrow()
         val habit = manual()

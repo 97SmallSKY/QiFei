@@ -134,6 +134,53 @@ class Wave1SecurityAndLogicTest {
     )
 
     @Test
+    fun repeatedShortWeChatPagesCountAsOneSessionOnBothSidesOfCutoff() {
+        val events = buildList {
+            for (index in -2 until 10) {
+                val page = if (index % 2 == 0) "Inbox" else "Chat"
+                val start = bedtime + index * 20_000L
+                add(UsageEventSample("com.tencent.mm", Event.ACTIVITY_RESUMED, start, page))
+                add(UsageEventSample("com.tencent.mm", Event.ACTIVITY_PAUSED, start + 20_000, page))
+            }
+        }
+        val report = audit(*events.toTypedArray())
+        assertTrue(report.violated)
+        assertEquals(200L, report.totalActiveSeconds)
+        assertEquals("微信", report.lateApps.single().appName)
+        assertEquals(40, report.preSleepApps.single().seconds)
+        assertEquals(0, report.briefWakeupsCount)
+        assertEquals(3, report.delayMinutes)
+    }
+
+    @Test
+    fun slowPageTransitionDoesNotSplitUsageOrCountPausedTime() {
+        val report = audit(
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_RESUMED, bedtime, "Inbox"),
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_PAUSED, bedtime + 20_000, "Inbox"),
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_RESUMED, bedtime + 22_000, "Chat"),
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_PAUSED, bedtime + 42_000, "Chat")
+        )
+        assertEquals(40L, report.totalActiveSeconds)
+        assertEquals(bedtime + 42_000, report.lastActiveEpochMs)
+    }
+
+    @Test
+    fun lockShutdownAndAppSwitchSeparateShortWeChatVisits() {
+        val report = audit(
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_RESUMED, bedtime),
+            UsageEventSample("", Event.KEYGUARD_SHOWN, bedtime + 20_000),
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_RESUMED, bedtime + 20_000),
+            UsageEventSample("", Event.DEVICE_SHUTDOWN, bedtime + 40_000),
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_RESUMED, bedtime + 40_000),
+            UsageEventSample("app.chat", Event.ACTIVITY_RESUMED, bedtime + 60_000),
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_RESUMED, bedtime + 80_000),
+            UsageEventSample("", Event.SCREEN_NON_INTERACTIVE, bedtime + 100_000)
+        )
+        assertEquals(0L, report.totalActiveSeconds)
+        assertEquals(5, report.briefWakeupsCount)
+    }
+
+    @Test
     fun delayedStopOfPreviousPageDoesNotEndTheNewPage() {
         shadowOf(context.getSystemService(AppOpsManager::class.java)).setMode(
             AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName, AppOpsManager.MODE_ALLOWED)

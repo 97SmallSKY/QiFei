@@ -301,17 +301,31 @@ object EarlySleepBacktrackVerifier {
         var active: Pair<String, String?>? = null
         var start = 0L
 
-        fun finish(end: Long) {
-            val pkg = active?.first ?: return
+        // 先按应用累计连续页面的前台时间，暂停到下一页恢复之间的空隙不算亮屏。
+        var sessionPackage: String? = null
+        var sessionEnd = 0L
+        var pre = 0L
+        var late = 0L
+
+        fun endPage(time: Long) {
+            if (active == null) return
             active = null
-            val pre = minOf(end, windowStartMs) - maxOf(start, preStart)
+            pre += (minOf(time, windowStartMs) - maxOf(start, preStart)).coerceAtLeast(0L)
+            late += (time - maxOf(start, windowStartMs)).coerceAtLeast(0L)
+            sessionEnd = time
+        }
+
+        fun finish() {
+            val pkg = sessionPackage ?: return
             if (pre >= 30_000) before[pkg] = (before[pkg] ?: 0L) + pre
-            val late = end - maxOf(start, windowStartMs)
             if (late in 1..29_999L) briefWakeups++
             if (late >= 30_000) {
                 after[pkg] = (after[pkg] ?: 0L) + late
-                last = end
+                last = sessionEnd
             }
+            sessionPackage = null
+            pre = 0L
+            late = 0L
         }
 
         for ((pkg, type, time, className) in samples.sortedBy { it.timeStamp }) {
@@ -319,26 +333,32 @@ object EarlySleepBacktrackVerifier {
             val page = pkg to className
             when (type) {
                 UsageEvents.Event.ACTIVITY_RESUMED -> if (page != active) {
-                    finish(time)
+                    endPage(time)
+                    if (sessionPackage != pkg) finish()
                     if (pkg.isNotEmpty() && pkg !in IGNORED_PACKAGES && pkg != selfPackage) {
+                        sessionPackage = pkg
                         start = time
                         active = page
                     }
                 }
                 UsageEvents.Event.ACTIVITY_PAUSED -> {
                     paused[page] = (paused[page] ?: 0) + 1
-                    if (page == active) finish(time)
+                    if (page == active) endPage(time)
                 }
                 UsageEvents.Event.ACTIVITY_STOPPED -> {
                     val count = paused[page] ?: 0
                     if (count > 0) paused[page] = count - 1
-                    else if (page == active) finish(time)
+                    else if (page == active) endPage(time)
                 }
                 UsageEvents.Event.SCREEN_NON_INTERACTIVE, UsageEvents.Event.KEYGUARD_SHOWN,
-                UsageEvents.Event.DEVICE_SHUTDOWN -> finish(time)
+                UsageEvents.Event.DEVICE_SHUTDOWN -> {
+                    endPage(time)
+                    finish()
+                }
             }
         }
-        finish(windowEndMs)
+        endPage(windowEndMs)
+        finish()
 
         fun topApps(durations: Map<String, Long>) = durations.entries.sortedByDescending { it.value }.take(3)
             .map { (pkg, ms) -> AppUsageSummary(pkg, label(pkg), (ms / 60_000).toInt(), (ms / 1000 % 60).toInt()) }
