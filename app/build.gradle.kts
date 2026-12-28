@@ -16,8 +16,12 @@ android {
     applicationId = "com.aistudio.qifei.mrxvkt"
     minSdk = 24
     targetSdk = 37
-    versionCode = 4
-    versionName = "1.4.0"
+    versionCode = 5
+    versionName = "1.5.0"
+    val appBuildTimeMs = providers.gradleProperty("qifeiBuildTimeMs").orNull?.toLongOrNull()
+      ?: System.getenv("QIFEI_BUILD_TIME_MS")?.toLongOrNull()
+      ?: System.currentTimeMillis()
+    buildConfigField("long", "APP_BUILD_TIME_MS", "${appBuildTimeMs}L")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

@@ -1,4 +1,4 @@
-# 启悱 QiFei 1.4.0
+# 启悱 QiFei 1.5.0
 
 启悱是一款 Android 独立思考练习应用。把书摘、习题或口述卡点变成问题，先写自己的推演，再按需要申请提示。完成复述后，「笔记」会保存最初的卡点、顿悟和最终表述，方便日后检验自己能否独立推导。
 
@@ -49,7 +49,9 @@
 
 ## 应用内更新
 
-在「笔记 → 设置 → 检查应用更新」查看当前版本、上次检查时间和更新说明。启悱默认在启动时静默检查，距离上次检查不足 6 小时就不重复检查。点「稍后再说」会收起弹窗，点「跳过此版本」后不再自动提醒同一版本。手动点「立即检查更新」随时可以重新查看。
+在「笔记 → 设置 → 检查应用更新」查看当前版本、本机安装时间和上次检查时间。「本机安装」优先显示最近一次覆盖安装时间。最近查到的线上版本与本机版本一致且有发布时间时，面板显示「版本发布」，否则显示「应用打包」。更新源提供新版本发布时间时，面板和「发现新版本」弹窗都会在更新说明上方显示时间。所有时间按手机本地时区显示。
+
+启悱默认在启动时静默检查，距离上次检查不足 6 小时就不重复检查。点「稍后再说」会收起弹窗，点「跳过此版本」后不再自动提醒同一版本。手动点「立即检查更新」随时可以重新查看。
 
 - **自动优先自建** 会先读取自建服务器的 `latest.json`（版本说明文件）。未配置地址、请求失败或版本说明无效时，启悱会转到 [GitHub Releases](https://github.com/97SmallSKY/QiFei/releases/latest)。选择「自建服务器」或「GitHub」后只检查选定的来源。
 - **下载并安装** 会把 APK（安卓安装包）下载到应用私有缓存，下载中可取消。更新源提供 SHA-256（文件内容校验值）时，启悱会比对校验值。空包或校验失败的文件会被删除，请重新下载。下载完成后会清理旧安装包。
@@ -61,20 +63,47 @@
 
 **只填写可信的 HTTPS 地址。** 更新令牌留空时，启悱会复用排错日志设置中的令牌，日志设置未填时读取构建配置 `QIFEI_LOG_TOKEN`。启悱只向与自建版本说明地址协议、主机和端口一致的请求发送令牌。GitHub 请求和跨源跳转不携带令牌。请勿把私有地址或令牌提交到仓库。设备备份和迁移均排除更新设置。排错日志的 `Update` 分类只记录操作及结果。
 
-自建服务器可按下面的格式提供 `latest.json`。发布前用 `shasum -a 256 qifei-1.4.0.apk` 计算实际安装包的校验值，填入 `sha256`。不提供校验值时可以省略字段。
+自建服务器可按下面的格式提供 `latest.json`（版本说明文件）。手动发布时用 `shasum -a 256 dist/QiFei-v1.5.0-debug.apk` 计算实际安装包的校验值，填入 `sha256`。不提供校验值时可以省略字段。
 
 ```json
 {
-  "versionCode": 4,
-  "versionName": "1.4.0",
-  "tag": "v1.4.0",
-  "notes": "新增便签、长期目标、备份、多引擎与网页 AI 协同。",
-  "apkUrl": "https://updates.example.org/qifei-1.4.0.apk",
+  "versionCode": 5,
+  "versionName": "1.5.0",
+  "tag": "v1.5.0",
+  "publishedAt": "2026-12-28T15:30:00Z",
+  "notes": "更新面板新增本机安装时间、打包时间和线上发布时间。",
+  "apkUrl": "https://updates.example.org/QiFei-v1.5.0-debug.apk",
   "sha256": null
 }
 ```
 
+`publishedAt`（发布时间）可省略，旧版文件仍能使用。支持带时区的 ISO-8601 时间、Unix 秒或毫秒时间戳，也接受数字字符串。启悱还兼容 `published_at` 字段。GitHub 优先使用 `published_at`，读不到有效时间时使用 `created_at`（创建时间）。
+
 启悱先比较正整数构建号，构建号缺失或相等时按数字逐段比较版本名，忽略开头的 `v` 和预发布后缀。GitHub 版本读取 [最新发布记录](https://api.github.com/repos/97SmallSKY/QiFei/releases/latest) 的标签、说明和首个符合 HTTPS 要求的 APK 附件。附件提供 SHA-256 时同样执行校验。
+
+## 自动化构建与发版
+
+在项目根目录运行 `./scripts/release_apk.sh`（构建与发布脚本）。准备 Python 3、Java 17 或更高版本、Android SDK 和原安装包使用的签名文件。默认构建 `debug`，沿用手机已安装版本的签名。正式发布还需要 GitHub CLI（命令行工具），先用 `gh auth login` 登录并确认 `origin` 指向启悱仓库。
+
+```bash
+# 查看选项或预演下一次升级，不写文件
+./scripts/release_apk.sh --help
+./scripts/release_apk.sh --dry-run --version 1.5.1
+
+# 运行单元测试并在本地打包，不提交、不推送
+./scripts/release_apk.sh --skip-publish
+./scripts/release_apk.sh --skip-publish --apk-base-url https://updates.example.org
+
+# 发布当前版本，或升级后发布。两条命令按需选用
+./scripts/release_apk.sh --notes "补全应用更新时间"
+./scripts/release_apk.sh --version 1.5.1 --notes-file changes.md
+```
+
+脚本默认运行 `testDebugUnitTest`（调试版单元测试），再构建安装包。脚本用同一时刻写入安装包构建时间和版本说明的发布时间。脚本使用 `apksigner` 验签、用 `aapt2` 检查禁用权限，工具缺失时会提示跳过。当前版本默认输出 `dist/QiFei-v1.5.0-debug.apk` 和 `dist/latest.json`。使用自建下载地址时，需要把安装包和版本说明文件放到自建服务器。
+
+默认发布要求工作区干净。`--version` 更新版本名、README 标题并将构建号加一，`--version-code` 可指定构建号，也能单独使用。即使指定 `--skip-publish`，版本参数仍会修改本地文件。正式发布时脚本自动提交版本改动、推送当前分支并上传安装包。未提供说明时，脚本使用最近一个 `v*` 标签之后的非合并提交标题。
+
+使用 `--variant release` 前请确认签名一致。`--skip-tests` 跳过测试。`--allow-dirty` 允许未提交改动并关闭自动提交，发布的安装包可能与远端代码不同。已有同名发布时脚本默认退出，只有加上 `--overwrite` 才会替换同名附件并更新标题和说明。
 
 ## 设计取舍
 

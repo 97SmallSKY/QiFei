@@ -2,6 +2,8 @@ package com.example.update
 
 import java.io.File
 import java.security.MessageDigest
+import java.util.GregorianCalendar
+import java.util.TimeZone
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONException
@@ -18,7 +20,8 @@ data class RemoteReleaseInfo(
     val notes: String,
     val apkUrl: String,
     val sha256: String?,
-    val sourceLabel: String
+    val sourceLabel: String,
+    val publishedAtEpochMs: Long? = null
 )
 
 fun compareSemanticVersions(a: String, b: String): Int {
@@ -56,6 +59,39 @@ private fun parseObject(text: String): JSONObject? = try {
 
 private fun JSONObject.text(key: String) = (opt(key) as? String).orEmpty().trim()
 private val releaseVersion = Regex("""[0-9]+(?:\.[0-9]+)*(?:[-+].+)?""")
+private val releaseTime = Regex(
+    """(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:Z|([+-])(\d{2}):?(\d{2}))"""
+)
+
+fun parseReleaseTimestamp(value: Any?): Long? {
+    if (value == null || value === JSONObject.NULL) return null
+    fun epochMillis(number: Long): Long? = when {
+        number <= 0 -> null
+        number < 10_000_000_000L -> number * 1000L
+        else -> number
+    }
+    if (value is Number) return epochMillis(value.toLong())
+    val text = (value as? String)?.trim() ?: return null
+    if (text.all { it in '0'..'9' }) return text.toLongOrNull()?.let(::epochMillis)
+
+    val parts = releaseTime.matchEntire(text)?.groupValues ?: return null
+    val hours = parts[9].toIntOrNull() ?: 0
+    val minutes = parts[10].toIntOrNull() ?: 0
+    if (hours > 23 || minutes > 59) return null
+    val offset = (hours * 60 + minutes) * 60_000L * (if (parts[8] == "-") -1 else 1)
+    val calendar = GregorianCalendar(TimeZone.getTimeZone("UTC")).apply {
+        isLenient = false
+        clear()
+        set(parts[1].toInt(), parts[2].toInt() - 1, parts[3].toInt(),
+            parts[4].toInt(), parts[5].toInt(), parts[6].toInt())
+        set(GregorianCalendar.MILLISECOND, parts[7].take(3).padEnd(3, '0').toInt())
+    }
+    return try {
+        calendar.timeInMillis - offset
+    } catch (_: IllegalArgumentException) {
+        null // 严格模式下不存在的日期或时间。
+    }
+}
 
 fun parseSelfHostedFeed(jsonText: String): RemoteReleaseInfo? {
     val feed = parseObject(jsonText) ?: return null
@@ -69,7 +105,9 @@ fun parseSelfHostedFeed(jsonText: String): RemoteReleaseInfo? {
         notes = feed.text("notes"),
         apkUrl = apk.toString(),
         sha256 = if (feed.isNull("sha256")) null else feed.optString("sha256").trim().ifEmpty { null },
-        sourceLabel = SELF_HOSTED_LABEL
+        sourceLabel = SELF_HOSTED_LABEL,
+        publishedAtEpochMs = parseReleaseTimestamp(feed.opt("publishedAt"))
+            ?: parseReleaseTimestamp(feed.opt("published_at"))
     )
 }
 
@@ -92,7 +130,9 @@ fun parseGitHubRelease(jsonText: String): RemoteReleaseInfo? {
             notes = release.text("body"),
             apkUrl = apk.toString(),
             sha256 = digest.takeIf { it.startsWith("sha256:", ignoreCase = true) }?.substringAfter(':'),
-            sourceLabel = "GitHub"
+            sourceLabel = "GitHub",
+            publishedAtEpochMs = parseReleaseTimestamp(release.opt("published_at"))
+                ?: parseReleaseTimestamp(release.opt("created_at"))
         )
     }
     return null

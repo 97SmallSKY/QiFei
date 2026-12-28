@@ -34,6 +34,7 @@ import okhttp3.ResponseBody.Companion.asResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Pipe
 import okio.buffer
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
@@ -112,6 +113,40 @@ class AppUpdateTest {
     }
 
     @Test
+    fun releaseTimestampsAcceptSecondsMillisecondsAndExplicitTimeZones() {
+        val instant = 1_798_392_389_000L
+        for (value in listOf(1798392389, 1798392389.0, instant, " 1798392389 ", "$instant",
+            "2026-12-27T17:26:29Z", "2026-12-28T01:26:29+08:00", "2026-12-28T01:26:29+0800",
+            "2026-12-27T12:26:29-05:00")) {
+            assertEquals(value.toString(), instant, parseReleaseTimestamp(value))
+        }
+        assertEquals(instant + 123, parseReleaseTimestamp("2026-12-27T17:26:29.123Z"))
+        assertEquals(instant + 100, parseReleaseTimestamp("2026-12-27T17:26:29.1Z"))
+        assertEquals(instant + 456, parseReleaseTimestamp("2026-12-27T17:26:29.45678Z"))
+        for (invalid in listOf(null, JSONObject.NULL, "", " ", 0, -1, "-1", false, "invalid",
+            "2026-02-29T01:00:00Z", "2026-12-27T17:26:29+24:00", "2026-12-27T17:26:29-0560")) {
+            assertNull(invalid.toString(), parseReleaseTimestamp(invalid))
+        }
+    }
+
+    @Test
+    fun feedsKeepLegacyReleasesAndPreferPublishedTimeOverFallbacks() {
+        val published = "2026-12-27T17:26:29Z"
+        assertNull(requireNotNull(parseSelfHostedFeed(feed)).publishedAtEpochMs)
+        val custom = JSONObject(feed).put("published_at", 1700000000)
+        assertEquals(1_700_000_000_000L, parseSelfHostedFeed(custom.toString())?.publishedAtEpochMs)
+        custom.put("publishedAt", " ")
+        assertEquals(1_700_000_000_000L, parseSelfHostedFeed(custom.toString())?.publishedAtEpochMs)
+        custom.put("publishedAt", published)
+        assertEquals(1_798_392_389_000L, parseSelfHostedFeed(custom.toString())?.publishedAtEpochMs)
+
+        val release = JSONObject(github).put("created_at", "2026-12-27T17:26:28Z")
+        assertEquals(1_798_392_388_000L, parseGitHubRelease(release.toString())?.publishedAtEpochMs)
+        release.put("published_at", published)
+        assertEquals(1_798_392_389_000L, parseGitHubRelease(release.toString())?.publishedAtEpochMs)
+    }
+
+    @Test
     fun selfHostedFeedRequiresAnHttpsApk() {
         assertEquals(
             RemoteReleaseInfo(3, "1.3.0", "v1.3.0", "支持应用内更新", apkUrl, hash, "自有服务器"),
@@ -156,18 +191,25 @@ class AppUpdateTest {
         val checkedAt = 1_800_000_000_000L
         val nextCheck = checkedAt + 6 * 60 * 60 * 1000L
         assertTrue(defaults.canCheckOnStartup(checkedAt))
+        assertEquals("", defaults.lastRemoteVersionName)
+        assertEquals(0L, defaults.lastRemotePublishedAtEpochMs)
         assertEquals(UpdateSourceMode.AUTO, defaults.sourceMode)
         assertTrue(defaults.customFeedUrl.isEmpty() && defaults.customToken.isEmpty())
         assertTrue(defaults.effectiveFeedUrl == BuildConfig.QIFEI_UPDATE_FEED_URL.trim())
         store.setServer(feedUrl, "fixture")
         store.setSourceMode(UpdateSourceMode.SELF_HOSTED)
         store.setLastCheck(checkedAt)
+        store.setLastRemoteRelease("1.5.0", 1_798_392_389_000L)
         store.setSkippedVersion("1.4.0")
         val saved = AppUpdateStore(context).settings.first()
         assertEquals(UpdateSourceMode.SELF_HOSTED, saved.sourceMode)
         assertTrue(saved.effectiveFeedUrl == feedUrl && saved.customToken == "fixture")
         assertEquals("1.4.0", saved.skippedVersion)
         assertEquals(checkedAt, saved.lastCheckEpochMs)
+        assertEquals("1.5.0", saved.lastRemoteVersionName)
+        assertEquals(1_798_392_389_000L, saved.lastRemotePublishedAtEpochMs)
+        store.setLastRemoteRelease("1.6.0", -1L)
+        assertEquals(0L, store.settings.first().lastRemotePublishedAtEpochMs)
         assertFalse(saved.canCheckOnStartup(nextCheck - 1))
         assertTrue(saved.canCheckOnStartup(nextCheck))
         store.setAutoCheck(false)
@@ -244,6 +286,31 @@ class AppUpdateTest {
             manager.viewModelScope.cancel()
             Dispatchers.resetMain()
         }
+    }
+
+    @Test
+    fun successfulChecksSaveBothNewAndCurrentReleasesAndClearMissingTimes() = withNewRelease { manager ->
+        val remote = JSONObject(feedResponse).put("versionName", "9.0.0").put("publishedAt", 1798392389)
+        feedResponse = remote.toString()
+        manager.checkOnStartup()
+        manager.uiState.first { it.phase == UpdatePhase.AVAILABLE }
+        val newer = manager.settings.first()
+        assertEquals("9.0.0", newer.lastRemoteVersionName)
+        assertEquals(1_798_392_389_000L, newer.lastRemotePublishedAtEpochMs)
+
+        remote.put("versionName", BuildConfig.VERSION_NAME).put("versionCode", BuildConfig.VERSION_CODE)
+        feedResponse = remote.put("publishedAt", 1700000000).toString()
+        manager.checkNow()
+        manager.uiState.first { it.phase == UpdatePhase.IDLE }
+        val current = manager.settings.first()
+        assertEquals(BuildConfig.VERSION_NAME, current.lastRemoteVersionName)
+        assertEquals(1_700_000_000_000L, current.lastRemotePublishedAtEpochMs)
+
+        remote.remove("publishedAt")
+        feedResponse = remote.toString()
+        manager.checkNow()
+        manager.uiState.first { it.phase == UpdatePhase.IDLE }
+        assertEquals(0L, manager.settings.first().lastRemotePublishedAtEpochMs)
     }
 
     @Test
@@ -366,18 +433,40 @@ class AppUpdateTest {
         onNodeWithTag("archive_updates").performScrollTo().performClick()
         waitUntil(timeoutMillis = 5000) { onAllNodesWithText("立即检查更新").fetchSemanticsNodes().isNotEmpty() }
         onNodeWithText("v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})").assertExists()
+        onNodeWithText("本机安装 · ", substring = true).assertExists()
+        onNodeWithText("应用打包 · ${formatUpdateTimestamp(BuildConfig.APP_BUILD_TIME_MS)}").assertExists()
+        onNodeWithText("上次检查 · 尚未检查").assertExists()
         for (option in listOf("自动优先自建", "自建服务器", "GitHub", "启动时自动检查更新", "立即检查更新")) {
             onNodeWithText(option).assertHasClickAction()
         }
     }
 
     @Test
+    fun panelOnlyUsesOnlinePublicationTimeForTheInstalledVersion() = runComposeUiTest {
+        val store = AppUpdateStore(context)
+        val published = 1_798_392_389_000L
+        runBlocking { store.setLastRemoteRelease("9.0.0", published) }
+        setContent { QiFeiTheme { AppUpdatePanel(onDismiss = {}) } }
+        waitUntil(timeoutMillis = 5000) {
+            onAllNodesWithText("应用打包 · ", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        onNodeWithText("版本发布 · ", substring = true).assertDoesNotExist()
+        runBlocking { store.setLastRemoteRelease("v${BuildConfig.VERSION_NAME}", published) }
+        waitUntil(timeoutMillis = 5000) {
+            onAllNodesWithText("版本发布 · ${formatUpdateTimestamp(published)}").fetchSemanticsNodes().isNotEmpty()
+        }
+        onNodeWithText("应用打包 · ", substring = true).assertDoesNotExist()
+    }
+
+    @Test
     fun updateDialogShowsNotesAndActionsThenOffersCancellationDuringDownload() = runComposeUiTest {
-        val release = requireNotNull(parseSelfHostedFeed(feed))
+        val published = 1_798_392_389_000L
+        val release = requireNotNull(parseSelfHostedFeed(feed)).copy(publishedAtEpochMs = published)
         val state = mutableStateOf(UpdateUiState(phase = UpdatePhase.AVAILABLE, release = release, showDialog = true))
         setContent { QiFeiTheme { AppUpdateDialog(state = state.value) } }
         onNodeWithText("发现新版本").assertExists()
         onNodeWithText(release.sourceLabel).assertExists()
+        onNodeWithText("发布时间 · ${formatUpdateTimestamp(published)}").assertExists()
         onNodeWithText(release.notes).assertExists()
         for (action in listOf("立即下载并安装", "稍后再说", "跳过此版本")) {
             onNodeWithText(action).assertHasClickAction()
@@ -407,7 +496,7 @@ class AppUpdateTest {
         val permissions = context.packageManager.getPackageInfo(context.packageName, flags).requestedPermissions.orEmpty()
         assertTrue("android.permission.REQUEST_INSTALL_PACKAGES" in permissions)
         for (name in listOf("BIND_ACCESSIBILITY_SERVICE", "BIND_NOTIFICATION_LISTENER_SERVICE",
-            "READ_EXTERNAL_STORAGE", "READ_MEDIA_IMAGES")) {
+            "READ_EXTERNAL_STORAGE", "READ_MEDIA_IMAGES", "QUERY_ALL_PACKAGES")) {
             assertFalse(name, "android.permission.$name" in permissions)
         }
     }

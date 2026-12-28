@@ -18,7 +18,9 @@ internal data class AppUpdateSettings(
     val customFeedUrl: String = "",
     val customToken: String = "",
     val skippedVersion: String = "",
-    val lastCheckEpochMs: Long = 0L
+    val lastCheckEpochMs: Long = 0L,
+    val lastRemoteVersionName: String = "",
+    val lastRemotePublishedAtEpochMs: Long = 0L
 ) {
     val effectiveFeedUrl get() = customFeedUrl.ifBlank { BuildConfig.QIFEI_UPDATE_FEED_URL.trim() }
 
@@ -34,6 +36,8 @@ internal class AppUpdateStore(context: Context) {
     private val token = stringPreferencesKey("customToken")
     private val skipped = stringPreferencesKey("skippedVersion")
     private val checkedAt = longPreferencesKey("lastCheckEpochMs")
+    private val lastRemoteVersionName = stringPreferencesKey("lastRemoteVersionName")
+    private val lastRemotePublishedAtEpochMs = longPreferencesKey("lastRemotePublishedAtEpochMs")
 
     val settings = store.data.map { prefs ->
         AppUpdateSettings(
@@ -42,7 +46,9 @@ internal class AppUpdateStore(context: Context) {
             customFeedUrl = prefs[url].orEmpty(),
             customToken = prefs[token].orEmpty(),
             skippedVersion = prefs[skipped].orEmpty(),
-            lastCheckEpochMs = prefs[checkedAt] ?: 0L
+            lastCheckEpochMs = prefs[checkedAt] ?: 0L,
+            lastRemoteVersionName = prefs[lastRemoteVersionName].orEmpty(),
+            lastRemotePublishedAtEpochMs = prefs[lastRemotePublishedAtEpochMs] ?: 0L
         )
     }
 
@@ -67,5 +73,12 @@ internal class AppUpdateStore(context: Context) {
 
     suspend fun setLastCheck(epochMs: Long) {
         store.edit { it[checkedAt] = epochMs }
+    }
+
+    suspend fun setLastRemoteRelease(versionName: String, publishedAtEpochMs: Long?) {
+        store.edit {
+            it[lastRemoteVersionName] = versionName
+            it[lastRemotePublishedAtEpochMs] = publishedAtEpochMs?.coerceAtLeast(0L) ?: 0L
+        }
     }
 }

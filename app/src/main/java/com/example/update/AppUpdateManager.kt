@@ -150,6 +150,7 @@ internal class AppUpdateManager @JvmOverloads constructor(
                 state.value = UpdateUiState(UpdatePhase.FAILED, message = message)
                 return@launch
             }
+            store.setLastRemoteRelease(remote.versionName, remote.publishedAtEpochMs)
             if (isRemoteNewer(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE, remote)) {
                 AppDiagnosticLogger.info(DiagnosticEvent.UPDATE_AVAILABLE)
                 state.value = UpdateUiState(
