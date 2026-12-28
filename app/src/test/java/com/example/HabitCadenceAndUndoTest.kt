@@ -8,6 +8,10 @@ import android.graphics.Bitmap
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.datastore.core.DataStoreFactory
+import androidx.datastore.core.Serializer
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.PreferencesSerializer
 import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ApplicationProvider
 import com.example.auth.getCurrentAppSigningSha1
@@ -29,6 +33,11 @@ import com.example.viewmodel.QiFeiViewModel
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuthException
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import okio.buffer
+import okio.sink
+import okio.source
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -56,7 +65,7 @@ class HabitCadenceAndUndoTest {
 
     @After
     fun stop() {
-        if (::vm.isInitialized) vm.viewModelScope.cancel()
+        if (::vm.isInitialized) runBlocking { vm.viewModelScope.coroutineContext.job.cancelAndJoin() }
         Dispatchers.resetMain()
     }
 
@@ -362,6 +371,52 @@ class HabitCadenceAndUndoTest {
     }
 
     @Test
+    fun subscriptionsStartedDuringCheckInSeeCommitWithoutAnotherWrite() = runBlocking {
+        val writing = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val serializer = object : Serializer<Preferences> {
+            override val defaultValue = PreferencesSerializer.defaultValue
+            override suspend fun readFrom(input: InputStream) = PreferencesSerializer.readFrom(input.source().buffer())
+
+            override suspend fun writeTo(t: Preferences, output: OutputStream) {
+                writing.complete(Unit)
+                release.await()
+                val sink = output.sink().buffer()
+                PreferencesSerializer.writeTo(t, sink)
+                sink.flush()
+            }
+        }
+        val scope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
+        val store = DataStoreFactory.create(serializer, scope = scope) { File(context.filesDir, "commit.preferences_pb") }
+        val disk = LocalPrivacySandbox(context, null, store)
+        val time = date(12, 28, 8)
+        val action = HabitCheckIn("medicine", time)
+        action.record(HabitRule(id = "medicine", title = "吃药"), UserProfile(), 5, "credit", null)
+        try {
+            withTimeout(5000) {
+                val write = launch { disk.appendHabitCheckIn("medicine", time, action.receipt) }
+                writing.await()
+                // 文件正在替换。此时同时打开单个习惯、首页和撤销列表。
+                val single = async(start = CoroutineStart.UNDISPATCHED) {
+                    disk.observeHabitCheckInHistory("medicine").first { it.isNotEmpty() }
+                }
+                val dashboard = async(start = CoroutineStart.UNDISPATCHED) {
+                    disk.observeHabitCheckInHistory(listOf("medicine")).first { it.getValue("medicine").isNotEmpty() }
+                }
+                val undo = async(start = CoroutineStart.UNDISPATCHED) { disk.habitActions.first { it.isNotEmpty() } }
+                release.complete(Unit)
+                write.join()
+                assertEquals(listOf(time), disk.observeHabitCheckInHistory("medicine").first())
+                assertEquals(listOf(time), single.await())
+                assertEquals(listOf(time), dashboard.await().getValue("medicine"))
+                assertEquals("credit", undo.await().single().entryId)
+            }
+        } finally {
+            scope.coroutineContext.job.cancelAndJoin()
+        }
+    }
+
+    @Test
     fun restartAfterCheckInCommitRestoresTimeAndUndoWithoutScoringAgain() = runBlocking {
         repo.ensureUserProfileInitialized(null).getOrThrow()
         val habit = manual()
@@ -475,7 +530,7 @@ class HabitCadenceAndUndoTest {
             val receipt = vm.privacySandbox.habitActions.first().single()
             vm.undoLastHabitAction(habit.id)
             waiting.await()
-            vm.viewModelScope.cancel()
+            vm.viewModelScope.coroutineContext.job.cancelAndJoin()
             open()
             assertEquals(85, repo.observeProfile().first()?.ruleScore)
             assertEquals(receipt, vm.privacySandbox.habitActions.first().single())
@@ -516,7 +571,7 @@ class HabitCadenceAndUndoTest {
             assertEquals(receipt, disk.habitActions.first().single())
             release.complete(Unit)
             afterCommit.await()
-            vm.viewModelScope.cancel()
+            vm.viewModelScope.coroutineContext.job.cancelAndJoin()
             open()
             disk.habitActions.first { it.isEmpty() }
             assertTrue(disk.observeHabitCheckInHistory(habit.id).first().isEmpty())
@@ -592,7 +647,7 @@ class HabitCadenceAndUndoTest {
         assertEquals("本周期目标已全部完成！", message())
         val history = vm.privacySandbox.observeHabitCheckInHistory(habit.id)
         assertEquals(2, history.first().size)
-        vm.viewModelScope.cancel()
+        vm.viewModelScope.coroutineContext.job.cancelAndJoin()
         open()
         vm.undoLastHabitAction(habit.id)
         message()

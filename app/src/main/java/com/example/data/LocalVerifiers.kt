@@ -19,6 +19,7 @@ import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Log
+import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -63,6 +64,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -406,7 +408,12 @@ internal fun generateSandboxKey(alias: String): SecretKey {
  * Strictly local-only privacy sandbox for DAMP_DARK front-camera snapshots.
  * Never uploaded to Firestore or any external server; physically destroyed when ruleScore recovers.
  */
-open class LocalPrivacySandbox(private val context: Context, ownerId: String? = null) {
+open class LocalPrivacySandbox internal constructor(
+    private val context: Context,
+    ownerId: String?,
+    private val preferences: DataStore<Preferences>
+) {
+    constructor(context: Context, ownerId: String? = null) : this(context, ownerId, context.qifeiPrefs)
 
     private companion object {
         const val KEYSTORE = "AndroidKeyStore"
@@ -515,32 +522,32 @@ open class LocalPrivacySandbox(private val context: Context, ownerId: String? = 
     }
 
     fun observeDripMuted(): Flow<Boolean> =
-        context.qifeiPrefs.data.map { prefs -> prefs[KEY_DRIP_MUTED] ?: false }
+        preferences.data.map { prefs -> prefs[KEY_DRIP_MUTED] ?: false }
 
     suspend fun setDripMuted(muted: Boolean) {
-        context.qifeiPrefs.edit { it[KEY_DRIP_MUTED] = muted }
+        preferences.edit { it[KEY_DRIP_MUTED] = muted }
     }
 
     fun observeGuestMode(): Flow<Boolean> =
-        context.qifeiPrefs.data.map { prefs -> prefs[KEY_GUEST_MODE_ENABLED] ?: false }
+        preferences.data.map { prefs -> prefs[KEY_GUEST_MODE_ENABLED] ?: false }
 
     suspend fun setGuestMode(enabled: Boolean) {
-        context.qifeiPrefs.edit { it[KEY_GUEST_MODE_ENABLED] = enabled }
+        preferences.edit { it[KEY_GUEST_MODE_ENABLED] = enabled }
     }
 
     private fun insightKey(date: String) = stringPreferencesKey("${prefix}sleep_insight_$date")
 
-    fun sleepInsight(date: String): Flow<DailySleepInsight?> = context.qifeiPrefs.data
+    fun sleepInsight(date: String): Flow<DailySleepInsight?> = preferences.data
         .map { it[insightKey(date)] }.distinctUntilChanged().map { raw -> raw?.let { DailySleepInsight.read(JSONObject(it)) } }
 
     suspend fun saveSleepInsight(insight: DailySleepInsight) {
-        context.qifeiPrefs.edit { it[insightKey(insight.dateKey)] = insight.json().toString() }
+        preferences.edit { it[insightKey(insight.dateKey)] = insight.json().toString() }
     }
 
-    val lastSleepAuditDate: Flow<String?> = context.qifeiPrefs.data.map { it[sleepAuditKey] }
+    val lastSleepAuditDate: Flow<String?> = preferences.data.map { it[sleepAuditKey] }
 
     suspend fun setLastSleepAuditDate(date: String) {
-        context.qifeiPrefs.edit { it[sleepAuditKey] = date }
+        preferences.edit { it[sleepAuditKey] = date }
     }
 
     private fun habitSuccessKey(habitId: String) = stringPreferencesKey("${prefix}habit_success_date_$habitId")
@@ -556,14 +563,25 @@ open class LocalPrivacySandbox(private val context: Context, ownerId: String? = 
         return listOfNotNull(SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(date, ParsePosition(0))?.time)
     }
 
+    // DataStore 1.1.7 先递增版本，再替换文件。此时新订阅会把旧值当成新版本，漏掉提交。
+    // 首次收到数据后排到正在进行的写入之后读取。原样返回不会重写文件，后续直接接收变更。
+    private val habitPreferences = flow {
+        var initial = true
+        preferences.data.collect { snapshot ->
+            val current = if (initial) preferences.updateData { it } else snapshot
+            initial = false
+            emit(current)
+        }
+    }
+
     fun observeHabitCheckInHistory(habitId: String): Flow<List<Long>> =
-        context.qifeiPrefs.data.map { history(it, habitId) }.distinctUntilChanged()
+        habitPreferences.map { history(it, habitId) }.distinctUntilChanged()
 
     fun observeHabitCheckInHistory(ids: List<String>): Flow<Map<String, List<Long>>> =
-        context.qifeiPrefs.data.map { prefs -> ids.associateWith { history(prefs, it) } }.distinctUntilChanged()
+        habitPreferences.map { prefs -> ids.associateWith { history(prefs, it) } }.distinctUntilChanged()
 
     internal suspend fun restoreCheckIns(checkIns: Map<String, List<Long>>, mode: BackupRestoreMode) {
-        context.qifeiPrefs.edit { prefs ->
+        preferences.edit { prefs ->
             if (mode == BackupRestoreMode.REPLACE) {
                 prefs.asMap().keys.filter {
                     it.name.startsWith("${prefix}habit_checkins_") || it.name.startsWith("${prefix}habit_success_date_")
@@ -614,29 +632,29 @@ open class LocalPrivacySandbox(private val context: Context, ownerId: String? = 
         }
     }.toString()
 
-    val habitActions = context.qifeiPrefs.data.map { it[undoKey] }.distinctUntilChanged().map { actions(it) }
+    val habitActions = habitPreferences.map { it[undoKey] }.distinctUntilChanged().map { actions(it) }
 
     // 同一账号一次只结算一笔。独立保存待核对的凭据，保留原始历史直到确认冲正。
     internal suspend fun savePendingHabitWrite(action: LastHabitActionUndo, reversing: Boolean) {
-        context.qifeiPrefs.edit { prefs ->
+        preferences.edit { prefs ->
             prefs[pendingKey] = JSONObject().put("reversing", reversing)
                 .put("receipts", encodeActions(listOfNotNull(action, action.nextSameDay))).toString()
         }
     }
 
     internal suspend fun pendingHabitWrite(): Pair<LastHabitActionUndo, Boolean>? {
-        val raw = context.qifeiPrefs.data.first()[pendingKey] ?: return null
+        val raw = habitPreferences.first()[pendingKey] ?: return null
         val pending = JSONObject(raw)
         val records = actions(pending.getString("receipts"))
         return records.first().copy(nextSameDay = records.getOrNull(1)) to pending.getBoolean("reversing")
     }
 
     internal suspend fun discardPendingHabitWrite() {
-        context.qifeiPrefs.edit { it.remove(pendingKey) }
+        preferences.edit { it.remove(pendingKey) }
     }
 
     open suspend fun appendHabitCheckIn(habitId: String, epochMs: Long, action: LastHabitActionUndo? = null) {
-        context.qifeiPrefs.edit { prefs ->
+        preferences.edit { prefs ->
             if (action?.wasSuccess != false) saveHistory(prefs, habitId, history(prefs, habitId) + epochMs)
             if (action != null) {
                 prefs.remove(pendingKey)
@@ -648,7 +666,7 @@ open class LocalPrivacySandbox(private val context: Context, ownerId: String? = 
     }
 
     suspend fun removeLastHabitCheckIn(habitId: String, action: LastHabitActionUndo? = null) {
-        context.qifeiPrefs.edit { prefs ->
+        preferences.edit { prefs ->
             if (action?.wasSuccess != false) saveHistory(prefs, habitId, history(prefs, habitId).dropLast(1))
             if (action != null) {
                 prefs.remove(pendingKey)
@@ -666,20 +684,20 @@ open class LocalPrivacySandbox(private val context: Context, ownerId: String? = 
     }
 
     fun completedHabitIds(ids: List<String>, day: String): Flow<Set<String>> =
-        context.qifeiPrefs.data.map { prefs ->
+        habitPreferences.map { prefs ->
             ids.filterTo(mutableSetOf()) { prefs[habitSuccessKey(it)] == day }
         }
 
     suspend fun getHabitSuccessDate(habitId: String): String? =
-        context.qifeiPrefs.data.first()[habitSuccessKey(habitId)]
+        habitPreferences.first()[habitSuccessKey(habitId)]
 
     suspend fun markHabitSuccessToday(habitId: String, dateKey: String) {
-        context.qifeiPrefs.edit { it[habitSuccessKey(habitId)] = dateKey }
+        preferences.edit { it[habitSuccessKey(habitId)] = dateKey }
     }
 
     suspend fun importGuestCheckIns(habitIds: Map<String, String>) {
         val guest = LocalPrivacySandbox(context)
-        context.qifeiPrefs.edit { prefs ->
+        preferences.edit { prefs ->
             // Dates use yyyy-MM-dd. Several equivalent guest habits can share one cloud ID.
             fun moveDate(source: Preferences.Key<String>, target: Preferences.Key<String>) {
                 val date = prefs[source] ?: return
