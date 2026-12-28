@@ -6,6 +6,8 @@ import com.example.ai.AiProfileConfig
 import com.example.ai.AiProviderStore
 import com.example.ai.AiProviderType
 import com.example.ai.WebAiOpenMode
+import com.example.ai.buildGoogleAccountChooserUrl
+import com.example.ai.resolvedWebLaunchUrl
 import com.example.data.BackupRestoreMode
 import com.example.data.DataBackupSyncManager
 import com.example.data.JournalAndGoalStore
@@ -15,6 +17,7 @@ import java.io.File
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import kotlinx.coroutines.runBlocking
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -35,6 +38,40 @@ class AiProviderStoreTest {
     private val otherSecret = "test-only-gemini-token"
 
     @Test
+    fun googleAccountsReplaceConflictingRoutesWithoutChangingOtherSites() {
+        val site = AiProviderStore.templates.single { it.id == "gemini-web" }
+        for ((index, hint) in listOf("0", " 1 ", "u/2", "/u/3").withIndex()) {
+            assertEquals("https://gemini.google.com/u/$index/app", site.copy(webAccountHint = hint).resolvedWebLaunchUrl())
+        }
+        val chat = site.copy(webUrl = "https://gemini.google.com/u/0/app/a%2Fb?authuser=0&hl=zh#reply")
+        assertEquals("https://gemini.google.com/u/1/app/a%2Fb?hl=zh#reply",
+            chat.copy(webAccountHint = "1").resolvedWebLaunchUrl())
+        assertEquals("https://gemini.google.com/app?authuser=pro%40gmail.com",
+            site.copy(webAccountHint = "pro@gmail.com").resolvedWebLaunchUrl())
+        assertEquals("https://gemini.google.com/app/a%2Fb?hl=zh&authuser=pro%40gmail.com#reply",
+            chat.copy(webAccountHint = "pro@gmail.com").resolvedWebLaunchUrl())
+        assertEquals("https://aistudio.google.com/prompts?authuser=2",
+            site.copy(webUrl = "https://aistudio.google.com/prompts?authuser=1", webAccountHint = "2").resolvedWebLaunchUrl())
+        for (hint in listOf("", "10", "工作号", "bad @gmail.com")) {
+            assertEquals(chat.webUrl, chat.copy(webAccountHint = hint).resolvedWebLaunchUrl())
+        }
+        for (url in listOf(web.webUrl, "https://gemini.google.com.example.org", "invalid")) {
+            assertEquals(url, web.copy(webUrl = url, webAccountHint = "pro@gmail.com").resolvedWebLaunchUrl())
+        }
+        assertEquals(site.webUrl, api.copy(webUrl = site.webUrl, webAccountHint = "1").resolvedWebLaunchUrl())
+    }
+
+    @Test
+    fun accountChooserReturnsToGoogleWithoutForcingThePreviousAccount() {
+        val chooser = buildGoogleAccountChooserUrl("https://gemini.google.com/u/0/app?hl=zh&authuser=0").toHttpUrl()
+        assertEquals("https://accounts.google.com/AccountChooser", chooser.newBuilder().query(null).build().toString())
+        assertEquals("https://gemini.google.com/app?hl=zh", chooser.queryParameter("continue"))
+        for (url in listOf("http://gemini.google.com", "https://user:pass@gemini.google.com", "https://google.com.evil.org")) {
+            assertThrows(IllegalArgumentException::class.java) { buildGoogleAccountChooserUrl(url) }
+        }
+    }
+
+    @Test
     fun legacyEncryptedWebProfileDefaultsToBrowserThenRemembersWorkspace() = runBlocking {
         val legacy = """{"guest_local":{"active":"old","profiles":{"old":{
             "name":"旧网页","type":"WEB_BRIDGE","baseUrl":"","model":"","webUrl":"https://chatgpt.com/"
@@ -45,11 +82,38 @@ class AiProviderStoreTest {
         file.writeBytes(cipher.iv + cipher.doFinal(legacy.encodeToByteArray()))
         store.load()
         assertEquals("old", store.active.value.id)
+        assertEquals("", store.active.value.webAccountHint)
+        assertEquals("", store.active.value.preferredBrowserPackage)
+        assertEquals("", store.active.value.webAccountLabel)
         assertEquals(WebAiOpenMode.CUSTOM_TABS, store.active.value.webOpenMode)
         store.save(store.active.value.copy(webOpenMode = WebAiOpenMode.IN_APP_WORKSPACE))
         val reopened = AiProviderStore(app) { key }
         reopened.load()
         assertEquals(WebAiOpenMode.IN_APP_WORKSPACE, reopened.active.value.webOpenMode)
+    }
+
+    @Test
+    fun sameSiteAccountsKeepSeparateEncryptedBrowserAndAccountSettings() = runBlocking {
+        val site = AiProviderStore.templates.single { it.id == "gemini-web" }
+        store.save(site)
+        val work = site.copy(id = "work", webAccountHint = " pro@gmail.com ",
+            preferredBrowserPackage = " com.microsoft.emmx ", webAccountLabel = " 订阅号 ")
+        store.save(work)
+        store.activate(work.id)
+        store.activate(site.id)
+        store.activate(work.id)
+        val reopened = AiProviderStore(app) { key }
+        reopened.load()
+        assertEquals(site.validated(), reopened.profiles.value.single { it.id == site.id })
+        assertEquals("pro@gmail.com", reopened.active.value.webAccountHint)
+        assertEquals("com.microsoft.emmx", reopened.active.value.preferredBrowserPackage)
+        assertEquals("订阅号", reopened.active.value.webAccountLabel)
+        assertFalse(file.readBytes().decodeToString().contains("pro@gmail.com"))
+        val long = "x".repeat(180)
+        val trimmed = work.copy(webAccountHint = long, preferredBrowserPackage = long, webAccountLabel = long).validated()
+        assertEquals(120, trimmed.webAccountHint.length)
+        assertEquals(160, trimmed.preferredBrowserPackage.length)
+        assertEquals(40, trimmed.webAccountLabel.length)
     }
 
     @Test

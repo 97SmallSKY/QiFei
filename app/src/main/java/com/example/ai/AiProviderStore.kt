@@ -16,6 +16,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONException
 import org.json.JSONObject
@@ -32,7 +34,10 @@ data class AiProfileConfig(
     val baseUrl: String = "",
     val model: String = "",
     val webUrl: String = "",
-    val webOpenMode: WebAiOpenMode = WebAiOpenMode.CUSTOM_TABS
+    val webOpenMode: WebAiOpenMode = WebAiOpenMode.CUSTOM_TABS,
+    val webAccountHint: String = "",
+    val preferredBrowserPackage: String = "",
+    val webAccountLabel: String = ""
 ) {
     fun validated(): AiProfileConfig {
         require(id.isNotBlank() && name.isNotBlank()) { "请填写引擎名称。" }
@@ -43,11 +48,69 @@ data class AiProfileConfig(
         require(url != null && url.isHttps && url.username.isEmpty() && url.password.isEmpty()) {
             "请填写不含账号密码的 HTTPS 地址。"
         }
-        if (web) return copy(name = name.trim(), baseUrl = "", model = "", webUrl = url.toString())
+        if (web) return copy(
+            name = name.trim(), baseUrl = "", model = "", webUrl = url.toString(),
+            webAccountHint = webAccountHint.trim().take(120),
+            preferredBrowserPackage = preferredBrowserPackage.trim().take(160),
+            webAccountLabel = webAccountLabel.trim().take(40)
+        )
         require(url.query == null && url.fragment == null) { "API 地址不能包含参数或片段，请将密钥单独填写。" }
         require(model.isNotBlank()) { "请填写模型名称。" }
         return copy(name = name.trim(), baseUrl = url.toString().trimEnd('/'), model = model.trim(), webUrl = "")
     }
+}
+
+private val googleSlot = Regex("(?:/?u/)?([0-9])")
+private val googleAccountPath = Regex("^/u/[0-9]+(?=/|$)")
+
+internal val AiProfileConfig.accountSlot: String?
+    get() = googleSlot.matchEntire(webAccountHint.trim())?.groupValues?.get(1)
+
+internal val AiProfileConfig.accountTag: String
+    get() = webAccountLabel.ifBlank {
+        if (isGoogleAiUrl(webUrl)) accountSlot?.let { "账号 $it (u/$it)" } ?: webAccountHint else webAccountHint
+    }
+
+internal val AiProfileConfig.displayName: String
+    get() = listOf(name, accountTag).filter { it.isNotBlank() }.joinToString(" · ")
+
+private val HttpUrl.isGoogleSite: Boolean
+    get() = isHttps && username.isEmpty() && password.isEmpty() && host.endsWith(".google.com")
+
+fun isGoogleAiUrl(url: String): Boolean = url.toHttpUrlOrNull()?.isGoogleSite == true
+
+// 先清掉旧账号，保留会话路径、语言参数和片段，避免路径和 authuser 指向不同账号。
+private fun HttpUrl.googleTarget(slot: String? = null): HttpUrl.Builder {
+    val path = encodedPath.replaceFirst(googleAccountPath, "").ifEmpty { "/" }
+    val target = newBuilder().removeAllQueryParameters("authuser")
+    if (host != "gemini.google.com") {
+        if (slot != null) target.setQueryParameter("authuser", slot)
+        return target.encodedPath(path)
+    }
+    val appPath = when {
+        path == "/" -> "/app"
+        slot == null || path != encodedPath || pathSegments.first() == "app" -> path
+        else -> "/app"
+    }
+    return target.encodedPath(if (slot == null) appPath else "/u/$slot$appPath")
+}
+
+fun AiProfileConfig.resolvedWebLaunchUrl(): String {
+    if (type != AiProviderType.WEB_BRIDGE || webAccountHint.isBlank()) return webUrl
+    val url = webUrl.toHttpUrlOrNull()?.takeIf { it.isGoogleSite } ?: return webUrl
+    val hint = webAccountHint.trim()
+    val slot = accountSlot
+    if (slot == null && ('@' !in hint || hint.any { it.isWhitespace() })) return webUrl
+    val target = url.googleTarget(slot)
+    if (slot == null) target.setQueryParameter("authuser", hint)
+    return target.build().toString()
+}
+
+fun buildGoogleAccountChooserUrl(targetUrl: String): String {
+    val url = targetUrl.toHttpUrlOrNull()
+    require(url != null && url.isGoogleSite) { "请选择不含账号密码的 Google HTTPS 地址。" }
+    return "https://accounts.google.com/AccountChooser".toHttpUrl().newBuilder()
+        .setQueryParameter("continue", url.googleTarget().build().toString()).build().toString()
 }
 
 class AiProviderStore internal constructor(
@@ -119,11 +182,16 @@ class AiProviderStore internal constructor(
                         check(temp.renameTo(file)) { "AI 配置保存失败，已保留原文件。" }
                     }
                     if (write || !loaded) {
-                        val visible = listOf(builtin) + entries.keys().asSequence().map { id ->
+                        // 同站点有多个账号时，设置页的站点按钮优先使用最近激活的网页账号。
+                        val ids = entries.keys().asSequence().sortedByDescending { entries.getJSONObject(it).optLong("lastWebUse") }
+                        val visible = listOf(builtin) + ids.map { id ->
                             val item = entries.getJSONObject(id)
                             AiProfileConfig(id, item.getString("name"), AiProviderType.valueOf(item.getString("type")),
                                 item.getString("baseUrl"), item.getString("model"), item.getString("webUrl"),
-                                WebAiOpenMode.valueOf(item.optString("webOpenMode", WebAiOpenMode.CUSTOM_TABS.name)))
+                                WebAiOpenMode.valueOf(item.optString("webOpenMode", WebAiOpenMode.CUSTOM_TABS.name)),
+                                webAccountHint = item.optString("webAccountHint", ""),
+                                preferredBrowserPackage = item.optString("preferredBrowserPackage", ""),
+                                webAccountLabel = item.optString("webAccountLabel", ""))
                         }
                         list.value = visible
                         selected.value = visible.firstOrNull { it.id == account.optString("active") } ?: builtin
@@ -180,7 +248,12 @@ class AiProviderStore internal constructor(
             val item = JSONObject().put("name", config.name).put("type", config.type.name)
                 .put("baseUrl", config.baseUrl).put("model", config.model).put("webUrl", config.webUrl)
                 .put("webOpenMode", config.webOpenMode.name)
-            if (config.type != AiProviderType.WEB_BRIDGE) {
+                .put("webAccountHint", config.webAccountHint)
+                .put("preferredBrowserPackage", config.preferredBrowserPackage)
+                .put("webAccountLabel", config.webAccountLabel)
+            if (config.type == AiProviderType.WEB_BRIDGE) {
+                item.put("lastWebUse", entries.optJSONObject(config.id)?.optLong("lastWebUse") ?: 0L)
+            } else {
                 item.put("apiKey", config.checkedKey(apiKey, entries.optJSONObject(config.id)))
             }
             entries.put(config.id, item)
@@ -190,6 +263,10 @@ class AiProviderStore internal constructor(
     suspend fun activate(id: String) {
         access<Unit>(write = true) { account, entries ->
             require(id == builtin.id || entries.has(id)) { "请先保存引擎配置。" }
+            val profile = entries.optJSONObject(id)
+            if (profile?.getString("type") == AiProviderType.WEB_BRIDGE.name) {
+                profile.put("lastWebUse", System.currentTimeMillis())
+            }
             account.put("active", id)
         }
     }

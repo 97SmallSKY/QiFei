@@ -653,11 +653,13 @@ private fun QiFeiAuthenticatedShell(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Box(Modifier.weight(1f)) { ThinkingSegments(materials) { materials = it } }
-                                    TextButton({ showAiSettings = true }, enabled = !feedback.aiBusy,
-                                        modifier = Modifier.widthIn(max = 136.dp).testTag("thinking_ai_switch")) {
-                                        Text(activeAi.name, style = MaterialTheme.typography.labelSmall,
-                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
+                                    com.example.ai.ThinkingAiSwitch(
+                                        profiles = vm.aiStore.profiles.collectAsStateWithLifecycle().value,
+                                        active = activeAi, enabled = !feedback.aiBusy,
+                                        activate = { vm.aiStore.activate(it) },
+                                        onSettings = { showAiSettings = true },
+                                        onError = { snackbarHostState.showSnackbar(it) }
+                                    )
                                 }
                                 val page = if (selectedTab == 1 && materials) 4 else selectedTab
                                 tabState.SaveableStateProvider(page) {

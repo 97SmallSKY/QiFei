@@ -2,6 +2,7 @@ package com.example.ai
 
 import android.content.ClipboardManager
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -30,9 +31,59 @@ import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 @Composable
+internal fun ThinkingAiSwitch(
+    profiles: List<AiProfileConfig>,
+    active: AiProfileConfig,
+    enabled: Boolean,
+    activate: suspend (String) -> Unit,
+    onSettings: () -> Unit,
+    onError: suspend (String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        TextButton({
+            if (profiles.size > 1) expanded = true else onSettings()
+        }, enabled = enabled, modifier = Modifier.widthIn(max = 136.dp).testTag("thinking_ai_switch")) {
+            Text(active.displayName, style = MaterialTheme.typography.labelSmall,
+                maxLines = if (active.accountTag.isBlank()) 1 else 2, overflow = TextOverflow.Ellipsis)
+        }
+        DropdownMenu(expanded, { expanded = false }) {
+            profiles.forEach { profile ->
+                DropdownMenuItem(
+                    text = { Text(profile.displayName) },
+                    trailingIcon = {
+                        if (profile.id == active.id) Icon(Icons.Filled.Check, "使用中")
+                    },
+                    onClick = {
+                        expanded = false
+                        scope.launch {
+                            try {
+                                activate(profile.id)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: IllegalStateException) {
+                                onError(e.message.orEmpty())
+                            }
+                        }
+                    }
+                )
+            }
+            HorizontalDivider()
+            DropdownMenuItem(text = { Text("管理 AI 与账号设置…") }, onClick = {
+                expanded = false
+                onSettings()
+            })
+        }
+    }
+}
+
+@Composable
 internal fun AiSettingsPanel(store: AiProviderStore, service: SocraticAiService, onDismiss: () -> Unit) {
     val profiles by store.profiles.collectAsStateWithLifecycle()
     val active by store.active.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val browsers = remember(context) { WebAiSessionInspector(context).installedBrowsers() }
     val scope = rememberCoroutineScope()
     var draft by remember { mutableStateOf<AiProfileConfig?>(null) }
     var deleting by remember { mutableStateOf<AiProfileConfig?>(null) }
@@ -61,6 +112,12 @@ internal fun AiSettingsPanel(store: AiProviderStore, service: SocraticAiService,
         }
     }
 
+    fun saveForm(config: AiProfileConfig) = perform {
+        store.save(config, secret)
+        draft = null
+        if (config.id == active.id) "已更新当前引擎" else "已保存，点击引擎名称切换使用"
+    }
+
     val close: () -> Unit = {
         if (!busy) {
             if (form == null) onDismiss() else {
@@ -77,18 +134,23 @@ internal fun AiSettingsPanel(store: AiProviderStore, service: SocraticAiService,
             Column(Modifier.verticalScroll(key(form?.id) { rememberScrollState() }).testTag("ai_settings"),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.primaryContainer) {
-                    Text("使用中 · ${active.name}", Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    Text("使用中 · ${active.displayName}", Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                         style = MaterialTheme.typography.labelMedium)
                 }
                 if (form == null) {
                     @Composable
                     fun ProfileRow(profile: AiProfileConfig) {
                         Row(Modifier.fillMaxWidth().clickable(enabled = !busy) {
-                            perform { store.activate(profile.id); "已切换到${profile.name}" }
+                            perform { store.activate(profile.id); "已切换到${profile.displayName}" }
                         }.testTag("ai_select_${profile.id}"), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text(profile.name, style = MaterialTheme.typography.titleSmall)
-                                val detail = profile.model.ifEmpty { profile.webUrl }
+                                val detail = if (profile.type == AiProviderType.WEB_BRIDGE) {
+                                    val browser = browsers.find { it.packageName == profile.preferredBrowserPackage }
+                                    val binding = browser?.name ?: if (profile.preferredBrowserPackage.isBlank())
+                                        "自动检测" else "浏览器已卸载，自动检测"
+                                    "${profile.accountTag.ifBlank { profile.webUrl }} · $binding"
+                                } else profile.model
                                 if (detail.isNotEmpty()) Text(detail, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                     style = MaterialTheme.typography.bodySmall)
                             }
@@ -112,8 +174,9 @@ internal fun AiSettingsPanel(store: AiProviderStore, service: SocraticAiService,
                     sites.chunked(2).forEach { pair ->
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             pair.forEach { site ->
-                                val url = site.webUrl.toHttpUrlOrNull()
-                                val saved = webProfiles.firstOrNull { it.webUrl.toHttpUrlOrNull() == url }
+                                val host = site.webUrl.toHttpUrlOrNull()?.host
+                                val saved = active.takeIf { it.webUrl.toHttpUrlOrNull()?.host == host }
+                                    ?: webProfiles.firstOrNull { it.webUrl.toHttpUrlOrNull()?.host == host }
                                 FilterChip(selected = saved == active, enabled = !busy, modifier = Modifier.weight(1f),
                                     label = { Text(site.name.removeSuffix(" 网页版")) },
                                     onClick = {
@@ -121,18 +184,23 @@ internal fun AiSettingsPanel(store: AiProviderStore, service: SocraticAiService,
                                             val choice = saved ?: site.copy(id = UUID.randomUUID().toString())
                                             if (saved == null) store.save(choice)
                                             store.activate(choice.id)
-                                            "已启用 ${choice.name}"
+                                            "已启用 ${choice.displayName}"
                                         }
                                     })
                             }
                         }
                     }
                     if (active.type == AiProviderType.WEB_BRIDGE) {
+                        TextButton({
+                            draft = active.copy(id = UUID.randomUUID().toString(), webAccountHint = "",
+                                webAccountLabel = "", preferredBrowserPackage = "")
+                            message = ""
+                        }, enabled = !busy) { Text("+ 添加同站点新账号") }
                         key(active.id) {
-                            WebAiChecks(active, service, busy, ::perform) { mode ->
+                            WebAiChecks(active, service, browsers, busy, ::perform) { updated ->
                                 perform {
-                                    store.save(active.copy(webOpenMode = mode))
-                                    "已保存打开方式"
+                                    store.save(updated)
+                                    "已保存网页账号设置"
                                 }
                             }
                         }
@@ -185,13 +253,10 @@ internal fun AiSettingsPanel(store: AiProviderStore, service: SocraticAiService,
                     OutlinedTextField(form.name, { draft = form.copy(name = it); message = "" },
                         Modifier.fillMaxWidth(), enabled = !busy, singleLine = true, label = { Text("引擎名称") })
                     if (web) {
-                        WebAiChecks(form, service, busy, ::perform, onAddress = {
-                            draft = form.copy(webUrl = it)
+                        WebAiChecks(form, service, browsers, busy, ::perform, onDraft = {
+                            draft = it
                             message = ""
-                        }) { mode ->
-                            draft = form.copy(webOpenMode = mode)
-                            message = ""
-                        }
+                        }, save = ::saveForm)
                     } else {
                         OutlinedTextField(form.baseUrl, {
                             secret = ""
@@ -226,13 +291,7 @@ internal fun AiSettingsPanel(store: AiProviderStore, service: SocraticAiService,
                 }
                 Row {
                     TextButton(close, enabled = !busy) { Text(if (form == null) "完成" else "取消") }
-                    if (form != null) Button({
-                        perform {
-                            store.save(form, secret)
-                            draft = null
-                            if (form.id == active.id) "已更新当前引擎" else "已保存，点击引擎名称切换使用"
-                        }
-                    }, enabled = !busy) { Text("保存") }
+                    if (form != null) Button({ saveForm(form) }, enabled = !busy) { Text("保存") }
                 }
             }
         }
@@ -257,21 +316,31 @@ private const val TEST_PROMPT = """请只回复 JSON：{"passed":true,"feedback"
 private fun WebAiChecks(
     profile: AiProfileConfig,
     service: SocraticAiService,
+    browsers: List<WebBrowser>,
     busy: Boolean,
     perform: (suspend () -> String) -> Unit,
-    onAddress: ((String) -> Unit)? = null,
-    onMode: (WebAiOpenMode) -> Unit
+    onDraft: ((AiProfileConfig) -> Unit)? = null,
+    save: (AiProfileConfig) -> Unit
 ) {
     val context = LocalContext.current
     val inspector = remember(context) { WebAiSessionInspector(context) }
     val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
-    var session by remember(profile.webUrl) {
-        mutableStateOf(profile.webUrl.toHttpUrlOrNull()?.takeIf { it.isHttps }?.let { inspector.inspect(it.toString()) })
+    val google = isGoogleAiUrl(profile.webUrl)
+    val change = onDraft ?: save
+    // 输入中的数字可能是邮箱首字符，只有已保存或点选的槽位才隐藏在邮箱框外。
+    var typedHint by remember(profile.webUrl, if (onDraft == null) profile.webAccountHint else null) {
+        mutableStateOf<String?>(null)
+    }
+    var label by remember(profile.webAccountLabel) { mutableStateOf(profile.webAccountLabel) }
+    var session by remember(profile.webUrl, profile.preferredBrowserPackage) {
+        mutableStateOf(profile.webUrl.toHttpUrlOrNull()?.takeIf { it.isHttps }?.let {
+            inspector.inspect(it.toString(), profile.preferredBrowserPackage)
+        })
     }
     var confirmingClear by remember { mutableStateOf(false) }
     var workspace by remember { mutableStateOf<AiProfileConfig?>(null) }
-    var testing by remember(profile.webUrl, profile.webOpenMode) { mutableStateOf(false) }
-    var passed by remember(profile.webUrl, profile.webOpenMode) { mutableStateOf(false) }
+    var testing by remember(profile) { mutableStateOf(false) }
+    var passed by remember(profile) { mutableStateOf(false) }
     val inside = profile.webOpenMode == WebAiOpenMode.IN_APP_WORKSPACE
 
     fun open(testReply: Boolean) = perform {
@@ -283,7 +352,7 @@ private fun WebAiChecks(
             workspace = site
             ""
         } else {
-            val result = WebAiLauncher(context).open(site.webUrl)
+            val result = WebAiLauncher(context).open(site.resolvedWebLaunchUrl(), site.preferredBrowserPackage)
             if (testReply) "测试题已复制。$result" else result
         }
     }
@@ -298,18 +367,65 @@ private fun WebAiChecks(
         passed = true
     }
 
-    if (onAddress != null) {
-        OutlinedTextField(profile.webUrl, onAddress, Modifier.fillMaxWidth().testTag("ai_address"),
+    if (onDraft != null) {
+        OutlinedTextField(profile.webUrl, { onDraft(profile.copy(webUrl = it)) }, Modifier.fillMaxWidth().testTag("ai_address"),
             enabled = !busy, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
             trailingIcon = { TextButton({ open(false) }, enabled = !busy) { Text("打开测试") } },
             label = { Text("网页地址") })
+    }
+    Text("账号与浏览器记忆", style = MaterialTheme.typography.titleSmall)
+    Text("指定浏览器（记住选择）", style = MaterialTheme.typography.bodySmall)
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(profile.preferredBrowserPackage.isBlank(), { change(profile.copy(preferredBrowserPackage = "")) },
+            { Text("自动检测") }, enabled = !busy)
+        browsers.forEach { browser ->
+            FilterChip(profile.preferredBrowserPackage == browser.packageName,
+                { change(profile.copy(preferredBrowserPackage = browser.packageName)) },
+                { Text(browser.name) }, enabled = !busy)
+        }
+    }
+    if (google) {
+        Text("浏览器登了多个 Google 账号时，默认常进 0 号免费账号。可点选账号 1、2 或填订阅邮箱，启悱会永久记住。",
+            style = MaterialTheme.typography.bodySmall)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (slot in listOf("", "0", "1", "2", "3")) {
+                FilterChip(if (slot.isEmpty()) profile.webAccountHint.isBlank() else profile.accountSlot == slot,
+                    onClick = {
+                        typedHint = null
+                        change(profile.copy(webAccountHint = slot))
+                    }, enabled = !busy, label = { Text(if (slot.isEmpty()) "默认" else "账号 $slot (u/$slot)") })
+            }
+        }
+    } else {
+        Text("账号备注仅用于区分配置。请在所选浏览器里登录对应账号。", style = MaterialTheme.typography.bodySmall)
+    }
+    val savedText = if (google && profile.accountSlot != null) "" else profile.webAccountHint
+    OutlinedTextField(typedHint ?: savedText, {
+        typedHint = it
+        onDraft?.invoke(profile.copy(webAccountHint = it))
+    }, Modifier.fillMaxWidth(), enabled = !busy, singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = if (google) KeyboardType.Email else KeyboardType.Text),
+        label = { Text(if (google) "或指定 Google 订阅邮箱" else "账号备注（如 Plus 主号 / 工作号）") })
+    OutlinedTextField(label, {
+        label = it
+        onDraft?.invoke(profile.copy(webAccountLabel = it))
+    }, Modifier.fillMaxWidth(), enabled = !busy, singleLine = true, label = { Text("账号别名（可选）") })
+    Button({ save(profile.copy(webAccountHint = typedHint ?: profile.webAccountHint, webAccountLabel = label)) }, enabled = !busy) {
+        Text("保存账号设置")
+    }
+    if (google) {
+        OutlinedButton({ perform {
+            WebAiLauncher(context).open(buildGoogleAccountChooserUrl(profile.webUrl), profile.preferredBrowserPackage)
+        } }, enabled = !busy) { Text("打开账号选择页（核对订阅号）") }
     }
     Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
         Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("测试与登录态验证", style = MaterialTheme.typography.titleSmall)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(!inside, { onMode(WebAiOpenMode.CUSTOM_TABS) }, { Text("浏览器（推荐）") }, enabled = !busy)
-                FilterChip(inside, { onMode(WebAiOpenMode.IN_APP_WORKSPACE) }, { Text("内置工作台") }, enabled = !busy)
+                FilterChip(!inside, { change(profile.copy(webOpenMode = WebAiOpenMode.CUSTOM_TABS)) },
+                    { Text("浏览器（推荐）") }, enabled = !busy)
+                FilterChip(inside, { change(profile.copy(webOpenMode = WebAiOpenMode.IN_APP_WORKSPACE)) },
+                    { Text("内置工作台") }, enabled = !busy)
             }
             session?.let { status ->
                 Text(status.customTabsBrowserName?.let { "✅ 已检测到 $it · 可复用浏览器登录态，请在网页核对账号。" }
@@ -334,7 +450,7 @@ private fun WebAiChecks(
     }
     workspace?.let { site ->
         WebAiWorkspaceDialog(site, if (testing) TEST_PROMPT else null, { verify(it) }) {
-            session = inspector.inspect(site.webUrl)
+            session = inspector.inspect(site.webUrl, site.preferredBrowserPackage)
             workspace = null
         }
     }

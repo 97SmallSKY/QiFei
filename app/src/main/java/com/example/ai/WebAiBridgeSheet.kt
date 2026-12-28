@@ -48,7 +48,10 @@ internal fun WebAiBridgeSheet(request: WebAiRequest) {
     var mode by rememberSaveable(request) { mutableStateOf(request.profile.webOpenMode) }
     var workspace by remember(request) { mutableStateOf(false) }
     val inside = mode == WebAiOpenMode.IN_APP_WORKSPACE
-    val browser = remember(context) { WebAiSessionInspector(context).browser()?.name ?: "系统浏览器" }
+    val profile = request.profile
+    val browser = remember(context, profile.preferredBrowserPackage) {
+        WebAiSessionInspector(context).browser(profile.preferredBrowserPackage)?.name ?: "系统浏览器"
+    }
     if (workspace) {
         WebAiWorkspaceDialog(request.profile, request.prompt, request.submit) { workspace = false }
     }
@@ -57,8 +60,9 @@ internal fun WebAiBridgeSheet(request: WebAiRequest) {
         title = { Text("网页 AI 协同 · ${request.task.title}") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(request.profile.name, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
-                Text(if (inside) "应用内工作台 · 免切应用" else "$browser · 复用浏览器登录态")
+                Text("${profile.displayName} · $browser", style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.primary)
+                Text(if (inside) "应用内工作台 · 与浏览器分开登录" else "复用浏览器登录态，请在网页核对账号。")
                 TextButton({
                     mode = if (inside) WebAiOpenMode.CUSTOM_TABS else WebAiOpenMode.IN_APP_WORKSPACE
                     message = ""
@@ -73,8 +77,14 @@ internal fun WebAiBridgeSheet(request: WebAiRequest) {
                     copied = true
                     manual = ""
                     if (inside) workspace = true
-                    else message = WebAiLauncher(context).open(request.profile.webUrl)
+                    else message = WebAiLauncher(context).open(profile.resolvedWebLaunchUrl(), profile.preferredBrowserPackage)
                 }, modifier = Modifier.fillMaxWidth()) { Text("复制提示词并打开网页 AI") }
+                if (isGoogleAiUrl(profile.webUrl)) {
+                    TextButton({
+                        message = WebAiLauncher(context).open(buildGoogleAccountChooserUrl(profile.webUrl),
+                            profile.preferredBrowserPackage)
+                    }) { Text("换个 Google 账号打开") }
+                }
                 OutlinedTextField(manual, { manual = it; message = "" }, minLines = 2, maxLines = 6,
                     modifier = Modifier.fillMaxWidth().testTag("web_ai_reply"), label = { Text("也可以在这里手动粘贴") })
             }

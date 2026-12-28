@@ -11,6 +11,7 @@ import android.webkit.*
 import androidx.browser.customtabs.CustomTabColorSchemeParams
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.browser.customtabs.CustomTabsService
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -25,15 +26,37 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import kotlinx.coroutines.launch
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
-internal data class WebBrowser(val packageName: String, val name: String)
+internal data class WebBrowser(val packageName: String, val name: String, val supportsCustomTabs: Boolean = true)
 
 internal class WebAiSessionInspector(private val context: Context) {
-    fun browser(): WebBrowser? {
+    fun installedBrowsers(): List<WebBrowser> {
+        val manager = context.packageManager
+        val view = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"))
+        val handlers = manager.queryIntentActivities(view, PackageManager.MATCH_ALL).ifEmpty {
+            manager.queryIntentActivities(view, PackageManager.MATCH_DEFAULT_ONLY)
+        }
+        val service = Intent(CustomTabsService.ACTION_CUSTOM_TABS_CONNECTION)
+        val tabs = manager.queryIntentServices(service, 0).map { it.serviceInfo.packageName }.toSet()
+        return handlers.map { it.activityInfo }
+            .filter { it.packageName != context.packageName && it.packageName != "android" &&
+                it.packageName != "com.android.intentresolver" && !it.name.endsWith("ResolverActivity") }
+            .distinctBy { it.packageName }
+            .map { WebBrowser(it.packageName, it.loadLabel(manager).toString(), it.packageName in tabs) }
+            .sortedWith(compareByDescending<WebBrowser> { it.supportsCustomTabs }
+                .thenByDescending { it.packageName == "com.android.chrome" || it.packageName == "com.microsoft.emmx" }
+                .thenBy { it.name })
+    }
+
+    fun browser(preferredPackage: String = ""): WebBrowser? {
+        if (preferredPackage.isNotBlank()) {
+            installedBrowsers().firstOrNull { it.packageName == preferredPackage }?.let { return it }
+        }
         val manager = context.packageManager
         val preferred = CustomTabsClient.getPackageName(context, null)
         val pkg = preferred ?: run {
-            val service = Intent("android.support.customtabs.action.CustomTabsService")
+            val service = Intent(CustomTabsService.ACTION_CUSTOM_TABS_CONNECTION)
             val packages = manager.queryIntentServices(service, 0).map { it.serviceInfo.packageName }
             CustomTabsClient.getPackageName(context, packages) ?: return null
         }
@@ -45,8 +68,8 @@ internal class WebAiSessionInspector(private val context: Context) {
         return WebBrowser(pkg, name)
     }
 
-    fun inspect(webUrl: String) = WebAiSessionStatus(
-        browser()?.name,
+    fun inspect(webUrl: String, preferredPackage: String = "") = WebAiSessionStatus(
+        browser(preferredPackage)?.name,
         !CookieManager.getInstance().getCookie(webUrl).isNullOrBlank()
     )
 
@@ -63,26 +86,38 @@ internal data class WebAiSessionStatus(val customTabsBrowserName: String?, val i
 
 internal class WebAiLauncher(
     private val context: Context,
-    private val browser: () -> WebBrowser? = WebAiSessionInspector(context)::browser,
+    private val browser: (String) -> WebBrowser? = WebAiSessionInspector(context)::browser,
     private val start: (Intent) -> Unit = context::startActivity
 ) {
-    fun open(webUrl: String): String {
+    fun open(webUrl: String, preferredBrowserPackage: String = ""): String {
+        val url = webUrl.toHttpUrlOrNull()
+        require(url != null && url.isHttps && url.username.isEmpty() && url.password.isEmpty()) {
+            "请填写不含账号密码的 HTTPS 地址。"
+        }
         val uri = Uri.parse(webUrl)
         val flags = if (context is Activity) 0 else Intent.FLAG_ACTIVITY_NEW_TASK
+        val target = browser(preferredBrowserPackage)
+        val selected = target?.packageName == preferredBrowserPackage
         val fallback = try {
-            val target = browser()
             if (target != null) {
+                if (!target.supportsCustomTabs) {
+                    start(Intent(Intent.ACTION_VIEW, uri).setPackage(target.packageName).addFlags(flags))
+                    return "已通过 ${target.name} 打开，请在网页核对账号。"
+                }
                 val colors = CustomTabColorSchemeParams.Builder()
                     .setToolbarColor(0xFFF8F4EA.toInt()).build()
                 val tab = CustomTabsIntent.Builder().setDefaultColorSchemeParams(colors)
                     .setShareState(CustomTabsIntent.SHARE_STATE_ON).build()
                 start(tab.intent.setPackage(target.packageName).setData(uri).addFlags(flags))
+                if (selected) return "已通过 ${target.name} 打开，已沿用所选浏览器登录态。"
                 return "已通过 ${target.name} 打开，可复用浏览器登录态。"
             }
             "未检测到内嵌标签页，"
         } catch (_: ActivityNotFoundException) {
+            if (selected) return "无法打开所选浏览器，请重新选择浏览器。"
             "内嵌标签页不可用，"
         } catch (_: SecurityException) {
+            if (selected) return "系统阻止了打开所选浏览器，请检查浏览器设置。"
             "系统阻止了内嵌标签页，"
         }
         val view = Intent(Intent.ACTION_VIEW, uri).addFlags(flags)
@@ -123,14 +158,15 @@ internal fun WebAiWorkspaceDialog(
     val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
     val cookies = remember { CookieManager.getInstance() }
     val inspector = remember(context) { WebAiSessionInspector(context) }
-    var session by remember { mutableStateOf(inspector.inspect(profile.webUrl)) }
+    var session by remember { mutableStateOf(inspector.inspect(profile.webUrl, profile.preferredBrowserPackage)) }
+    var workspace by remember { mutableStateOf<WebView?>(null) }
     var host by remember { mutableStateOf(Uri.parse(profile.webUrl).host.orEmpty()) }
     var progress by remember { mutableIntStateOf(0) }
     var message by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     fun refresh() {
         cookies.flush()
-        session = inspector.inspect(profile.webUrl)
+        session = inspector.inspect(profile.webUrl, profile.preferredBrowserPackage)
     }
     Dialog(onDismissRequest = onClose, properties = DialogProperties(
         usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn
@@ -160,8 +196,13 @@ internal fun WebAiWorkspaceDialog(
                     } else {
                         TextButton({ refresh(); message = "已刷新工作台状态，请核对网页账号。" }) { Text("已完成登录，记住状态") }
                     }
+                    if (isGoogleAiUrl(profile.webUrl)) {
+                        TextButton({
+                            workspace?.loadUrl(buildGoogleAccountChooserUrl(profile.webUrl))
+                        }) { Text("切换 Google 账号") }
+                    }
                     TextButton({
-                        message = WebAiLauncher(context).open(profile.webUrl)
+                        message = WebAiLauncher(context).open(profile.resolvedWebLaunchUrl(), profile.preferredBrowserPackage)
                     }) { Text("浏览器打开") }
                 }
                 if (message.isNotEmpty()) Text(message, Modifier.padding(horizontal = 12.dp),
@@ -186,14 +227,14 @@ internal fun WebAiWorkspaceDialog(
                             }
                             webViewClient = object : WebViewClient() {
                                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                                    if (request.url.scheme == "https") return false
+                                    if (request.url.scheme == "https" && request.url.userInfo == null) return false
                                     message = "已拦截非 HTTPS 跳转。请在浏览器中完成验证。"
                                     return true
                                 }
 
                                 // 表单 POST 不经过导航回调，直接拦截非 HTTPS 请求。
                                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                                    if (request.url.scheme == "https") return null
+                                    if (request.url.scheme == "https" && request.url.userInfo == null) return null
                                     if (request.isForMainFrame) view.post { message = "已拦截非 HTTPS 请求。" }
                                     return WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", emptyMap(), null)
                                 }
@@ -210,10 +251,12 @@ internal fun WebAiWorkspaceDialog(
                                     if (request.isForMainFrame) message = "网页加载失败，请检查网络或点「浏览器打开」。"
                                 }
                             }
-                            loadUrl(profile.webUrl)
+                            workspace = this
+                            loadUrl(profile.resolvedWebLaunchUrl())
                         }
                     },
                     onRelease = { view ->
+                        workspace = null
                         view.stopLoading()
                         cookies.flush()
                         view.destroy()

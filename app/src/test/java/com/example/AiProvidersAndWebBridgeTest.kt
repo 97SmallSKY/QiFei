@@ -12,6 +12,7 @@ import android.webkit.WebView
 import androidx.core.view.allViews
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import com.example.ai.*
 import com.example.data.*
@@ -59,6 +60,145 @@ class AiProvidersAndWebBridgeTest {
             .body(json.toResponseBody()).build()
     }.build())
     private val service = SocraticAiService(store, client)
+
+    @Test
+    fun thinkingSwitchOpensSettingsForBuiltinAndRemembersMenuChoice() = runComposeUiTest {
+        var opened = false
+        setContent {
+            QiFeiTheme {
+                ThinkingAiSwitch(store.profiles.collectAsStateWithLifecycle().value,
+                    store.active.collectAsStateWithLifecycle().value, enabled = true,
+                    activate = store::activate, onSettings = { opened = true }, onError = { fail(it) })
+            }
+        }
+        onNodeWithTag("thinking_ai_switch").performClick()
+        assertTrue(opened)
+        opened = false
+        val work = web.copy(webAccountLabel = "工作号")
+        runBlocking { store.save(work) }
+        onNodeWithTag("thinking_ai_switch").performClick()
+        onNodeWithText("${work.name} · 工作号").performClick()
+        waitUntil(timeoutMillis = 5000) { store.active.value.id == work.id }
+        val restarted = AiProviderStore(app) { aes }
+        runBlocking { restarted.load() }
+        assertEquals(work.id, restarted.active.value.id)
+        onNodeWithTag("thinking_ai_switch").assertTextContains("工作号", substring = true).performClick()
+        onNodeWithText("管理 AI 与账号设置…").performClick()
+        assertTrue(opened)
+    }
+
+    @Test
+    fun geminiOffersAccountSlotsAndBrowserSelection() = runComposeUiTest {
+        app.installTestBrowser("com.microsoft.emmx", "Edge")
+        setContent { QiFeiTheme { AiSettingsPanel(store, service) {} } }
+        onNodeWithText("Gemini").performScrollTo().performClick()
+        waitUntil(timeoutMillis = 5000) { store.active.value.name == "Gemini 网页版" }
+        onNodeWithText("账号与浏览器记忆").assertExists()
+        onNodeWithText("账号 1 (u/1)").performScrollTo()
+        onNodeWithText("自动检测").assertIsSelected()
+        onNodeWithText("Edge").performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
+        waitUntil(timeoutMillis = 5000) { store.active.value.preferredBrowserPackage == "com.microsoft.emmx" }
+        onNodeWithText("账号 1 (u/1)").performScrollTo().performClick()
+        waitUntil(timeoutMillis = 5000) { store.active.value.webAccountHint == "1" }
+        val restarted = AiProviderStore(app) { aes }
+        runBlocking { restarted.load() }
+        assertEquals("1", restarted.active.value.webAccountHint)
+        assertEquals("com.microsoft.emmx", restarted.active.value.preferredBrowserPackage)
+        onNodeWithText("打开并验证登录态").performScrollTo().performClick()
+        val intent = shadowOf(app).nextStartedActivity
+        assertEquals("https://gemini.google.com/u/1/app", intent.dataString)
+        assertEquals("com.microsoft.emmx", intent.`package`)
+        onNodeWithText("或指定 Google 订阅邮箱").performScrollTo().performTextInput("pro@gmail.com")
+        onNodeWithText("保存账号设置").performScrollTo().performClick()
+        waitUntil(timeoutMillis = 5000) { store.active.value.webAccountHint == "pro@gmail.com" }
+        onNodeWithText("测试复制与回复解析").performScrollTo().performClick()
+        assertEquals("https://gemini.google.com/app?authuser=pro%40gmail.com", shadowOf(app).nextStartedActivity.dataString)
+        onNodeWithText("打开账号选择页（核对订阅号）").performScrollTo().performClick()
+        val chooser = shadowOf(app).nextStartedActivity
+        assertEquals("com.microsoft.emmx", chooser.`package`)
+        assertEquals("https://gemini.google.com/app", chooser.data!!.getQueryParameter("continue"))
+    }
+
+    @Test
+    fun editingEmailKeepsLeadingDigitWhileTypingAndTestingDraft() = runComposeUiTest {
+        val first = AiProviderStore.templates.single { it.id == "gemini-web" }
+        runBlocking { store.save(first); store.activate(first.id) }
+        setContent { QiFeiTheme { AiSettingsPanel(store, service) {} } }
+        onNodeWithContentDescription("编辑Gemini 网页版").performScrollTo().performClick()
+        val email = onNodeWithText("或指定 Google 订阅邮箱").performScrollTo()
+        email.performTextInput("1")
+        email.assertTextContains("1")
+        email.performTextInput("23@gmail.com")
+        onNodeWithText("打开测试").performScrollTo().performClick()
+        assertEquals("https://gemini.google.com/app?authuser=123%40gmail.com", shadowOf(app).nextStartedActivity.dataString)
+        onNodeWithText("取消").performClick()
+        assertEquals("", store.active.value.webAccountHint)
+    }
+
+    @Test
+    fun nonGoogleAccountNoteStaysOutOfTheLaunchUrl() = runComposeUiTest {
+        runBlocking { store.save(web); store.activate(web.id) }
+        setContent { QiFeiTheme { AiSettingsPanel(store, service) {} } }
+        onNodeWithText("账号 1 (u/1)").assertDoesNotExist()
+        onNodeWithText("账号备注（如 Plus 主号 / 工作号）").performScrollTo().performTextInput("Plus 主号")
+        onNodeWithText("保存账号设置").performScrollTo().performClick()
+        waitUntil(timeoutMillis = 5000) { store.active.value.webAccountHint == "Plus 主号" }
+        onNodeWithText("打开并验证登录态").performScrollTo().performClick()
+        assertEquals("https://chatgpt.com/", shadowOf(app).nextStartedActivity.dataString)
+    }
+
+    @Test
+    fun addingAnotherAccountLeavesTheFirstIntactAndShortcutRecallsLastChoice() = runComposeUiTest {
+        val first = AiProviderStore.templates.single { it.id == "gemini-web" }.copy(webAccountHint = "0")
+        runBlocking { store.save(first); store.activate(first.id) }
+        setContent { QiFeiTheme { AiSettingsPanel(store, service) {} } }
+        onNodeWithText("+ 添加同站点新账号").performScrollTo().performClick()
+        onNodeWithText("账号 2 (u/2)").performScrollTo().performClick()
+        onNodeWithText("账号别名（可选）").performScrollTo().performTextInput("工作号")
+        onNodeWithText("保存").performClick()
+        waitUntil(timeoutMillis = 5000) { store.profiles.value.size == 3 }
+        val second = store.profiles.value.single { it.webAccountLabel == "工作号" }
+        assertEquals("2", second.webAccountHint)
+        assertEquals("0", store.active.value.webAccountHint)
+        onNodeWithTag("ai_select_${second.id}").performScrollTo().performClick()
+        waitUntil(timeoutMillis = 5000) { store.active.value.id == second.id }
+        onNodeWithText("ChatGPT / Codex").performScrollTo().performClick()
+        waitUntil(timeoutMillis = 5000) { store.active.value.name == web.name }
+        onNodeWithText("Gemini").performScrollTo().performClick()
+        waitUntil(timeoutMillis = 5000) { store.active.value.name == first.name }
+        assertEquals(second.id, store.active.value.id)
+    }
+
+    @Test
+    fun sheetAndWorkspaceOpenSelectedAccountAndAllowTemporarySwitch() = runComposeUiTest {
+        app.installTestBrowser("com.microsoft.emmx", "Edge")
+        val profile = AiProviderStore.templates.single { it.id == "gemini-web" }
+            .copy(webAccountHint = "1", preferredBrowserPackage = "com.microsoft.emmx")
+        val request = WebAiRequest(profile, AiTask.REVIEW, "检查", null, {}, {})
+        setContent { QiFeiTheme { WebAiBridgeSheet(request) } }
+        onNodeWithText("Gemini 网页版 · 账号 1 (u/1) · Edge").assertExists()
+        onNodeWithText("复制提示词并打开网页 AI").performScrollTo().performClick()
+        val launched = shadowOf(app).nextStartedActivity
+        assertEquals("com.microsoft.emmx", launched.`package`)
+        assertEquals("https://gemini.google.com/u/1/app", launched.dataString)
+        val clipboard = app.getSystemService(ClipboardManager::class.java)
+        clipboard.setPrimaryClip(ClipData.newPlainText("回复", "刚复制的回复"))
+        onNodeWithText("换个 Google 账号打开").performScrollTo().performClick()
+        assertEquals("刚复制的回复", clipboard.primaryClip!!.getItemAt(0).text.toString())
+        val chooser = shadowOf(app).nextStartedActivity
+        assertEquals("accounts.google.com", chooser.data!!.host)
+        assertEquals("com.microsoft.emmx", chooser.`package`)
+        onNodeWithText("切换到内置工作台").performScrollTo().performClick()
+        onNodeWithText("复制提示词并打开网页 AI").performScrollTo().performClick()
+        val view = runOnIdle {
+            WindowInspector.getGlobalWindowViews().asSequence().flatMap { it.allViews }.filterIsInstance<WebView>().single()
+        }
+        runOnIdle { assertEquals(launched.dataString, shadowOf(view).lastLoadedUrl) }
+        onNodeWithText("切换 Google 账号").performClick()
+        runOnIdle { assertEquals(chooser.dataString, shadowOf(view).lastLoadedUrl) }
+        onNodeWithText("浏览器打开").performClick()
+        assertEquals(launched.dataString, shadowOf(app).nextStartedActivity.dataString)
+    }
 
     @Test
     fun workspaceBlocksExternalSchemesAndInsecureFormPostsAndOffersBrowserFallback() = runComposeUiTest {
