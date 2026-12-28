@@ -5,12 +5,14 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.ai.AiProfileConfig
 import com.example.ai.AiProviderStore
 import com.example.ai.AiProviderType
+import com.example.ai.WebAiOpenMode
 import com.example.data.BackupRestoreMode
 import com.example.data.DataBackupSyncManager
 import com.example.data.JournalAndGoalStore
 import com.example.data.LocalGuestQiFeiRepository
 import com.example.data.LocalPrivacySandbox
 import java.io.File
+import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -31,6 +33,24 @@ class AiProviderStoreTest {
     private val builtin = AiProviderStore.templates.first()
     private val secret = "test-only-openai-token"
     private val otherSecret = "test-only-gemini-token"
+
+    @Test
+    fun legacyEncryptedWebProfileDefaultsToBrowserThenRemembersWorkspace() = runBlocking {
+        val legacy = """{"guest_local":{"active":"old","profiles":{"old":{
+            "name":"旧网页","type":"WEB_BRIDGE","baseUrl":"","model":"","webUrl":"https://chatgpt.com/"
+        }}}}"""
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        file.parentFile!!.mkdirs()
+        file.writeBytes(cipher.iv + cipher.doFinal(legacy.encodeToByteArray()))
+        store.load()
+        assertEquals("old", store.active.value.id)
+        assertEquals(WebAiOpenMode.CUSTOM_TABS, store.active.value.webOpenMode)
+        store.save(store.active.value.copy(webOpenMode = WebAiOpenMode.IN_APP_WORKSPACE))
+        val reopened = AiProviderStore(app) { key }
+        reopened.load()
+        assertEquals(WebAiOpenMode.IN_APP_WORKSPACE, reopened.active.value.webOpenMode)
+    }
 
     @Test
     fun editsSwitchesAndDeletionPersistWithoutOverwritingOtherAccounts() = runBlocking {

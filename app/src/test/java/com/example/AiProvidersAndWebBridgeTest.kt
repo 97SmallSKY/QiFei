@@ -5,6 +5,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
+import android.view.inspector.WindowInspector
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import androidx.core.view.allViews
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.test.core.app.ApplicationProvider
@@ -54,6 +59,128 @@ class AiProvidersAndWebBridgeTest {
             .body(json.toResponseBody()).build()
     }.build())
     private val service = SocraticAiService(store, client)
+
+    @Test
+    fun workspaceBlocksExternalSchemesAndInsecureFormPostsAndOffersBrowserFallback() = runComposeUiTest {
+        val profile = web.copy(webOpenMode = WebAiOpenMode.IN_APP_WORKSPACE)
+        val request = WebAiRequest(profile, AiTask.REVIEW, "检查", null, {}, {})
+        setContent { QiFeiTheme { WebAiBridgeSheet(request) } }
+        onNodeWithText("复制提示词并打开网页 AI").performScrollTo().performClick()
+        runOnIdle {
+            val view = WindowInspector.getGlobalWindowViews().asSequence()
+                .flatMap { it.allViews }.filterIsInstance<WebView>().single()
+            assertEquals(web.webUrl, shadowOf(view).lastLoadedUrl)
+            assertTrue(view.settings.javaScriptEnabled && view.settings.domStorageEnabled)
+            assertFalse(view.settings.allowFileAccess || view.settings.allowContentAccess)
+            for (url in listOf("intent://external", "http://example.org", "https://chatgpt.com/login")) {
+                val navigation = object : WebResourceRequest {
+                    override fun getUrl() = Uri.parse(url)
+                    override fun getMethod() = "POST"
+                    override fun isForMainFrame() = true
+                    override fun isRedirect() = false
+                    override fun hasGesture() = true
+                    override fun getRequestHeaders() = emptyMap<String, String>()
+                }
+                val client = view.webViewClient
+                val blocked = !url.startsWith("https://")
+                assertEquals(blocked, client.shouldOverrideUrlLoading(view, navigation))
+                // WebView 不会为表单 POST 调用 shouldOverrideUrlLoading。
+                assertEquals(blocked, client.shouldInterceptRequest(view, navigation) != null)
+            }
+        }
+        onNodeWithText("已拦截非 HTTPS", substring = true).assertExists()
+        onNodeWithText("浏览器打开").performClick()
+        assertEquals(web.webUrl, shadowOf(app).nextStartedActivity.dataString)
+        onNodeWithText("关闭").performClick()
+        onNodeWithText("粘贴网页 AI 回复并继续").assertExists()
+    }
+
+    @Test
+    fun draftUsesSelectedWorkspaceForLoginAndParsingWithoutActivatingIt() = runComposeUiTest {
+        setContent { QiFeiTheme { AiSettingsPanel(store, service) {} } }
+        onNodeWithText("+ 添加自定义 AI").performScrollTo().performClick()
+        onNodeWithText("选择类型或套用预设").performScrollTo().performClick()
+        onNodeWithText(web.name).performScrollTo().performClick()
+        onNodeWithText("内置工作台").performScrollTo().performClick()
+        onNodeWithText("打开测试").performScrollTo().performClick()
+        assertNull(shadowOf(app).nextStartedActivity)
+        android.webkit.CookieManager.getInstance().setCookie(web.webUrl, "session=example")
+        onNodeWithText("已完成登录，记住状态").performClick()
+        onNodeWithText("关闭").performClick()
+        onNodeWithText("工作台已保存 Cookie", substring = true).assertExists()
+        onNodeWithText("清除内置工作台登录态").performScrollTo().performClick()
+        onNodeWithText("确认清除").performClick()
+        onNodeWithText("工作台暂无 Cookie", substring = true).assertExists()
+        onNodeWithText("测试复制与回复解析").performScrollTo().performClick()
+        val clipboard = app.getSystemService(ClipboardManager::class.java)
+        clipboard.setPrimaryClip(ClipData.newPlainText("回复", """{"passed":false,"feedback":"连接测试通过"}"""))
+        onNodeWithText("粘贴并继续").performClick()
+        onNodeWithText("回复与测试题不符", substring = true).assertIsDisplayed()
+        clipboard.setPrimaryClip(ClipData.newPlainText("回复", """{"passed":true,"feedback":"连接测试通过"}"""))
+        onNodeWithText("粘贴并继续").performClick()
+        onNodeWithText("✅ 网页 AI 全流程测试通过").assertExists()
+        assertEquals(AiProviderType.FIREBASE_DEFAULT, store.active.value.type)
+        assertEquals(1, store.profiles.value.size)
+    }
+
+    @Test
+    fun webShortcutsReuseProfilesAndTestTheSelectedSiteWithoutApiCredentials() = runComposeUiTest {
+        val tester = WebAiConnectivityTester(OkHttpClient.Builder().addInterceptor { chain ->
+            assertEquals("chatgpt.com", chain.request().url.host)
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(200).message("OK").body("ok".toResponseBody()).build()
+        }.build())
+        val ai = SocraticAiService(store, client, tester)
+        setContent { QiFeiTheme { AiSettingsPanel(store, ai) {} } }
+        onNodeWithText("网页订阅复用", substring = true).assertExists()
+        onNodeWithText("API 直连", substring = true).assertExists()
+        onNodeWithText("ChatGPT / Codex").performScrollTo().performClick()
+        waitUntil(timeoutMillis = 5000) { store.active.value.name == web.name }
+        onNodeWithText("复用浏览器登录态", substring = true).assertExists()
+        onNodeWithText("测试连通性").performScrollTo().performClick()
+        waitUntil(timeoutMillis = 5000) { onAllNodesWithText("HTTP 200", substring = true).fetchSemanticsNodes().isNotEmpty() }
+        onNodeWithText("毫秒", substring = true).assertIsDisplayed()
+        onNodeWithText("测试复制与回复解析").performScrollTo().performClick()
+        assertEquals("chatgpt.com", shadowOf(app).nextStartedActivity.data?.host)
+        val clipboard = app.getSystemService(ClipboardManager::class.java)
+        assertEquals("""请只回复 JSON：{"passed":true,"feedback":"连接测试通过"}""",
+            clipboard.primaryClip!!.getItemAt(0).text.toString())
+        onNodeWithText("粘贴并校验").performScrollTo().performClick()
+        onNodeWithText("仍是提示词", substring = true).assertExists()
+        clipboard.setPrimaryClip(ClipData.newPlainText("回复", """{"passed":true,"feedback":"连接测试通过"}"""))
+        onNodeWithText("粘贴并校验").performScrollTo().performClick()
+        onNodeWithText("✅ 网页 AI 全流程测试通过").assertExists()
+        onNodeWithText("内置工作台").performScrollTo().performClick()
+        waitUntil(timeoutMillis = 5000) { store.active.value.webOpenMode == WebAiOpenMode.IN_APP_WORKSPACE }
+        onNodeWithText("打开并验证登录态").performScrollTo().performClick()
+        onNodeWithText("已完成登录，记住状态").performClick()
+        onNodeWithText("关闭").performClick()
+        onNodeWithText("Gemini").performScrollTo().performClick()
+        waitUntil(timeoutMillis = 5000) { store.active.value.name == "Gemini 网页版" }
+        onNodeWithText("ChatGPT / Codex").performScrollTo().performClick()
+        waitUntil(timeoutMillis = 5000) { store.active.value.webOpenMode == WebAiOpenMode.IN_APP_WORKSPACE }
+        assertEquals(3, store.profiles.value.size)
+    }
+
+    @Test
+    fun sheetSwitchesIntoWorkspaceAndSubmitsWithoutLeavingTheTask() = runComposeUiTest {
+        var received = ""
+        val request = WebAiRequest(web, AiTask.REVIEW, "请判断", null, {
+            received = WebAiResponseParser.parse(AiTask.REVIEW, it).getString("feedback")
+        }, {})
+        setContent { QiFeiTheme { WebAiBridgeSheet(request) } }
+        onNodeWithText("切换到内置工作台").performScrollTo().performClick()
+        onNodeWithText("复制提示词并打开网页 AI").performScrollTo().performClick()
+        val clipboard = app.getSystemService(ClipboardManager::class.java)
+        assertEquals(request.prompt, clipboard.primaryClip!!.getItemAt(0).text.toString())
+        assertNull(shadowOf(app).nextStartedActivity)
+        onNodeWithText("复制提示词").performClick()
+        clipboard.setPrimaryClip(ClipData.newPlainText("回复", """{"passed":true,"feedback":"收到了"}"""))
+        onNodeWithText("粘贴并继续").performClick()
+        waitUntil(timeoutMillis = 5000) { received == "收到了" }
+        onNodeWithText("切换到浏览器").performScrollTo().performClick()
+        onNodeWithText("切换到内置工作台").assertExists()
+    }
 
     @Test
     fun encryptedProfilesRouteRealServiceMethodsWithoutAddingCredentialsToFullBackup() = runBlocking {

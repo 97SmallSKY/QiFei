@@ -22,6 +22,8 @@ import org.json.JSONObject
 
 enum class AiProviderType { FIREBASE_DEFAULT, OPENAI_COMPATIBLE, GEMINI_API, WEB_BRIDGE }
 
+enum class WebAiOpenMode { CUSTOM_TABS, IN_APP_WORKSPACE }
+
 // 设置页和思考页只观察公开配置。密钥不进入 Compose 状态流、配置副本或 toString()。
 data class AiProfileConfig(
     val id: String,
@@ -29,7 +31,8 @@ data class AiProfileConfig(
     val type: AiProviderType,
     val baseUrl: String = "",
     val model: String = "",
-    val webUrl: String = ""
+    val webUrl: String = "",
+    val webOpenMode: WebAiOpenMode = WebAiOpenMode.CUSTOM_TABS
 ) {
     fun validated(): AiProfileConfig {
         require(id.isNotBlank() && name.isNotBlank()) { "请填写引擎名称。" }
@@ -119,7 +122,8 @@ class AiProviderStore internal constructor(
                         val visible = listOf(builtin) + entries.keys().asSequence().map { id ->
                             val item = entries.getJSONObject(id)
                             AiProfileConfig(id, item.getString("name"), AiProviderType.valueOf(item.getString("type")),
-                                item.getString("baseUrl"), item.getString("model"), item.getString("webUrl"))
+                                item.getString("baseUrl"), item.getString("model"), item.getString("webUrl"),
+                                WebAiOpenMode.valueOf(item.optString("webOpenMode", WebAiOpenMode.CUSTOM_TABS.name)))
                         }
                         list.value = visible
                         selected.value = visible.firstOrNull { it.id == account.optString("active") } ?: builtin
@@ -175,6 +179,7 @@ class AiProviderStore internal constructor(
         access<Unit>(write = true) { _, entries ->
             val item = JSONObject().put("name", config.name).put("type", config.type.name)
                 .put("baseUrl", config.baseUrl).put("model", config.model).put("webUrl", config.webUrl)
+                .put("webOpenMode", config.webOpenMode.name)
             if (config.type != AiProviderType.WEB_BRIDGE) {
                 item.put("apiKey", config.checkedKey(apiKey, entries.optJSONObject(config.id)))
             }

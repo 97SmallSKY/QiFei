@@ -8,6 +8,8 @@ import com.example.ai.AiProviderStore
 import com.example.ai.AiProviderType
 import com.example.ai.AiTask
 import com.example.ai.WebAiBridge
+import com.example.ai.WebAiConnectivityTester
+import com.example.ai.WebAiOpenMode
 import com.example.ai.WebAiResponseParser
 import com.example.ai.WebAiResponseParser.stripJsonCodeFences
 import com.example.data.DiagnosticEvent.*
@@ -106,9 +108,13 @@ data class DelayedReviewGrade(
 )
 
 class SocraticAiService(
-    private val store: AiProviderStore? = null,
-    private val api: AiApiClient = AiApiClient()
+    private val store: AiProviderStore?,
+    private val api: AiApiClient,
+    private val webTester: WebAiConnectivityTester
 ) {
+    constructor(store: AiProviderStore? = null, api: AiApiClient = AiApiClient()) :
+        this(store, api, WebAiConnectivityTester())
+
     internal val webBridge = WebAiBridge()
 
     private val effortSchema = Schema.obj(
@@ -337,7 +343,16 @@ class SocraticAiService(
             val profile = draft?.validated() ?: store?.active?.value ?: AiProviderStore.templates.first()
             val prompt = "判断‘三角形有三条边’是否正确，返回布尔字段 passed 和一句中文 feedback。"
             val json = when (profile.type) {
-                AiProviderType.WEB_BRIDGE -> return false to "请使用打开测试，在浏览器里确认网页可用。"
+                AiProviderType.WEB_BRIDGE -> {
+                    val result = webTester.probe(profile.webUrl)
+                    val tip = when {
+                        !result.reachable -> ""
+                        result.needsBrowserVerification || profile.webOpenMode == WebAiOpenMode.CUSTOM_TABS ->
+                            " 打开网页可复用浏览器登录态，请核对账号。"
+                        else -> " 工作台单独保存登录信息，请在网页确认账号。"
+                    }
+                    return result.reachable to (result.summary + tip)
+                }
                 AiProviderType.FIREBASE_DEFAULT ->
                     runJsonWithFallback(primaryReviewModel, fallbackReviewModel, content { text(prompt) })
                 else -> {

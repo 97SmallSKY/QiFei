@@ -1,5 +1,6 @@
 package com.example.ai
 
+import android.content.ClipboardManager
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -26,13 +27,13 @@ import com.example.data.SocraticAiService
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 @Composable
 internal fun AiSettingsPanel(store: AiProviderStore, service: SocraticAiService, onDismiss: () -> Unit) {
     val profiles by store.profiles.collectAsStateWithLifecycle()
     val active by store.active.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
-    val context = LocalContext.current
     var draft by remember { mutableStateOf<AiProfileConfig?>(null) }
     var deleting by remember { mutableStateOf<AiProfileConfig?>(null) }
     var templates by remember { mutableStateOf(false) }
@@ -73,14 +74,15 @@ internal fun AiSettingsPanel(store: AiProviderStore, service: SocraticAiService,
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         title = { Text(if (form == null) "AI 引擎设置" else if (editing) "编辑 AI 引擎" else "添加自定义 AI") },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()).testTag("ai_settings"),
+            Column(Modifier.verticalScroll(key(form?.id) { rememberScrollState() }).testTag("ai_settings"),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.primaryContainer) {
                     Text("使用中 · ${active.name}", Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                         style = MaterialTheme.typography.labelMedium)
                 }
                 if (form == null) {
-                    profiles.forEach { profile ->
+                    @Composable
+                    fun ProfileRow(profile: AiProfileConfig) {
                         Row(Modifier.fillMaxWidth().clickable(enabled = !busy) {
                             perform { store.activate(profile.id); "已切换到${profile.name}" }
                         }.testTag("ai_select_${profile.id}"), verticalAlignment = Alignment.CenterVertically) {
@@ -101,6 +103,49 @@ internal fun AiSettingsPanel(store: AiProviderStore, service: SocraticAiService,
                             }
                         }
                     }
+                    Text("网页订阅复用", style = MaterialTheme.typography.titleMedium)
+                    val (webProfiles, apiProfiles) = profiles.partition { it.type == AiProviderType.WEB_BRIDGE }
+                    webProfiles.forEach { ProfileRow(it) }
+                    Text("免 API Key，使用已有网页会员或免费额度。手动复制提示词和回复。",
+                        style = MaterialTheme.typography.bodySmall)
+                    val sites = AiProviderStore.templates.filter { it.type == AiProviderType.WEB_BRIDGE }
+                    sites.chunked(2).forEach { pair ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            pair.forEach { site ->
+                                val url = site.webUrl.toHttpUrlOrNull()
+                                val saved = webProfiles.firstOrNull { it.webUrl.toHttpUrlOrNull() == url }
+                                FilterChip(selected = saved == active, enabled = !busy, modifier = Modifier.weight(1f),
+                                    label = { Text(site.name.removeSuffix(" 网页版")) },
+                                    onClick = {
+                                        perform {
+                                            val choice = saved ?: site.copy(id = UUID.randomUUID().toString())
+                                            if (saved == null) store.save(choice)
+                                            store.activate(choice.id)
+                                            "已启用 ${choice.name}"
+                                        }
+                                    })
+                            }
+                        }
+                    }
+                    if (active.type == AiProviderType.WEB_BRIDGE) {
+                        key(active.id) {
+                            WebAiChecks(active, service, busy, ::perform) { mode ->
+                                perform {
+                                    store.save(active.copy(webOpenMode = mode))
+                                    "已保存打开方式"
+                                }
+                            }
+                        }
+                    }
+                    TextButton({
+                        draft = AiProfileConfig(UUID.randomUUID().toString(), "", AiProviderType.WEB_BRIDGE)
+                        message = ""
+                    }, enabled = !busy) { Text("+ 自定义 HTTPS 网页（Kimi、豆包等）") }
+                    HorizontalDivider()
+                    Text("API 直连", style = MaterialTheme.typography.titleMedium)
+                    Text("自动收发，无需粘贴。内置默认可直接用，外部接口需 API Key，费用与网页会员分开。",
+                        style = MaterialTheme.typography.bodySmall)
+                    apiProfiles.forEach { ProfileRow(it) }
                     OutlinedButton({
                         draft = AiProviderStore.templates[1].copy(id = UUID.randomUUID().toString())
                         message = ""
@@ -113,7 +158,12 @@ internal fun AiSettingsPanel(store: AiProviderStore, service: SocraticAiService,
                             Text("选择类型或套用预设")
                         }
                         DropdownMenu(templates, { templates = false }) {
-                            AiProviderStore.templates.forEach { preset ->
+                            AiProviderStore.templates.sortedBy { it.type != AiProviderType.WEB_BRIDGE }.forEach { preset ->
+                                if (preset.id == "chatgpt-web" || preset.type == AiProviderType.FIREBASE_DEFAULT) {
+                                    Text(if (preset.type == AiProviderType.WEB_BRIDGE) "网页订阅复用" else "API 直连",
+                                        Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                }
                                 DropdownMenuItem(text = { Text(preset.name) }, onClick = {
                                     templates = false
                                     secret = ""
@@ -134,16 +184,22 @@ internal fun AiSettingsPanel(store: AiProviderStore, service: SocraticAiService,
                     }, style = MaterialTheme.typography.bodySmall)
                     OutlinedTextField(form.name, { draft = form.copy(name = it); message = "" },
                         Modifier.fillMaxWidth(), enabled = !busy, singleLine = true, label = { Text("引擎名称") })
-                    OutlinedTextField(if (web) form.webUrl else form.baseUrl, {
-                        if (!web) secret = ""
-                        draft = if (web) form.copy(webUrl = it) else form.copy(baseUrl = it)
-                        message = ""
-                    }, Modifier.fillMaxWidth().testTag("ai_address"), enabled = !busy, singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                        label = { Text(if (web) "网页地址" else "接口地址（Base URL）") })
                     if (web) {
-                        OutlinedButton({ perform { context.openWebAi(form.validated().webUrl) } }, enabled = !busy) { Text("打开测试") }
+                        WebAiChecks(form, service, busy, ::perform, onAddress = {
+                            draft = form.copy(webUrl = it)
+                            message = ""
+                        }) { mode ->
+                            draft = form.copy(webOpenMode = mode)
+                            message = ""
+                        }
                     } else {
+                        OutlinedTextField(form.baseUrl, {
+                            secret = ""
+                            draft = form.copy(baseUrl = it)
+                            message = ""
+                        }, Modifier.fillMaxWidth().testTag("ai_address"), enabled = !busy, singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                            label = { Text("接口地址（Base URL）") })
                         OutlinedTextField(form.model, { draft = form.copy(model = it); message = "" },
                             Modifier.fillMaxWidth(), enabled = !busy, singleLine = true, label = { Text("模型名称") })
                         OutlinedTextField(secret, { secret = it; message = "" },
@@ -163,7 +219,11 @@ internal fun AiSettingsPanel(store: AiProviderStore, service: SocraticAiService,
         confirmButton = {
             Column(horizontalAlignment = Alignment.End) {
                 if (busy) LinearProgressIndicator()
-                if (message.isNotEmpty()) Text(message, style = MaterialTheme.typography.bodySmall)
+                if (message.isNotEmpty()) {
+                    Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.secondaryContainer) {
+                        Text(message, Modifier.padding(10.dp), style = MaterialTheme.typography.bodySmall)
+                    }
+                }
                 Row {
                     TextButton(close, enabled = !busy) { Text(if (form == null) "完成" else "取消") }
                     if (form != null) Button({
@@ -188,5 +248,106 @@ internal fun AiSettingsPanel(store: AiProviderStore, service: SocraticAiService,
             }) { Text("确认删除") } },
             dismissButton = { TextButton({ deleting = null }) { Text("取消") } }
         )
+    }
+}
+
+private const val TEST_PROMPT = """请只回复 JSON：{"passed":true,"feedback":"连接测试通过"}"""
+
+@Composable
+private fun WebAiChecks(
+    profile: AiProfileConfig,
+    service: SocraticAiService,
+    busy: Boolean,
+    perform: (suspend () -> String) -> Unit,
+    onAddress: ((String) -> Unit)? = null,
+    onMode: (WebAiOpenMode) -> Unit
+) {
+    val context = LocalContext.current
+    val inspector = remember(context) { WebAiSessionInspector(context) }
+    val clipboard = remember(context) { context.getSystemService(ClipboardManager::class.java) }
+    var session by remember(profile.webUrl) {
+        mutableStateOf(profile.webUrl.toHttpUrlOrNull()?.takeIf { it.isHttps }?.let { inspector.inspect(it.toString()) })
+    }
+    var confirmingClear by remember { mutableStateOf(false) }
+    var workspace by remember { mutableStateOf<AiProfileConfig?>(null) }
+    var testing by remember(profile.webUrl, profile.webOpenMode) { mutableStateOf(false) }
+    var passed by remember(profile.webUrl, profile.webOpenMode) { mutableStateOf(false) }
+    val inside = profile.webOpenMode == WebAiOpenMode.IN_APP_WORKSPACE
+
+    fun open(testReply: Boolean) = perform {
+        val site = profile.validated()
+        testing = testReply
+        passed = false
+        if (testReply) clipboard.copyWebPrompt(TEST_PROMPT)
+        if (inside) {
+            workspace = site
+            ""
+        } else {
+            val result = WebAiLauncher(context).open(site.webUrl)
+            if (testReply) "测试题已复制。$result" else result
+        }
+    }
+
+    fun verify(raw: String) {
+        require(raw.trim() != TEST_PROMPT) { "剪贴板中仍是提示词，请复制网页 AI 的回复。" }
+        val json = WebAiResponseParser.parse(AiTask.REVIEW, raw)
+        require(json.opt("passed") == true && json.opt("feedback") == "连接测试通过") {
+            "回复与测试题不符，请复制完整 JSON 回复。"
+        }
+        testing = false
+        passed = true
+    }
+
+    if (onAddress != null) {
+        OutlinedTextField(profile.webUrl, onAddress, Modifier.fillMaxWidth().testTag("ai_address"),
+            enabled = !busy, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+            trailingIcon = { TextButton({ open(false) }, enabled = !busy) { Text("打开测试") } },
+            label = { Text("网页地址") })
+    }
+    Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("测试与登录态验证", style = MaterialTheme.typography.titleSmall)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(!inside, { onMode(WebAiOpenMode.CUSTOM_TABS) }, { Text("浏览器（推荐）") }, enabled = !busy)
+                FilterChip(inside, { onMode(WebAiOpenMode.IN_APP_WORKSPACE) }, { Text("内置工作台") }, enabled = !busy)
+            }
+            session?.let { status ->
+                Text(status.customTabsBrowserName?.let { "✅ 已检测到 $it · 可复用浏览器登录态，请在网页核对账号。" }
+                    ?: "未检测到内嵌标签页，将尝试复用浏览器登录态。", style = MaterialTheme.typography.bodySmall)
+                Text(status.cookieLabel, style = MaterialTheme.typography.bodySmall)
+            }
+            if (inside) Text("与浏览器分开登录。遇到登录限制，请点「浏览器打开」。",
+                style = MaterialTheme.typography.bodySmall)
+            OutlinedButton({ perform { service.testConnection(profile, "").second } },
+                Modifier.fillMaxWidth(), enabled = !busy) { Text("测试连通性") }
+            Button({ open(false) }, Modifier.fillMaxWidth(), enabled = !busy) {
+                Text("打开并验证登录态")
+            }
+            OutlinedButton({ open(true) }, Modifier.fillMaxWidth(), enabled = !busy) { Text("测试复制与回复解析") }
+            if (testing) {
+                Text("在网页发送已复制的测试题，再复制完整回复。", style = MaterialTheme.typography.bodySmall)
+                Button({ perform { verify(clipboard.readWebReply()); "" } }, enabled = !busy) { Text("粘贴并校验") }
+            }
+            if (passed) Text("✅ 网页 AI 全流程测试通过", color = MaterialTheme.colorScheme.primary)
+            TextButton({ confirmingClear = true }, enabled = !busy) { Text("清除内置工作台登录态") }
+        }
+    }
+    workspace?.let { site ->
+        WebAiWorkspaceDialog(site, if (testing) TEST_PROMPT else null, { verify(it) }) {
+            session = inspector.inspect(site.webUrl)
+            workspace = null
+        }
+    }
+    if (confirmingClear) {
+        AlertDialog(onDismissRequest = { confirmingClear = false },
+            title = { Text("清除工作台所有网站的 Cookie？") },
+            text = { Text("所有启悱账号共享工作台。只清除 Cookie，保留网页本地存储。浏览器和 API 密钥不受影响。") },
+            confirmButton = {
+                TextButton({
+                    inspector.clearCookies { session = session?.copy(inAppCookiePresent = false) }
+                    confirmingClear = false
+                }) { Text("确认清除") }
+            },
+            dismissButton = { TextButton({ confirmingClear = false }) { Text("取消") } })
     }
 }

@@ -1,11 +1,8 @@
 package com.example.ai
 
-import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import android.os.PersistableBundle
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -20,13 +17,23 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-internal fun Context.openWebAi(url: String): String = try {
-    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
-    "已请求打开浏览器。"
-} catch (_: ActivityNotFoundException) {
-    "找不到浏览器，请安装浏览器后重试。"
-} catch (_: SecurityException) {
-    "系统阻止了打开网页，请检查浏览器设置。"
+internal fun ClipboardManager.copyWebPrompt(prompt: String) {
+    val clip = ClipData.newPlainText("启悱提示词", prompt)
+    clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+    setPrimaryClip(clip)
+}
+
+internal fun ClipboardManager.readWebReply() = primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+
+internal suspend fun submitWebReply(raw: String, submit: suspend (String) -> Unit): String? = try {
+    submit(raw)
+    null
+} catch (e: CancellationException) {
+    throw e
+} catch (e: IllegalArgumentException) {
+    e.message ?: "请重新复制网页 AI 回复。"
+} catch (e: IllegalStateException) {
+    e.message ?: "提交失败，请重试。"
 }
 
 @Composable
@@ -38,43 +45,48 @@ internal fun WebAiBridgeSheet(request: WebAiRequest) {
     var manual by remember(request) { mutableStateOf("") }
     var message by remember(request) { mutableStateOf("") }
     var preview by remember(request) { mutableStateOf(false) }
+    var mode by rememberSaveable(request) { mutableStateOf(request.profile.webOpenMode) }
+    var workspace by remember(request) { mutableStateOf(false) }
+    val inside = mode == WebAiOpenMode.IN_APP_WORKSPACE
+    val browser = remember(context) { WebAiSessionInspector(context).browser()?.name ?: "系统浏览器" }
+    if (workspace) {
+        WebAiWorkspaceDialog(request.profile, request.prompt, request.submit) { workspace = false }
+    }
     AlertDialog(
         onDismissRequest = request.cancel,
         title = { Text("网页 AI 协同 · ${request.task.title}") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(request.profile.name, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
-                Text("复制后，在网页粘贴提示词。收到回复后复制全文，切回启悱继续。")
+                Text(if (inside) "应用内工作台 · 免切应用" else "$browser · 复用浏览器登录态")
+                TextButton({
+                    mode = if (inside) WebAiOpenMode.CUSTOM_TABS else WebAiOpenMode.IN_APP_WORKSPACE
+                    message = ""
+                }) { Text(if (inside) "切换到浏览器" else "切换到内置工作台") }
+                Text(if (inside) "在网页粘贴提示词，复制回复后点顶部「粘贴并继续」。"
+                    else "在网页粘贴提示词。收到回复后复制全文，返回启悱继续。")
                 request.attachment?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
                 TextButton({ preview = !preview }) { Text(if (preview) "收起提示词" else "查看将复制的内容") }
                 if (preview) Text(request.prompt, style = MaterialTheme.typography.bodySmall)
                 Button(onClick = {
-                    val clip = ClipData.newPlainText("启悱提示词", request.prompt)
-                    clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
-                    clipboard.setPrimaryClip(clip)
+                    clipboard.copyWebPrompt(request.prompt)
                     copied = true
-                    message = context.openWebAi(request.profile.webUrl)
+                    manual = ""
+                    if (inside) workspace = true
+                    else message = WebAiLauncher(context).open(request.profile.webUrl)
                 }, modifier = Modifier.fillMaxWidth()) { Text("复制提示词并打开网页 AI") }
                 OutlinedTextField(manual, { manual = it; message = "" }, minLines = 2, maxLines = 6,
                     modifier = Modifier.fillMaxWidth().testTag("web_ai_reply"), label = { Text("也可以在这里手动粘贴") })
-                if (message.isNotEmpty()) Text(message, style = MaterialTheme.typography.bodySmall)
             }
         },
         confirmButton = {
-            OutlinedButton(enabled = copied || manual.isNotBlank(), onClick = {
-                val reply = manual.ifBlank { clipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty() }
-                scope.launch {
-                    try {
-                        request.submit(reply)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: IllegalArgumentException) {
-                        message = e.message.orEmpty()
-                    } catch (e: IllegalStateException) {
-                        message = e.message.orEmpty()
-                    }
-                }
-            }) { Text("粘贴网页 AI 回复并继续") }
+            Column {
+                if (message.isNotEmpty()) Text(message, style = MaterialTheme.typography.bodySmall)
+                OutlinedButton(enabled = copied || manual.isNotBlank(), onClick = {
+                    val reply = manual.ifBlank { clipboard.readWebReply() }
+                    scope.launch { message = submitWebReply(reply, request.submit).orEmpty() }
+                }) { Text("粘贴网页 AI 回复并继续") }
+            }
         },
         dismissButton = { TextButton(request.cancel) { Text("取消") } }
     )
