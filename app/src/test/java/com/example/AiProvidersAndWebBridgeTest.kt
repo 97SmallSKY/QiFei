@@ -120,6 +120,32 @@ class AiProvidersAndWebBridgeTest {
     }
 
     @Test
+    fun editingSavedWebAccountImmediatelyPersistsOnlyTheBrowser() = runComposeUiTest {
+        app.installTestBrowser("com.android.chrome", "Chrome")
+        app.installTestBrowser("com.microsoft.emmx", "Edge")
+        val saved = AiProviderStore.templates.single { it.id == "gemini-web" }
+            .copy(webAccountHint = "1", preferredBrowserPackage = "com.android.chrome").validated()
+        runBlocking { store.save(saved) }
+        setContent { QiFeiTheme { AiSettingsPanel(store, service) {} } }
+        onNodeWithContentDescription("编辑Gemini 网页版").performScrollTo().performClick()
+        onNodeWithTag("ai_address").performScrollTo().performTextReplacement("https://gemini.google.com/app/draft")
+        onNodeWithText("或指定 Google 订阅邮箱").performScrollTo().performTextInput("draft@gmail.com")
+        onNodeWithText("指定浏览器（记住选择）").performScrollTo()
+        onNodeWithText("Edge").performScrollTo().assertIsDisplayed().performClick()
+        waitUntil(timeoutMillis = 5000) {
+            onAllNodes(hasText("Edge") and isSelected() and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+
+        val restarted = AiProviderStore(app) { aes }
+        runBlocking { restarted.load() }
+        assertEquals(saved.copy(preferredBrowserPackage = "com.microsoft.emmx"),
+            restarted.profiles.value.single { it.id == saved.id })
+        assertEquals(AiProviderType.FIREBASE_DEFAULT, restarted.active.value.type)
+        onNodeWithTag("ai_address").assertTextContains("https://gemini.google.com/app/draft")
+        onNodeWithText("或指定 Google 订阅邮箱").assertTextContains("draft@gmail.com")
+    }
+
+    @Test
     fun editingEmailKeepsLeadingDigitWhileTypingAndTestingDraft() = runComposeUiTest {
         val first = AiProviderStore.templates.single { it.id == "gemini-web" }
         runBlocking { store.save(first); store.activate(first.id) }
@@ -149,16 +175,21 @@ class AiProvidersAndWebBridgeTest {
 
     @Test
     fun addingAnotherAccountLeavesTheFirstIntactAndShortcutRecallsLastChoice() = runComposeUiTest {
+        app.installTestBrowser("com.microsoft.emmx", "Edge")
         val first = AiProviderStore.templates.single { it.id == "gemini-web" }.copy(webAccountHint = "0")
         runBlocking { store.save(first); store.activate(first.id) }
         setContent { QiFeiTheme { AiSettingsPanel(store, service) {} } }
         onNodeWithText("+ 添加同站点新账号").performScrollTo().performClick()
         onNodeWithText("账号 2 (u/2)").performScrollTo().performClick()
+        onNodeWithText("Edge").performScrollTo().assertIsDisplayed().performClick().assertIsSelected()
         onNodeWithText("账号别名（可选）").performScrollTo().performTextInput("工作号")
+        assertEquals(2, store.profiles.value.size)
         onNodeWithText("保存").performClick()
         waitUntil(timeoutMillis = 5000) { store.profiles.value.size == 3 }
         val second = store.profiles.value.single { it.webAccountLabel == "工作号" }
         assertEquals("2", second.webAccountHint)
+        assertEquals("com.microsoft.emmx", second.preferredBrowserPackage)
+        assertEquals("", store.active.value.preferredBrowserPackage)
         assertEquals("0", store.active.value.webAccountHint)
         onNodeWithTag("ai_select_${second.id}").performScrollTo().performClick()
         waitUntil(timeoutMillis = 5000) { store.active.value.id == second.id }

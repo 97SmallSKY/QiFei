@@ -93,7 +93,8 @@ internal fun AiSettingsPanel(store: AiProviderStore, service: SocraticAiService,
     // 离开编辑页即丢弃密钥草稿，不进 SavedState，也不把已保存的密钥回填到界面。
     var secret by remember(draft?.id) { mutableStateOf("") }
     val form = draft
-    val editing = profiles.any { it.id == form?.id }
+    val savedProfile = profiles.firstOrNull { it.id == form?.id }
+    val editing = savedProfile != null
     fun perform(action: suspend () -> String) {
         message = ""
         busy = true
@@ -197,12 +198,12 @@ internal fun AiSettingsPanel(store: AiProviderStore, service: SocraticAiService,
                             message = ""
                         }, enabled = !busy) { Text("+ 添加同站点新账号") }
                         key(active.id) {
-                            WebAiChecks(active, service, browsers, busy, ::perform) { updated ->
+                            WebAiChecks(active, service, browsers, busy, ::perform, save = { updated ->
                                 perform {
                                     store.save(updated)
                                     "已保存网页账号设置"
                                 }
-                            }
+                            })
                         }
                     }
                     TextButton({
@@ -256,7 +257,14 @@ internal fun AiSettingsPanel(store: AiProviderStore, service: SocraticAiService,
                         WebAiChecks(form, service, browsers, busy, ::perform, onDraft = {
                             draft = it
                             message = ""
-                        }, save = ::saveForm)
+                        }, save = ::saveForm, onBrowserSelected = { packageName ->
+                            draft = form.copy(preferredBrowserPackage = packageName)
+                            message = ""
+                            if (savedProfile?.type == AiProviderType.WEB_BRIDGE) perform {
+                                store.save(savedProfile.copy(preferredBrowserPackage = packageName))
+                                "已保存浏览器选择"
+                            }
+                        })
                     } else {
                         OutlinedTextField(form.baseUrl, {
                             secret = ""
@@ -320,7 +328,8 @@ private fun WebAiChecks(
     busy: Boolean,
     perform: (suspend () -> String) -> Unit,
     onDraft: ((AiProfileConfig) -> Unit)? = null,
-    save: (AiProfileConfig) -> Unit
+    save: (AiProfileConfig) -> Unit,
+    onBrowserSelected: (String) -> Unit = { save(profile.copy(preferredBrowserPackage = it)) }
 ) {
     val context = LocalContext.current
     val inspector = remember(context) { WebAiSessionInspector(context) }
@@ -376,11 +385,11 @@ private fun WebAiChecks(
     Text("账号与浏览器记忆", style = MaterialTheme.typography.titleSmall)
     Text("指定浏览器（记住选择）", style = MaterialTheme.typography.bodySmall)
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilterChip(profile.preferredBrowserPackage.isBlank(), { change(profile.copy(preferredBrowserPackage = "")) },
+        FilterChip(profile.preferredBrowserPackage.isBlank(), { onBrowserSelected("") },
             { Text("自动检测") }, enabled = !busy)
         browsers.forEach { browser ->
             FilterChip(profile.preferredBrowserPackage == browser.packageName,
-                { change(profile.copy(preferredBrowserPackage = browser.packageName)) },
+                { onBrowserSelected(browser.packageName) },
                 { Text(browser.name) }, enabled = !busy)
         }
     }
