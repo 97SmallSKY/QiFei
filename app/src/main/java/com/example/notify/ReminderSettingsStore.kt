@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import org.json.JSONObject
 
 internal data class ReminderSettings(
     val remindersEnabled: Boolean = true,
@@ -34,6 +35,7 @@ internal data class ReminderSettings(
     }
 
     fun enabled(kind: ReminderKind) = when (kind) {
+        ReminderKind.HABIT_ITEM -> remindersEnabled
         ReminderKind.BEDTIME -> remindersEnabled && bedtimeReminderEnabled
         ReminderKind.HABIT -> remindersEnabled && habitEveningReminderEnabled
         ReminderKind.REVIEW -> remindersEnabled && reviewUnlockReminderEnabled
@@ -41,6 +43,7 @@ internal data class ReminderSettings(
     }
 
     fun urgent(kind: ReminderKind) = when (kind) {
+        ReminderKind.HABIT_ITEM -> forcedModeEnabled
         ReminderKind.BEDTIME -> forcedModeEnabled && bedtimeForced
         ReminderKind.HABIT -> forcedModeEnabled && habitForced
         ReminderKind.REVIEW -> forcedModeEnabled && reviewForced
@@ -50,6 +53,7 @@ internal data class ReminderSettings(
 }
 
 internal val Context.reminderData by preferencesDataStore("qifei_reminders")
+internal val activeHabitKey = stringPreferencesKey("activeHabits")
 internal val reminderOwner = stringPreferencesKey("owner")
 internal val sleepCutoff = intPreferencesKey("cutoff")
 internal val habitResetTimes = stringPreferencesKey("habitResetTimes")
@@ -70,6 +74,30 @@ internal fun Preferences.snoozes() = asMap().entries.filter { it.key.name.starts
 internal class ReminderSettingsStore(context: Context) {
     private val store = context.applicationContext.reminderData
     private val defaults = ReminderSettings()
+    private fun configKey(owner: String) = stringPreferencesKey("habitReminders:$owner")
+
+    val active = store.data.map { it[reminderOwner] to it[activeHabitKey] }.distinctUntilChanged()
+        .map { (owner, raw) -> owner to decodeActiveHabits(raw) }
+
+    fun configs(owner: String) = store.data.map { it[configKey(owner)] }.distinctUntilChanged().map { raw ->
+        val json = JSONObject(raw ?: "{}")
+        json.keys().asSequence().associateWith { HabitReminderConfig.read(json.getJSONObject(it)) }
+    }
+
+    suspend fun putConfig(owner: String, id: String, config: HabitReminderConfig?) {
+        store.edit { prefs ->
+            val key = configKey(owner)
+            prefs[key] = JSONObject(prefs[key] ?: "{}").put(id, config?.json()).toString()
+        }
+    }
+
+    suspend fun replaceConfigs(owner: String, configs: Map<String, HabitReminderConfig>) {
+        store.edit { prefs ->
+            prefs[configKey(owner)] = JSONObject().apply {
+                configs.forEach { (id, config) -> put(id, config.json()) }
+            }.toString()
+        }
+    }
     private val remindersEnabled = booleanPreferencesKey("remindersEnabled")
     private val forcedModeEnabled = booleanPreferencesKey("forcedModeEnabled")
     private val autoSyncSystemAlarm = booleanPreferencesKey("autoSyncSystemAlarm")

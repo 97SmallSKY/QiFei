@@ -41,6 +41,8 @@ import com.example.domain.DifficultyTrack
 import com.example.domain.EffortGateResult
 import com.example.domain.ExerciseType
 import com.example.domain.GoalCalibrationEngine
+import com.example.domain.HabitCompletionMode
+import com.example.domain.completionMode
 import com.example.domain.HabitCadence
 import com.example.domain.HabitModuleType
 import com.example.domain.HabitPeriodType
@@ -61,11 +63,13 @@ import com.example.domain.UserProfile
 import com.example.domain.reforgeId
 import com.example.domain.sleepLimitMinutes
 import com.google.firebase.ai.type.FirebaseAIException
+import com.example.notify.HabitReminderConfig
 import com.example.notify.ReminderScheduler
 import com.google.firebase.firestore.FirebaseFirestoreException
 import java.io.IOException
 import java.security.GeneralSecurityException
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
@@ -81,6 +85,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -117,7 +123,7 @@ class QiFeiViewModel(
     private val repository: QiFeiDataSource = QiFeiRepository(appContext),
     val aiStore: AiProviderStore = AiProviderStore(appContext, (repository as? QiFeiRepository)?.owner ?: "guest_local"),
     internal val aiService: SocraticAiService = SocraticAiService(aiStore),
-    val privacySandbox: LocalPrivacySandbox = LocalPrivacySandbox(appContext)
+    val privacySandbox: LocalPrivacySandbox = LocalPrivacySandbox(appContext, (repository as? QiFeiRepository)?.owner)
 ) : ViewModel() {
 
     val journal = JournalAndGoalStore(appContext, (repository as? QiFeiRepository)?.owner)
@@ -125,6 +131,7 @@ class QiFeiViewModel(
     private val audioPlayer = DampAmbientAudioPlayer()
     private val snapIo = Dispatchers.IO.limitedParallelism(1)
     private val habitCheckInMutex = Mutex()
+    private val sleepReportMutex = Mutex()
     private val habitStatusMutex = Mutex()
     private val pendingWrites = mutableSetOf<String>()
 
@@ -139,6 +146,15 @@ class QiFeiViewModel(
 
     val habitsState: StateFlow<DataState<List<HabitRule>>> =
         repository.observeHabits().asUiState("加载习惯失败")
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val history = habitsState.map { state ->
+        (state as? DataState.Success)?.data.orEmpty().map { it.id }.sorted()
+    }.distinctUntilChanged().flatMapLatest { ids -> privacySandbox.observeHabitCheckInHistory(ids) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+    val habitActions = privacySandbox.habitActions.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    private val pendingHistory = MutableStateFlow<Map<String, List<Long>>>(emptyMap())
+    val pendingHabitOps = pendingHistory.asStateFlow()
 
     val fullLedger = repository.observeLedger(limit = null).asUiState("加载自律分记录失败")
 
@@ -201,6 +217,7 @@ class QiFeiViewModel(
                 }
             }
             val res = repository.ensureUserProfileInitialized(displayName)
+            if (res.isSuccess) refreshSleepInsight()
             res.onFailure { e ->
                 postError(e.localizedMessage ?: "初始化书院档案失败")
             }
@@ -661,36 +678,48 @@ class QiFeiViewModel(
                     unripeFruit = session.unripeFruit,
                     nextReforgeEpochMs = session.nextReforgeEpochMs
                 )
-                val scoreRes = saveAiResult {
-                    repository.applyRuleScoreChange(
-                        currentProfile = profile,
-                        delta = 5,
-                        reason = "完成「启悱」闭关结晶：${session.promptTitle.take(40)}",
-                        evidenceSummary = "费曼复述通过，累计专注 +${thinkMins} 分钟",
-                        sourceModule = LedgerSourceModule.SOCRATIC,
-                        addedThinkMinutes = thinkMins,
-                        addedEpiphanies = 1,
-                        updateStreak = true,
-                        succeededStreak = true,
-                        action = SessionCompletion(
-                            session.copy(
-                                feynmanDraft = feynmanText.take(4000),
-                                feynmanProbe = res.probeQuestion,
-                                durationMinutes = thinkMins
-                            ),
-                            card
-                        )
-                    )
-                }
-                scoreRes.onFailure { postError("结晶未能保存，请核对闭关进度后重试。") }
-                scoreRes.onSuccess { shouldDestroySnap ->
-                    if (shouldDestroySnap) {
-                        if (clearLocalSnap()) postBanner("规则分重回安全线！霉斑已驱散，本地抓拍已清除！")
-                    } else {
-                        postBanner("结晶蓄火成功！规则分 +5，已生成个人认知结晶卡与明日引子。")
-                    }
-                }
+                savePassedArticulation(profile, session.copy(
+                    feynmanDraft = feynmanText.take(4000), feynmanProbe = res.probeQuestion, durationMinutes = thinkMins
+                ), card)
             }
+        }
+    }
+
+    internal suspend fun savePassedArticulation(profile: UserProfile, session: SocraticSession, card: CrystallizationCard) {
+        val recovered = saveAiResult {
+            repository.applyRuleScoreChange(
+                currentProfile = profile, delta = 5,
+                reason = "完成「启悱」闭关结晶：${session.promptTitle.take(40)}",
+                evidenceSummary = "费曼复述通过，累计专注 +${session.durationMinutes} 分钟",
+                sourceModule = LedgerSourceModule.SOCRATIC, addedThinkMinutes = session.durationMinutes,
+                addedEpiphanies = 1, updateStreak = true, succeededStreak = true,
+                action = SessionCompletion(session, card)
+            )
+        }.getOrElse { return postError("结晶未能保存，请核对闭关进度后重试。") }
+        if (recovered && !clearLocalSnap()) return
+        creditVerifiedHabits(HabitCompletionMode.AUTO_DEEP_THINKING, "深度思考",
+            "结晶蓄火成功！规则分 +5，已生成个人认知结晶卡与明日引子。" +
+                if (recovered) "已重回安全线并清除本地抓拍。" else "")
+    }
+
+    // 练习、抽查和账单已经分别结算。只追加周期进度，不生成第二笔账或手动撤销凭据。
+    private suspend fun creditVerifiedHabits(mode: HabitCompletionMode, name: String, message: String) {
+        habitCheckInMutex.withLock {
+            val now = System.currentTimeMillis()
+            val active = repository.observeHabits().first().filter {
+                it.resolvedStatus() == HabitStatus.ACTIVE && it.completionMode() == mode
+            }
+            val history = privacySandbox.observeHabitCheckInHistory(active.map { it.id }).first()
+            var credited = false
+            for (habit in active) {
+                val cadence = HabitCadence.fromHabit(habit)
+                if (cadence.progressInCurrentPeriod(history.getValue(habit.id), now).completed) continue
+                repository.updateHabit(habit.id, mapOf("recentSuccesses" to (habit.recentSuccesses + 1).coerceAtMost(1000)))
+                    .getOrElse { return postError("已结算规则分，$name 进度未能保存，请核对记录。") }
+                privacySandbox.appendHabitCheckIn(habit.id, now)
+                credited = true
+            }
+            postBanner(message + if (credited) "已自动计入${name}进度。" else "")
         }
     }
 
@@ -778,7 +807,8 @@ class QiFeiViewModel(
         penaltyPoints: Int,
         sleepCutoffHour: Int,
         sleepCutoffMinute: Int,
-        forceBenchPool: Boolean = false
+        forceBenchPool: Boolean = false,
+        reminder: HabitReminderConfig? = null
     ) {
         val rule = HabitRule(
             title = title.trim(),
@@ -797,7 +827,8 @@ class QiFeiViewModel(
                 val activeCount = activeHabitCount() ?: return@submitOnce
                 val status = if (forceBenchPool || activeCount >= 3) HabitStatus.BENCH_POOL else HabitStatus.ACTIVE
                 repository.createHabit(rule.copy(status = status.name))
-                    .onSuccess {
+                    .onSuccess { id ->
+                        if (reminder != null && !saveReminder(id, reminder)) return@onSuccess
                         if (status == HabitStatus.BENCH_POOL) {
                             postBanner("防暴走初筛生效：已有 $activeCount 个活跃习惯，新契约已放入「候补池」！")
                         } else {
@@ -817,7 +848,8 @@ class QiFeiViewModel(
         unit: String,
         penaltyPoints: Int,
         sleepCutoffHour: Int,
-        sleepCutoffMinute: Int
+        sleepCutoffMinute: Int,
+        reminder: HabitReminderConfig? = null
     ) {
         val name = title.trim()
         val description = targetDesc.trim()
@@ -848,15 +880,25 @@ class QiFeiViewModel(
                     "sleepCutoffHour" to sleepCutoffHour,
                     "sleepCutoffMinute" to sleepCutoffMinute
                 )
-            ).onSuccess { postBanner("已更新契约「$name」") }
+            ).onSuccess {
+                if (reminder == null || saveReminder(habit.id, reminder)) postBanner("已更新契约「$name」")
+            }
                 .onFailure { postError(it.localizedMessage ?: "更新契约失败") }
         }
+    }
+
+    private suspend fun saveReminder(id: String, reminder: HabitReminderConfig?): Boolean = try {
+        ReminderScheduler(appContext).saveHabitReminder((repository as? QiFeiRepository)?.owner ?: "guest_local", id, reminder)
+        true
+    } catch (_: IOException) {
+        postError("习惯已保存，提醒设置保存失败，请检查设备存储。")
+        false
     }
 
     fun deleteHabitRule(habitId: String) {
         viewModelScope.launch {
             repository.deleteHabit(habitId)
-                .onSuccess { postBanner("已删除契约，历史账本保留。") }
+                .onSuccess { if (saveReminder(habitId, null)) postBanner("已删除契约，历史账本保留。") }
                 .onFailure { postError(it.localizedMessage ?: "删除契约失败") }
         }
     }
@@ -864,26 +906,81 @@ class QiFeiViewModel(
     private fun habitDateKey(date: Date = Date()): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(date)
 
     fun recordHabitSuccess(habit: HabitRule) {
-        viewModelScope.launch { settleHabit(habit, true) }
+        val current = (habitsState.value as? DataState.Success)?.data?.find { it.id == habit.id }
+        if (habit.completionMode() != HabitCompletionMode.MANUAL ||
+            (current != null && current.completionMode() != HabitCompletionMode.MANUAL)) {
+            return postError("「${habit.title}」需通过核验或思考练习自动完成，不能手动打卡。")
+        }
+        val rule = current ?: habit
+        val times = history.value[rule.id].orEmpty()
+        val now = System.currentTimeMillis()
+        val projected = if (HabitCadence.fromHabit(rule).progressInCurrentPeriod(times, now).completed) times else times + now
+        optimisticHabitWrite(rule.id, projected) { settleHabit(rule, true) }
+    }
+
+    private fun optimisticHabitWrite(id: String, projected: List<Long>, write: suspend () -> Unit) {
+        if (id in pendingHistory.value) return
+        pendingHistory.update { it + (id to projected) }
+        clearMessages()
+        viewModelScope.launch {
+            try {
+                withTimeout(15_000L) { write() }
+            } catch (_: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                postError("未收到保存确认，请联网核对账本后再试。")
+            } catch (_: IOException) {
+                postError("本机保存失败，请检查存储空间后重试。")
+            } finally {
+                pendingHistory.update { it - id }
+            }
+        }
     }
 
     fun recordHonestSlip(habit: HabitRule) {
         submitOnce("slip:${habit.id}") { settleHabit(habit, false) }
     }
 
+    fun refreshSleepInsight(nowMs: Long = System.currentTimeMillis()) =
+        viewModelScope.launch(Dispatchers.IO) {
+            val morning = Calendar.getInstance().apply { timeInMillis = nowMs }
+            if (morning.get(Calendar.HOUR_OF_DAY) * 60 + morning.get(Calendar.MINUTE) < 390 ||
+                !EarlySleepBacktrackVerifier.hasUsageStatsPermission(appContext)) return@launch
+            val state = habitsState.first { it !is DataState.Loading } as? DataState.Success ?: return@launch
+            val habit = state.data.firstOrNull {
+                it.resolvedStatus() == HabitStatus.ACTIVE && it.completionMode() == HabitCompletionMode.AUTO_EARLY_SLEEP
+            }
+            try {
+                sleepReportMutex.withLock {
+                    if (privacySandbox.sleepInsight(habitDateKey(Date(nowMs))).first() != null) return@launch
+                    val report = EarlySleepBacktrackVerifier.auditLastNightSleep(appContext,
+                        habit?.sleepCutoffHour ?: 23, habit?.sleepCutoffMinute ?: 30,
+                        maxAllowedMinutes = habit?.sleepLimitMinutes ?: 3, nowMs = nowMs)
+                    report.insight?.let { privacySandbox.saveSleepInsight(it) }
+                }
+            } catch (_: IOException) {
+                // 静默总结未保存时，下次进入前台再试。
+            }
+        }
+
     fun runEarlySleepBacktrack(habit: HabitRule) {
+        val rule = (habitsState.value as? DataState.Success)?.data?.find { it.id == habit.id } ?: habit
+        if (rule.completionMode() != HabitCompletionMode.AUTO_EARLY_SLEEP) return postError("请选择早睡习惯。")
         viewModelScope.launch {
-            val report = withContext(Dispatchers.IO) {
-                EarlySleepBacktrackVerifier.auditLastNightSleep(
-                    context = appContext,
-                    cutoffHour = habit.sleepCutoffHour,
-                    cutoffMinute = habit.sleepCutoffMinute,
-                    maxAllowedMinutes = habit.sleepLimitMinutes
-                )
+            val report = try {
+                withContext(Dispatchers.IO) {
+                    sleepReportMutex.withLock {
+                        val audit = EarlySleepBacktrackVerifier.auditLastNightSleep(appContext,
+                            rule.sleepCutoffHour, rule.sleepCutoffMinute, maxAllowedMinutes = rule.sleepLimitMinutes)
+                        audit.insight?.let { privacySandbox.saveSleepInsight(it) }
+                        audit
+                    }
+                }
+            } catch (_: IOException) {
+                return@launch postError("早睡总结未能保存，本次未结算。")
             }
             _feedback.update { it.copy(lastSleepAudit = report) }
             if (report.windowEndMs == null) return@launch postError(report.summary)
-            settleHabit(habit, !report.violated, report)
+            settleHabit(rule, !report.violated, report)
         }
     }
 
@@ -921,13 +1018,22 @@ class QiFeiViewModel(
                 currentProfile = profile,
                 delta = if (success) habit.rewardPoints else -habit.penaltyPoints,
                 reason = "$reason：${habit.title}",
-                evidenceSummary = report?.summary ?: if (success) "完成 1 次 · ${cadence.formatSummary()} · ${habit.targetDesc}"
+                evidenceSummary = report?.let { "${it.checkedWindowLabel} 有效亮屏 ${it.totalActiveSeconds} 秒" } ?: if (success) "完成 1 次 · ${cadence.formatSummary()} · ${habit.targetDesc}"
                     else "主动记录未完成，生成 20 个深蹲的运动补打卡。",
                 sourceModule = source, updateStreak = true, succeededStreak = success,
                 spawnPhysicalDebtOnViolation = !success, action = action
             ).getOrElse { return postError(it.localizedMessage ?: "打卡未保存，请重试。") }
             val undo = action.receipt.copy(auditDate = auditDate)
-            privacySandbox.appendHabitCheckIn(habit.id, now, undo)
+            try {
+                privacySandbox.appendHabitCheckIn(habit.id, now, undo)
+            } catch (_: IOException) {
+                val reversed = repository.applyRuleScoreChange(
+                    profile, -undo.deltaApplied, "撤销保存失败的打卡：${habit.title}", "冲正原记录 ${undo.entryId}",
+                    LedgerSourceModule.MANUAL_PLEDGE, spawnPhysicalDebtOnViolation = false, action = undo
+                )
+                return postError(if (reversed.isSuccess) "本机保存失败，已撤销记分。"
+                    else "本机保存和分数撤销均失败，请核对账本，勿重复打卡。")
+            }
             if (recovered && !clearLocalSnap()) return
             checkHabitCalibration(habit.copy(
                 recentSuccesses = (undo.previousRecentSuccesses + if (success) 1 else 0).coerceAtMost(1000),
@@ -941,25 +1047,28 @@ class QiFeiViewModel(
     }
 
     fun undoLastHabitAction(habitId: String? = null) {
-        submitOnce("undoHabit") {
+        val last = habitActions.value.lastOrNull { habitId == null || it.habitId == habitId }
+        val id = habitId ?: last?.habitId.orEmpty()
+        val times = history.value[id].orEmpty()
+        optimisticHabitWrite(id, if (last?.wasSuccess == false) times else times.dropLast(1)) {
             habitCheckInMutex.withLock {
-                val profile = currentProfileOrNull() ?: return@submitOnce postError("档案尚未加载，请稍后重试。")
+                val profile = currentProfileOrNull() ?: return@optimisticHabitWrite postError("档案尚未加载，请稍后重试。")
                 val actions = privacySandbox.habitActions.first()
                 val original = actions.lastOrNull { habitId == null || it.habitId == habitId } ?: run {
                     // 旧版只存日期。必须找到同日、同名且唯一的原账，不能按现在的奖励猜分数。
-                    if (habitId == null) return@submitOnce postError("没有可撤销的记录。")
+                    if (habitId == null) return@optimisticHabitWrite postError("没有可撤销的记录。")
                     val time = privacySandbox.observeHabitCheckInHistory(habitId).first().lastOrNull()
-                        ?: return@submitOnce postError("没有可撤销的记录。")
+                        ?: return@optimisticHabitWrite postError("没有可撤销的记录。")
                     val habit = (habitsState.value as? DataState.Success)?.data?.find { it.id == habitId }
-                        ?: return@submitOnce postError("请等待习惯加载完成。")
+                        ?: return@optimisticHabitWrite postError("请等待习惯加载完成。")
                     val entries = repository.observeLedger(limit = null).catch {
                         postError("无法读取旧账本，请联网后重试。")
-                    }.firstOrNull() ?: return@submitOnce
+                    }.firstOrNull() ?: return@optimisticHabitWrite
                     val credit = entries.singleOrNull { entry ->
                         entry.reason in listOf("契约守约打卡：${habit.title}", "早睡回溯守约：${habit.title}") &&
                             entry.createdAt?.let { ledgerDay(it.toDate().time) } == ledgerDay(time) &&
                             entries.none { it.id == "undo_${entry.id}" }
-                    } ?: return@submitOnce postError("旧版只保存了打卡日期，未找到唯一对应的加分记录。")
+                    } ?: return@optimisticHabitWrite postError("旧版只保存了打卡日期，未找到唯一对应的加分记录。")
                     val firstToday = credit.id.streakDay() != null
                     val earned = firstToday && profile.streakDays > 0 && profile.streakDays % 5 == 0
                     val prior = profile.copy(
@@ -977,14 +1086,19 @@ class QiFeiViewModel(
                     ledgerDay(it.checkinTimestampMs) == ledgerDay(original.checkinTimestampMs)
                 })
                 val reason = if (undo.wasSuccess) "撤销误打卡" else "撤销误记未完成"
-                val recovered = repository.applyRuleScoreChange(
-                    currentProfile = profile, delta = -undo.deltaApplied,
-                    reason = "$reason：${undo.habitTitle}", evidenceSummary = "冲正原记录 ${undo.entryId}",
-                    sourceModule = LedgerSourceModule.MANUAL_PLEDGE,
-                    spawnPhysicalDebtOnViolation = false, action = undo
-                ).getOrElse { return@submitOnce postError(it.localizedMessage ?: "撤销失败，请重试。") }
-                privacySandbox.removeLastHabitCheckIn(undo.habitId, undo)
-                if (recovered && !clearLocalSnap()) return@submitOnce
+                val restore = privacySandbox.removeLastHabitCheckIn(undo.habitId, undo)
+                var committed = false
+                val recovered = try {
+                    repository.applyRuleScoreChange(
+                        currentProfile = profile, delta = -undo.deltaApplied,
+                        reason = "$reason：${undo.habitTitle}", evidenceSummary = "冲正原记录 ${undo.entryId}",
+                        sourceModule = LedgerSourceModule.MANUAL_PLEDGE,
+                        spawnPhysicalDebtOnViolation = false, action = undo
+                    ).onSuccess { committed = true }
+                } finally {
+                    if (!committed) withContext(NonCancellable) { restore() }
+                }.getOrElse { return@optimisticHabitWrite postError(it.localizedMessage ?: "撤销失败，请重试。") }
+                if (recovered && !clearLocalSnap()) return@optimisticHabitWrite
                 if (feedback.value.calibrationDialog?.first?.id == undo.habitId) dismissCalibrationDialog()
                 postBanner("已撤销「${undo.habitTitle}」的记录")
             }
@@ -1091,7 +1205,9 @@ class QiFeiViewModel(
                 }
                 if (recovered && !clearLocalSnap()) return@launchAi
             }
-            postBanner(result.verdictMessage)
+            if (!isPenaltyTransferCheck && result.verified && result.withinBudget) {
+                creditVerifiedHabits(HabitCompletionMode.AUTO_SPENDING_BUDGET, "预算控制", result.verdictMessage)
+            } else postBanner(result.verdictMessage)
         }
     }
 
@@ -1175,7 +1291,9 @@ class QiFeiViewModel(
                 return@launchAi
             }
             if (recovered && !clearLocalSnap()) return@launchAi
-            postBanner(if (grade.passed) "微抽查通过！剩余 +${item.provisionalPoints} 分已转正：${grade.feedback}" else "抽查未通过（-${item.provisionalPoints}）：${grade.feedback}")
+            if (grade.passed) creditVerifiedHabits(HabitCompletionMode.AUTO_DELAYED_REVIEW, "记忆抽查",
+                "微抽查通过！剩余 +${item.provisionalPoints} 分已转正：${grade.feedback}")
+            else postBanner("抽查未通过（-${item.provisionalPoints}）：${grade.feedback}")
         }
     }
 

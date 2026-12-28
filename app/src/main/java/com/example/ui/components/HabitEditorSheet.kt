@@ -14,7 +14,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import android.app.TimePickerDialog
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.domain.*
+import com.example.notify.HabitReminderConfig
+import com.example.notify.HabitReminderMode
+import com.example.notify.ReminderSettings
+import com.example.notify.ReminderSettingsStore
 import com.example.ui.screens.displayTarget
 import com.example.ui.screens.displayTitle
 
@@ -26,6 +33,7 @@ private data class HabitTemplate(
 private val templates = listOf(
     HabitTemplate("深度思考", "每周2次", "独立推演并完成复述整理",
         HabitCadence(HabitPeriodType.WEEKLY, timesPerPeriod = 2, actionUnit = "题")),
+    HabitTemplate("按时吃药", "每天", "按医嘱服药", HabitCadence(HabitPeriodType.DAILY)),
     HabitTemplate("规律早睡", "每天", "娱乐应用累计不超 3 分钟",
         HabitCadence(HabitPeriodType.DAILY), HabitModuleType.EARLY_SLEEP),
     HabitTemplate("运动锻炼", "每周3次", "挑一项喜欢的运动，活动 30 分钟",
@@ -39,10 +47,11 @@ private val templates = listOf(
 )
 
 private val types = mapOf(
-    HabitModuleType.DEEP_THINKING to "普通习惯",
-    HabitModuleType.EARLY_SLEEP to "早睡核验",
-    HabitModuleType.DELAYED_REVIEW to "记忆抽查",
-    HabitModuleType.SPENDING_BUDGET to "预算控制"
+    HabitCompletionMode.MANUAL to "日常手动习惯（吃药/运动等）",
+    HabitCompletionMode.AUTO_DEEP_THINKING to "深度思考（完成思考题自动计次）",
+    HabitCompletionMode.AUTO_EARLY_SLEEP to "早睡核验（自动回溯手机使用）",
+    HabitCompletionMode.AUTO_DELAYED_REVIEW to "记忆抽查（通过30秒抽查计次）",
+    HabitCompletionMode.AUTO_SPENDING_BUDGET to "预算控制（核验账单截图计次）"
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -50,8 +59,9 @@ private val types = mapOf(
 internal fun HabitEditorSheet(
     habit: HabitRule,
     activeCount: Int,
-    onSave: (HabitRule) -> Unit,
-    onDismiss: () -> Unit
+    onSave: (HabitRule, HabitReminderConfig) -> Unit,
+    onDismiss: () -> Unit,
+    owner: String = "guest_local"
 ) {
     val editing = habit.id.isNotEmpty()
     val bench = !editing && activeCount >= 3
@@ -61,7 +71,14 @@ internal fun HabitEditorSheet(
         mutableStateOf(habit.displayTarget.removePrefix("${initial.formatSummary()} · ")
             .removePrefix("%02d:%02d - 06:30 ".format(habit.sleepCutoffHour, habit.sleepCutoffMinute)))
     }
-    var module by rememberSaveable { mutableStateOf(habit.resolvedModuleType()) }
+    var mode by rememberSaveable { mutableStateOf(if (editing) habit.completionMode() else HabitCompletionMode.MANUAL) }
+    val (module, domain) = when (mode) {
+        HabitCompletionMode.MANUAL -> HabitModuleType.DEEP_THINKING to "日常自律"
+        HabitCompletionMode.AUTO_DEEP_THINKING -> HabitModuleType.DEEP_THINKING to "深度思考"
+        HabitCompletionMode.AUTO_EARLY_SLEEP -> HabitModuleType.EARLY_SLEEP to "作息节律"
+        HabitCompletionMode.AUTO_DELAYED_REVIEW -> HabitModuleType.DELAYED_REVIEW to "记忆巩固"
+        HabitCompletionMode.AUTO_SPENDING_BUDGET -> HabitModuleType.SPENDING_BUDGET to "理性消费"
+    }
     var period by rememberSaveable { mutableStateOf(initial.periodType) }
     var days by rememberSaveable { mutableStateOf(if (initial.periodDays > 1) initial.periodDays.toString() else "14") }
     var count by rememberSaveable { mutableIntStateOf(initial.timesPerPeriod) }
@@ -72,9 +89,22 @@ internal fun HabitEditorSheet(
     val numberOfDays = days.toIntOrNull() ?: 0
     val points = penalty.toIntOrNull() ?: 0
     val cadence = HabitCadence(period, if (custom) numberOfDays.coerceIn(2, 365) else 1, count, unit)
+    val context = LocalContext.current
+    val store = remember(context) { ReminderSettingsStore(context) }
+    val settings by store.settings.collectAsStateWithLifecycle(initialValue = ReminderSettings())
+    val configs by remember(owner) { store.configs(owner) }.collectAsStateWithLifecycle(initialValue = null)
+    val draft = habit.copy(moduleType = module.name, unit = cadence.encodeUnit(),
+        sleepCutoffHour = cutoff / 60, sleepCutoffMinute = cutoff % 60)
+    val defaultReminder = HabitReminderConfig.forHabit(draft, settings)
+    var reminderJson by rememberSaveable(mode, period) { mutableStateOf<String?>(null) }
+    val reminder = reminderJson?.let { HabitReminderConfig.read(org.json.JSONObject(it)) }
+        ?: configs?.get(habit.id)?.takeIf { initial.periodType == period || module == HabitModuleType.EARLY_SLEEP }
+        ?: defaultReminder
     val validDays = !custom || numberOfDays in 2..365
     val reward = if (editing && points == habit.penaltyPoints) habit.rewardPoints else points
-    val valid = title.isNotBlank() && points in 1..50 && validDays
+    val reservedTitle = mode == HabitCompletionMode.MANUAL && module == HabitModuleType.DEEP_THINKING &&
+        title.trim() in listOf("深度思考", "每日深度闭关一题")
+    val valid = title.isNotBlank() && !reservedTitle && points in 1..50 && validDays && (!editing || configs != null)
     val colors = MaterialTheme.colorScheme
     val typography = MaterialTheme.typography
     val numbers = KeyboardOptions(keyboardType = KeyboardType.Number)
@@ -97,9 +127,10 @@ internal fun HabitEditorSheet(
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = gap) {
                         templates.forEach { template ->
                             SuggestionChip(onClick = {
+                                reminderJson = null
                                 title = template.name
                                 description = template.description
-                                module = template.type
+                                mode = HabitRule(moduleType = template.type.name, domain = "", title = template.name, unit = template.cadence.actionUnit).completionMode()
                                 period = template.cadence.periodType
                                 days = if (period == HabitPeriodType.CUSTOM_DAYS) template.cadence.periodDays.toString() else "14"
                                 count = template.cadence.timesPerPeriod
@@ -112,14 +143,15 @@ internal fun HabitEditorSheet(
                 }
                 OutlinedTextField(title, { title = it.take(80) }, label = { Text("习惯名称") }, singleLine = true,
                     textStyle = typography.titleLarge, modifier = Modifier.fillMaxWidth().testTag("habit_title_input"))
+                if (reservedTitle) Text("请选择深度思考类型，或换一个日常习惯名称。", color = colors.error)
                 if (editing) {
-                    Text("习惯类型 · ${types[module] ?: "运动补打卡"}", color = colors.onSurfaceVariant, style = typography.bodyMedium)
+                    Text("习惯类型 · ${types[mode] ?: "运动补打卡"}", color = colors.onSurfaceVariant, style = typography.bodyMedium)
                 } else {
                     FlowRow(horizontalArrangement = gap) {
                         types.forEach { (type, label) ->
-                            FilterChip(module == type, {
-                                module = type
-                                unit = "次"
+                            FilterChip(mode == type, {
+                                mode = type
+                                unit = if (type == HabitCompletionMode.AUTO_DEEP_THINKING) "题" else "次"
                             }, label = { Text(label) })
                         }
                     }
@@ -179,6 +211,7 @@ internal fun HabitEditorSheet(
                     }
                     Text("熄灯到早上 06:30，娱乐应用累计不超 ${habit.sleepLimitMinutes} 分钟。", style = typography.bodySmall)
                 }
+                HabitReminderEditor(draft, reminder, settings.forcedModeEnabled) { reminderJson = it.json().toString() }
                 Text("奖惩分值", style = typography.titleMedium)
                 FlowRow(horizontalArrangement = gap) {
                     listOf(3 to "轻度", 5 to "标准", 10 to "严格").forEach { (value, label) ->
@@ -197,14 +230,15 @@ internal fun HabitEditorSheet(
                 val target = description.trim().ifBlank { cadence.formatSummary() }
                 onSave(habit.copy(
                     title = if (title == habit.displayTitle) habit.title else title.trim(),
-                    moduleType = module.name, status = if (bench) HabitStatus.BENCH_POOL.name else habit.status,
+                    domain = if (editing) habit.domain else domain,
+                    moduleType = if (editing) habit.moduleType else module.name, status = if (bench) HabitStatus.BENCH_POOL.name else habit.status,
                     targetDesc = if (module == HabitModuleType.EARLY_SLEEP)
                         "%02d:%02d - 06:30 %s".format(cutoff / 60, cutoff % 60, target).take(120) else target,
                     targetValue = if (keepQuantity) habit.targetValue else count,
                     unit = if (keepQuantity) habit.unit else cadence.encodeUnit(),
                     penaltyPoints = points, rewardPoints = reward,
                     sleepCutoffHour = cutoff / 60, sleepCutoffMinute = cutoff % 60
-                ))
+                ), reminder)
             }, enabled = valid, modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp).heightIn(min = 52.dp)
                 .testTag("save_habit_button")) {
                 Text(when {
@@ -215,4 +249,86 @@ internal fun HabitEditorSheet(
             }
         }
     }
+}
+
+@Composable
+private fun HabitReminderEditor(
+    habit: HabitRule, config: HabitReminderConfig, forceEnabled: Boolean, change: (HabitReminderConfig) -> Unit
+) {
+    val context = LocalContext.current
+    val gap = Arrangement.spacedBy(8.dp)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("提醒时间", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+        Switch(config.enabled, { change(config.copy(enabled = it)) })
+    }
+    if (!config.enabled) return
+    if (habit.resolvedModuleType() == HabitModuleType.EARLY_SLEEP) {
+        FlowRow(horizontalArrangement = gap) {
+            for (minutes in listOf(30, 45, 60, 90)) {
+                FilterChip(config.mode == HabitReminderMode.BEFORE_SLEEP_CUTOFF && config.offsetMinutes == minutes,
+                    { change(config.copy(mode = HabitReminderMode.BEFORE_SLEEP_CUTOFF, offsetMinutes = minutes)) },
+                    label = { Text("提前 $minutes 分钟") })
+            }
+            FilterChip(config.mode == HabitReminderMode.DAILY_TIMES,
+                { change(config.copy(mode = HabitReminderMode.DAILY_TIMES)) }, label = { Text("固定时间") })
+        }
+    }
+    when (config.mode) {
+        HabitReminderMode.BEFORE_SLEEP_CUTOFF -> {
+            val time = java.text.SimpleDateFormat("HH:mm", java.util.Locale.US).format(java.util.Date(config.triggers(habit).first()))
+            Text("每天 $time 提醒，随熄灯时间调整。")
+        }
+        HabitReminderMode.DAILY_TIMES -> {
+            FlowRow(horizontalArrangement = gap) {
+                config.times.forEachIndexed { index, (hour, minute) ->
+                    OutlinedButton({
+                        TimePickerDialog(context, { _, h, m ->
+                            val times = config.times.toMutableList()
+                            times[index] = h to m
+                            change(config.copy(times = times.distinct().sortedBy { it.first * 60 + it.second }))
+                        }, hour, minute, true).show()
+                    }) { Text("%02d:%02d".format(hour, minute)) }
+                    if (config.times.size > 1) TextButton({
+                        change(config.copy(times = config.times.filterIndexed { i, _ -> i != index }))
+                    }) { Text("移除") }
+                }
+                if (config.times.size < 3) TextButton({
+                    val next = listOf(20 to 0, 12 to 0, 8 to 0).first { it !in config.times }
+                    change(config.copy(times = (config.times + next).sortedBy { it.first * 60 + it.second }))
+                }) { Text("添加时间") }
+            }
+        }
+        HabitReminderMode.WEEKLY_BUFFER, HabitReminderMode.PERIOD_END_BUFFER -> {
+            if (config.mode == HabitReminderMode.WEEKLY_BUFFER) {
+                FlowRow(horizontalArrangement = gap) {
+                    "一二三四五六日".forEachIndexed { i, day ->
+                        val value = (i + 1) % 7 + 1
+                        FilterChip(config.dayOfWeek == value, { change(config.copy(dayOfWeek = value)) },
+                            label = { Text("周$day") })
+                    }
+                }
+            } else {
+                val cadence = HabitCadence.fromHabit(habit)
+                val max = if (cadence.periodType == HabitPeriodType.MONTHLY) 27 else cadence.periodDays - 1
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton({ change(config.copy(daysBeforeEnd = config.daysBeforeEnd - 1)) },
+                        enabled = config.daysBeforeEnd > 0) { Text("−") }
+                    Text("截止前 ${config.daysBeforeEnd} 天")
+                    TextButton({ change(config.copy(daysBeforeEnd = config.daysBeforeEnd + 1)) },
+                        enabled = config.daysBeforeEnd < max) { Text("+") }
+                }
+            }
+            OutlinedButton({
+                TimePickerDialog(context, { _, h, m -> change(config.copy(hour = h, minute = m)) },
+                    config.hour, config.minute, true).show()
+            }) { Text("%02d:%02d".format(config.hour, config.minute)) }
+            Text("本周期已达标时自动跳过。", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+    Row(horizontalArrangement = gap) {
+        FilterChip(!config.forced, { change(config.copy(forced = false)) }, label = { Text("普通通知") })
+        FilterChip(config.forced, { change(config.copy(forced = true)) }, label = { Text("强制响铃") })
+    }
+    if (config.forced && !forceEnabled) Text("请在提醒设置中开启强制通知模式，开启前只发普通通知。",
+        style = MaterialTheme.typography.bodySmall)
 }

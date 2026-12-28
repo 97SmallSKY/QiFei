@@ -8,7 +8,7 @@ import com.example.data.AppDiagnosticLogger
 import com.example.data.DiagnosticEvent
 
 internal enum class ReminderKind(val title: String) {
-    BEDTIME("早睡提醒"), HABIT("晚间习惯提醒"), REVIEW("30 秒记忆抽查"),
+    BEDTIME("早睡提醒"), HABIT("晚间习惯提醒"), HABIT_ITEM("习惯提醒"), REVIEW("30 秒记忆抽查"),
     TEST("启悱强制闹铃测试"), TEST_GENTLE("启悱普通通知测试")
 }
 
@@ -26,6 +26,8 @@ internal data class Reminder(val kind: ReminderKind, val id: String = "", val re
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
 
     companion object {
+        fun habit(id: String, slot: Int) = Reminder(ReminderKind.HABIT_ITEM, "$id:$slot")
+
         const val OPEN = "com.example.notify.OPEN"
 
         // 只用于应用内部的接收器和锁屏页。主界面单独处理外部导航。

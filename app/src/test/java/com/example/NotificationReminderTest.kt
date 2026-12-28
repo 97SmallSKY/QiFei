@@ -38,6 +38,8 @@ import com.example.domain.HabitStatus
 import com.example.domain.ReviewStatus
 import com.example.notify.QiFeiNotificationManager
 import com.example.notify.Reminder
+import com.example.notify.HabitReminderConfig
+import com.example.notify.HabitReminderMode
 import com.example.notify.ReminderAlarmReceiver
 import com.example.notify.ReminderKind
 import com.example.notify.ReminderScheduler
@@ -86,6 +88,54 @@ class NotificationReminderTest {
     @Before
     fun resetSettings() {
         runBlocking { context.reminderData.edit { it.clear() } }
+    }
+
+    @Test
+    fun sleepTracksCutoffAndWeeklyAndPeriodRemindersUseCalendarDays() {
+        fun at(day: Int, h: Int, m: Int = 0) = Calendar.getInstance().apply {
+            clear()
+            set(2026, Calendar.DECEMBER, day, h, m)
+        }.timeInMillis
+        val monday = at(21, 7)
+        val sleep = HabitRule(id = "sleep", moduleType = "EARLY_SLEEP", sleepCutoffHour = 23, sleepCutoffMinute = 30)
+        val config = HabitReminderConfig.forHabit(sleep)
+        assertEquals(listOf(at(21, 22, 30)), config.triggers(sleep, monday))
+        assertEquals(listOf(at(21, 23, 15)), config.triggers(sleep.copy(sleepCutoffHour = 0, sleepCutoffMinute = 15), monday))
+        val weekly = HabitRule(id = "think", title = "深度思考", moduleType = "DEEP_THINKING", unit = "题/周", targetValue = 2)
+        assertEquals(listOf(at(25, 19)), HabitReminderConfig.forHabit(weekly).triggers(weekly, monday))
+        val monthly = weekly.copy(unit = "题/月")
+        assertEquals(listOf(at(29, 19)), HabitReminderConfig.forHabit(monthly).triggers(monthly, monday))
+        val medicine = HabitRule(id = "med", title = "按时吃药", moduleType = "DEEP_THINKING", unit = "次/天")
+        assertEquals(listOf(at(21, 8)), HabitReminderConfig.forHabit(medicine).triggers(medicine, monday))
+        val multi = HabitReminderConfig(mode = HabitReminderMode.DAILY_TIMES, times = listOf(8 to 0, 12 to 0, 20 to 0))
+        assertEquals(listOf(at(22, 8), at(21, 12), at(21, 20)), multi.triggers(medicine, at(21, 9)))
+    }
+
+    @Test
+    fun itemAlarmsHaveSeparateSlotsAndSkipCompletedWeeksAtFireTime() = runBlocking {
+        shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val scheduler = ReminderScheduler(context)
+        val goals = listOf(HabitRule(id = "med", title = "按时吃药", moduleType = "DEEP_THINKING", unit = "次/天"),
+            HabitRule(id = "think", title = "深度思考", moduleType = "DEEP_THINKING", unit = "题/周", targetValue = 2))
+        val config = HabitReminderConfig(times = listOf(8 to 0, 12 to 0, 20 to 0))
+        scheduler.saveHabitReminder("guest_local", "med", config)
+        scheduler.updateReminders("guest_local", goals, setOf("think"), emptyList())
+        val queue = shadowOf(context.getSystemService(AlarmManager::class.java)!!)
+        val items = queue.scheduledAlarms.map { Reminder.from(shadowOf(it.operation).savedIntent) }
+            .filter { it.kind == ReminderKind.HABIT_ITEM }
+        assertEquals(4, items.distinct().size)
+        val scheduled = queue.scheduledAlarms.toList()
+        scheduler.updateReminders("guest_local", goals.map { it.copy(recentSuccesses = 1) }, setOf("think"), emptyList())
+        assertEquals(scheduled, queue.scheduledAlarms.toList())
+        val notifications = context.getSystemService(NotificationManager::class.java)!!
+        val weekly = items.single { it.id.startsWith("think:") }
+        scheduler.fire(weekly, false)
+        assertTrue(notifications.activeNotifications.isEmpty())
+        scheduler.updateReminders("guest_local", goals, emptySet(), emptyList())
+        scheduler.fire(weekly, false)
+        assertTrue(notifications.activeNotifications.single().notification.extras.getString(Notification.EXTRA_TEXT)!!.contains("0/2"))
+        scheduler.updateReminders(null, null, emptySet(), null)
+        assertTrue(queue.scheduledAlarms.isEmpty())
     }
 
     @Test

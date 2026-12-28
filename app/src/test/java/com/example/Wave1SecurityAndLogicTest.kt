@@ -134,6 +134,55 @@ class Wave1SecurityAndLogicTest {
     )
 
     @Test
+    fun preSleepAndLateAppsAreClippedNamedAndSummarizedAcrossMidnight() {
+        val cutoff = Calendar.getInstance().apply { clear(); set(2026, 11, 27, 23, 30) }.timeInMillis
+        val samples = mutableListOf<UsageEventSample>()
+        fun session(pkg: String, from: Int, to: Int) {
+            samples += UsageEventSample(pkg, Event.ACTIVITY_RESUMED, cutoff + from * 60_000L)
+            samples += UsageEventSample(pkg, Event.ACTIVITY_PAUSED, cutoff + to * 60_000L)
+        }
+        session("tv.danmaku.bili", -110, -52)
+        session("com.tencent.mm", -19, 0)
+        session("com.android.launcher3", 0, 44)
+        session("com.ss.android.ugc.aweme", 44, 72)
+        val report = EarlySleepBacktrackVerifier.computeSleepAuditFromSamples(samples, cutoff,
+            cutoff + 7 * 3600_000L, context.packageName, 3, "23:30 – 06:30")
+        assertEquals("22:00–23:30", report.preSleepWindowLabel)
+        assertEquals(listOf("哔哩哔哩", "微信"), report.preSleepApps.map { it.appName })
+        assertEquals(38, report.preSleepApps.first().minutes)
+        assertEquals("抖音", report.lateApps.single().appName)
+        assertEquals(1680L, report.totalActiveSeconds)
+        assertEquals(72, report.delayMinutes)
+        assertEquals("00:42", report.lastActiveTimeLabel)
+        assertTrue(report.summary.contains("1 小时 12 分钟"))
+        assertTrue(report.summary.contains("微信"))
+        assertTrue(report.summary.contains("抖音"))
+        assertTrue(report.summary.contains("00:42"))
+    }
+
+    @Test
+    fun foregroundSummaryPersistsOnlyLocallyWithoutSettling() = runBlocking {
+        val local = LocalPrivacySandbox(context, "silent")
+        val vm = QiFeiViewModel(context, "游客", repository, privacySandbox = local)
+        vm.profileState.first { it is DataState.Success && it.data != null }
+        vm.habitsState.first { it is DataState.Success && it.data.isNotEmpty() }
+        shadowOf(context.getSystemService(AppOpsManager::class.java)).setMode(
+            AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName, AppOpsManager.MODE_ALLOWED)
+        val morning = Calendar.getInstance().apply { clear(); set(2026, 11, 28, 7, 0) }.timeInMillis
+        withTimeout(5000) { vm.refreshSleepInsight(morning).join() }
+        val insight = requireNotNull(LocalPrivacySandbox(context, "silent").sleepInsight("2026-12-28").first())
+        assertEquals("2026-12-28", insight.dateKey)
+        assertEquals(0, insight.delayMinutes)
+        assertTrue(insight.briefSummary.contains("按时"))
+        assertNull(LocalPrivacySandbox(context, "other").sleepInsight(insight.dateKey).first())
+        assertNull(vm.feedback.value.bannerMessage)
+        assertNull(vm.feedback.value.errorMessage)
+        vm.viewModelScope.cancel()
+        assertNull(local.lastSleepAuditDate.first())
+        assertTrue(repository.observeLedger().first().isEmpty())
+    }
+
+    @Test
     fun preWindowUseIsClippedAndStoppedClosesSessionWithoutPause() {
         val report = audit(
             UsageEventSample("app.earlier", Event.ACTIVITY_RESUMED, bedtime - 600_000),

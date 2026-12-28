@@ -33,12 +33,28 @@ import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+
+internal fun streakSelection(today: Int, days: List<String>, reversals: Set<String>): Pair<Int?, String> {
+    val daily = dailyLedgerId(today)
+    var next = daily
+    for (id in days) {
+        val day = id.streakDay()
+        if ("undo_$id" !in reversals) return day to next
+        if (day == today && next == daily) {
+            val sequence = (id.substringAfter("_redo_", "0").toIntOrNull() ?: 0) + 1
+            next = "${daily}_redo_" + sequence.toString().padStart(8, '0')
+        }
+    }
+    return null to next
+}
 
 data class GuestImport(val count: Int, val habitIds: Map<String, String>)
 
@@ -299,21 +315,28 @@ class QiFeiRepository(
 
     // 账本只追加。已撤销的首笔不能占住当天连胜，再次打卡时使用新的日账编号。
     private suspend fun CollectionReference.streakWindow(today: Int): Pair<Int?, DocumentReference> {
-        val dailyId = dailyLedgerId(today)
-        var daily = document(dailyId)
         val ordered = orderBy(FieldPath.documentId(), Query.Direction.DESCENDING)
-            .endAt("day_00000000").limit(1)
-        var query = ordered.startAt("day_99999999")
-        while (true) {
-            val last = query.get(Source.SERVER).await().documents.firstOrNull() ?: return null to daily
-            val day = last.id.streakDay()
-            if (!document("undo_${last.id}").get(Source.SERVER).await().exists()) return day to daily
-            if (day == today && daily.id == dailyId) {
-                val sequence = (last.id.substringAfter("_redo_", "0").toIntOrNull() ?: 0) + 1
-                daily = document("${dailyId}_redo_" + sequence.toString().padStart(8, '0'))
+        val days = mutableListOf<String>()
+        val reversals = mutableSetOf<String>()
+        var selection: Pair<Int?, String>
+        do {
+            // 两个查询从同一条日账之后开始。每条日账最多有一条撤销记录。
+            val cursor = days.lastOrNull()
+            val page = coroutineScope {
+                val undo = async {
+                    val query = if (cursor == null) ordered.startAt("undo_day_99999999")
+                        else ordered.startAfter("undo_$cursor")
+                    query.endAt("undo_day_00000000").limit(24).get(Source.SERVER).await().documents
+                }
+                val query = if (cursor == null) ordered.startAt("day_99999999") else ordered.startAfter(cursor)
+                val entries = query.endAt("day_00000000").limit(12).get(Source.SERVER).await().documents
+                undo.await().mapTo(reversals) { it.id }
+                entries
             }
-            query = ordered.startAfter(last)
-        }
+            page.mapTo(days) { it.id }
+            selection = streakSelection(today, days, reversals)
+        } while (selection.first == null && page.size == 12)
+        return selection.first to document(selection.second)
     }
 
     override suspend fun applyRuleScoreChange(

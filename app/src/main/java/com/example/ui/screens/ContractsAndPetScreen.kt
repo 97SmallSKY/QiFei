@@ -100,6 +100,8 @@ import com.example.domain.DebtStatus
 import com.example.domain.DelayedReviewItem
 import com.example.domain.ExerciseType
 import com.example.domain.GoalCalibrationEngine
+import com.example.domain.HabitCompletionMode
+import com.example.domain.completionMode
 import com.example.domain.HabitCadence
 import com.example.domain.HabitModuleType
 import com.example.domain.HabitRule
@@ -112,6 +114,7 @@ import com.example.domain.ScoreLedgerEntry
 import com.example.domain.ThemeState
 import com.example.domain.UserProfile
 import com.example.domain.sleepLimitMinutes
+import com.example.notify.HabitReminderConfig
 import com.example.ui.components.HabitEditorSheet
 import com.example.ui.components.UsageAccessGuideDialog
 import com.example.ui.components.openUsageAccessSettings
@@ -141,8 +144,8 @@ fun ContractsAndPetScreen(
     onRunEarlySleepAudit: (HabitRule) -> Unit,
     onRecordHabitSuccess: (HabitRule) -> Unit,
     onRecordHonestSlip: (HabitRule) -> Unit,
-    onCreateHabit: (String, String, HabitModuleType, String, Int, String, Int, Int, Int, Boolean) -> Unit,
-    onEditHabit: (HabitRule, String, String, Int, String, Int, Int, Int) -> Unit,
+    onCreateHabit: (String, String, HabitModuleType, String, Int, String, Int, Int, Int, Boolean, HabitReminderConfig) -> Unit,
+    onEditHabit: (HabitRule, String, String, Int, String, Int, Int, Int, HabitReminderConfig) -> Unit,
     onDeleteHabit: (String) -> Unit,
     onCheckHabitCalibration: (HabitRule) -> Unit,
     onSetHabitStatus: (HabitRule, HabitStatus) -> Unit,
@@ -162,16 +165,34 @@ fun ContractsAndPetScreen(
     completedIds: Set<String> = emptySet(),
     fullLedger: StateFlow<DataState<List<ScoreLedgerEntry>>>? = null,
     periodProgress: Map<String, PeriodProgress> = emptyMap(),
+    pendingIds: Set<String> = emptySet(),
     undoableIds: Set<String> = emptySet(),
     onUndo: (String) -> Unit = {},
     onCreateReviewWithAlarm: (String, String, String, Int) -> Unit = onCreateDelayedReview,
     journal: JournalAndGoalStore? = null,
     goalClock: Long = System.currentTimeMillis(),
     requestedGoals: Boolean = false,
-    onGoalsOpened: () -> Unit = {}
+    onGoalsOpened: () -> Unit = {},
+    onThink: () -> Unit = {},
+    sleepSandbox: com.example.data.LocalPrivacySandbox? = null,
+    reminderOwner: String = "guest_local"
 ) {
     val context = LocalContext.current
     val qiFeiColors = LocalQiFeiColors.current
+    val insightDate = remember(goalClock) {
+        val end = java.util.Calendar.getInstance().apply {
+            timeInMillis = goalClock
+            if (get(java.util.Calendar.HOUR_OF_DAY) * 60 + get(java.util.Calendar.MINUTE) < 390)
+                add(java.util.Calendar.DATE, -1)
+        }
+        java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(end.time)
+    }
+    val insight = remember(sleepSandbox, insightDate) { sleepSandbox?.sleepInsight(insightDate) }
+        ?.collectAsStateWithLifecycle(initialValue = null)?.value
+    val summary = insight?.briefSummary ?: lastSleepAudit?.takeIf {
+        it.insight == null || it.insight.dateKey == insightDate
+    }?.summary
+    val missed = insight?.violated ?: (lastSleepAudit?.violated == true)
 
     var goals by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(requestedGoals, requestedTool, requestedReviewId, calibrationDialog) {
@@ -287,18 +308,19 @@ fun ContractsAndPetScreen(
         HabitEditorSheet(
             habit = original,
             activeCount = activeCount,
-            onSave = { rule ->
+            owner = reminderOwner,
+            onSave = { rule, reminder ->
                 habitDraftId = null
                 if (original.id.isEmpty()) {
                     onCreateHabit(
                         rule.title, rule.domain, rule.resolvedModuleType(), rule.targetDesc, rule.targetValue,
                         rule.unit, rule.penaltyPoints, rule.sleepCutoffHour, rule.sleepCutoffMinute,
-                        rule.resolvedStatus() == HabitStatus.BENCH_POOL
+                        rule.resolvedStatus() == HabitStatus.BENCH_POOL, reminder
                     )
                 } else {
                     onEditHabit(
                         rule, rule.title, rule.targetDesc, rule.targetValue, rule.unit,
-                        rule.penaltyPoints, rule.sleepCutoffHour, rule.sleepCutoffMinute
+                        rule.penaltyPoints, rule.sleepCutoffHour, rule.sleepCutoffMinute, reminder
                     )
                 }
             },
@@ -389,6 +411,7 @@ fun ContractsAndPetScreen(
                 if (!expanded) continue
             }
             items(group, key = { "habit_${it.id}" }) { habit ->
+                val mode = habit.completionMode()
                 val active = habit.resolvedStatus() == HabitStatus.ACTIVE
                 val complete = habit.id in completedIds
                 val rate = (GoalCalibrationEngine.completionRate(habit) * 100).roundToInt()
@@ -404,6 +427,7 @@ fun ContractsAndPetScreen(
                                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 periodProgress[habit.id]?.let { HabitProgress(habit, it) }
+                                if (habit.id in pendingIds) Text("正在保存…", style = MaterialTheme.typography.bodySmall)
                             }
                             Box {
                                 IconButton(onClick = { menu = true }, modifier = Modifier.testTag("habit_menu_${habit.id}")) {
@@ -429,6 +453,7 @@ fun ContractsAndPetScreen(
                         if (active || habit.id in undoableIds) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
+                                    mode.hint?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                                     if (!complete) Text("近期完成率 $rate%", style = MaterialTheme.typography.bodySmall)
                                     if (!complete && diagnosis.action != CalibrationAction.NONE) {
                                         TextButton(onClick = { onCheckHabitCalibration(habit) },
@@ -437,7 +462,11 @@ fun ContractsAndPetScreen(
                                 }
                                 if (habit.id in undoableIds) TextButton(onClick = { onUndo(habit.id) },
                                     modifier = Modifier.testTag("habit_undo_${habit.id}")) { Text("撤销") }
-                                if (active && !complete) Button(onClick = { onRecordHabitSuccess(habit) },
+                                if (active && !complete && mode != HabitCompletionMode.MANUAL) {
+                                    VerificationButton(mode, {
+                                        if (hasUsagePerm) onRunEarlySleepAudit(habit) else tool = HabitTool.SLEEP
+                                    }, onThink) { tool = it }
+                                } else if (active && !complete) Button(onClick = { onRecordHabitSuccess(habit) },
                                     shape = MaterialTheme.shapes.small,
                                     modifier = Modifier.heightIn(min = 48.dp).testTag("habit_success_button_${habit.id}")) {
                                     Text("完成打卡 (+${habit.rewardPoints})")
@@ -463,8 +492,8 @@ fun ContractsAndPetScreen(
                             .padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text(entry.label)
-                                if (entry == HabitTool.SLEEP && lastSleepAudit != null) {
-                                    Text(lastSleepAudit.summary.displayText(), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                if (entry == HabitTool.SLEEP && summary != null) {
+                                    Text(summary.displayText(), maxLines = 1, overflow = TextOverflow.Ellipsis,
                                         style = MaterialTheme.typography.bodySmall)
                                 }
                             }
@@ -523,19 +552,24 @@ fun ContractsAndPetScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                if (lastSleepAudit != null) {
+                                if (summary != null) {
                                     Surface(
-                                        color = if (lastSleepAudit.violated) qiFeiColors.sealContainer else qiFeiColors.jadeContainer,
+                                        color = if (missed) qiFeiColors.sealContainer else qiFeiColors.jadeContainer,
                                         shape = MaterialTheme.shapes.small,
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Text(
-                                            text = lastSleepAudit.summary.displayText(),
+                                            text = summary.displayText(),
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = if (lastSleepAudit.violated) qiFeiColors.sealAccent else qiFeiColors.jadePositive,
+                                            color = if (missed) qiFeiColors.sealAccent else qiFeiColors.jadePositive,
                                             modifier = Modifier.padding(10.dp)
                                         )
                                     }
+                                }
+                                insight?.let {
+                                    Text("${it.dateKey} · 熄灯后有效使用 ${it.lateActiveSeconds / 60} 分 ${it.lateActiveSeconds % 60} 秒",
+                                        style = MaterialTheme.typography.labelMedium)
+                                    Text("按手机使用记录估算放下手机的时间，无法判断实际入睡时间。", style = MaterialTheme.typography.bodySmall)
                                 }
                                 if (!hasUsagePerm) {
                                     OutlinedButton(

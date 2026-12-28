@@ -48,6 +48,22 @@ class JournalGoalAndBackupTest {
     private val memo = QuickMemo("idea", "先做一个小实验", MemoMood.INSIGHT, tags = listOf("学习"), createdAtMs = 1, updatedAtMs = 1)
     private val goal = LongTermGoal("read", "阅读", "理解作者", createdAtMs = 1, updatedAtMs = 1)
 
+    @Test
+    fun optionalHabitRemindersRoundTripAndOldBackupsStayStrict() = runBlocking {
+        val before = backup.snapshot()
+        val id = before.data.habits.first().id
+        val custom = com.example.notify.HabitReminderConfig(times = listOf(8 to 0, 20 to 0))
+        val json = before.copy(habitReminders = mapOf(id to custom)).json()
+        backup.importBackupJson(json.toString(), BackupRestoreMode.REPLACE)
+        assertEquals(mapOf(id to custom), backup.snapshot().habitReminders)
+        val bad = JSONObject(json.toString())
+        bad.getJSONObject("habitReminders").getJSONObject(id).put("unknown", 1)
+        assertThrows(IllegalArgumentException::class.java) { parseBackup(bad.toString(), "guest_local") }
+        json.remove("habitReminders")
+        backup.importBackupJson(json.toString(), BackupRestoreMode.REPLACE)
+        assertTrue(backup.snapshot().habitReminders.isEmpty())
+    }
+
     @Before
     fun setup() = runBlocking {
         app.backupPreferences.edit { it.clear() }
