@@ -22,7 +22,7 @@ DEFAULT_CODEX_MODEL = os.getenv("QIFEI_DEFAULT_CODEX_MODEL", "")
 DEFAULT_GEMINI_MODEL = os.getenv("QIFEI_DEFAULT_GEMINI_MODEL", "gemini-2.5-flash")
 MODELS = ("gemini-cli", "gemini-2.5-flash", "gemini-2.5-pro", "codex-cli", "gpt-5.3-codex")
 SECRET = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\b(?:sk-|AIza|ya29\.)[\w.-]{16,}",
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|(?:sk-|AIza|ya29\.)[\w.-]{16,}",
     re.I | re.ASCII,
 )
 
