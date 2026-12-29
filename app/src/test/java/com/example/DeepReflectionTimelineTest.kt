@@ -23,7 +23,9 @@ import com.example.ai.AiProviderStore
 import com.example.ai.AiProviderType
 import com.example.ai.AiTask
 import com.example.data.LocalGuestQiFeiRepository
+import com.example.data.SocraticAiService
 import com.example.data.reflectionGuidanceAppendix
+import com.example.domain.MentorStyle
 import com.example.domain.ReflectionTimelineHelper
 import com.example.domain.SocraticSession
 import com.example.domain.SocraticStarterPrompts
@@ -43,6 +45,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
@@ -133,31 +136,62 @@ class DeepReflectionTimelineTest {
         }
     }
 
-    @Test
-    @OptIn(ExperimentalCoroutinesApi::class)
-    fun feynmanSubmissionUsesTheCurrentSessionsDomainInThePrompt() = runBlocking {
-        val context = ApplicationProvider.getApplicationContext<Context>()
+    private suspend fun webStore(context: Context): AiProviderStore {
         val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
         val store = AiProviderStore(context) { key }
         val web = AiProviderStore.templates.first { it.type == AiProviderType.WEB_BRIDGE }
         store.save(web)
         store.activate(web.id)
+        return store
+    }
+
+    @Test
+    fun explicitDomainGuidesBothHintAndFeynmanRequests() = runBlocking {
+        val service = SocraticAiService(webStore(ApplicationProvider.getApplicationContext()))
+        val title = "为什么没投简历？"
+        val draft = "我在点投递前关掉了页面，因为担心被拒绝。"
+        val style = MentorStyle.PEER_COMPANION
+        withTimeout(5_000) {
+            for (domain in listOf("反思与破局", "深度思考")) {
+                for (task in listOf(AiTask.HINT, AiTask.FEYNMAN)) {
+                    val pending = launch {
+                        if (task == AiTask.HINT) {
+                            service.assessEffortAndGenerateHint(title, domain, draft, "", SocraticState.HINT_L1, style, null)
+                        } else {
+                            service.evaluateFeynmanArticulation(title, "", draft, style, domain = domain)
+                        }
+                    }
+                    val request = service.webBridge.request.filterNotNull().first()
+                    assertEquals(task, request.task)
+                    assertEquals("$task · $domain", domain == "反思与破局", "明天可验证的最小一步" in request.prompt)
+                    request.cancel()
+                    pending.join()
+                }
+            }
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun feynmanSubmissionUsesTheCurrentSessionsDomainInThePrompt() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val store = webStore(context)
         Dispatchers.setMain(Dispatchers.Unconfined)
         val vm = QiFeiViewModel(context, "游客", LocalGuestQiFeiRepository(context), aiStore = store)
         try {
             withTimeout(5_000) {
                 vm.profileState.first { it is DataState.Success && it.data != null }
                 val draft = "我在点投递前关掉了页面，因为担心被拒绝。"
-                for (domain in listOf("深度思考", "反思与破局")) {
+                val guidanceTerms = listOf("情绪回避", "认知盲点", "明天可验证的最小一步")
+                for (domain in listOf("深度思考", "反思与破局", "深度思考")) {
                     val session = SocraticSession(id = domain, domain = domain, promptTitle = "为什么没投简历？",
                         state = SocraticState.FEYNMAN_POLISH.name)
                     vm.submitFeynmanArticulation(session, draft)
                     val request = vm.aiService.webBridge.request.filterNotNull().first()
                     assertEquals(AiTask.FEYNMAN, request.task)
                     assertTrue(draft in request.prompt)
-                    for (term in listOf("情绪回避", "认知盲点", "明天可验证的最小一步")) {
-                        assertEquals("$domain · $term", domain == "反思与破局", term in request.prompt)
-                    }
+                    val expected = if (domain == "反思与破局") guidanceTerms else emptyList()
+                    assertEquals(domain, expected, guidanceTerms.filter { it in request.prompt })
                     request.cancel()
                     vm.feedback.first { !it.aiBusy }
                 }
