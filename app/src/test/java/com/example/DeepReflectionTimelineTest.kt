@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.Context
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -16,6 +17,12 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.lifecycle.viewModelScope
+import androidx.test.core.app.ApplicationProvider
+import com.example.ai.AiProviderStore
+import com.example.ai.AiProviderType
+import com.example.ai.AiTask
+import com.example.data.LocalGuestQiFeiRepository
 import com.example.data.reflectionGuidanceAppendix
 import com.example.domain.ReflectionTimelineHelper
 import com.example.domain.SocraticSession
@@ -23,11 +30,23 @@ import com.example.domain.SocraticStarterPrompts
 import com.example.domain.SocraticState
 import com.example.ui.screens.SocraticStudioScreen
 import com.example.ui.theme.QiFeiTheme
+import com.example.viewmodel.DataState
+import com.example.viewmodel.QiFeiViewModel
 import com.google.firebase.Timestamp
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import javax.crypto.KeyGenerator
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -111,6 +130,41 @@ class DeepReflectionTimelineTest {
         }
         for (domain in SocraticStarterPrompts.byDomain.keys - "反思与破局") {
             assertEquals("", reflectionGuidanceAppendix(domain))
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun feynmanSubmissionUsesTheCurrentSessionsDomainInThePrompt() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val store = AiProviderStore(context) { key }
+        val web = AiProviderStore.templates.first { it.type == AiProviderType.WEB_BRIDGE }
+        store.save(web)
+        store.activate(web.id)
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        val vm = QiFeiViewModel(context, "游客", LocalGuestQiFeiRepository(context), aiStore = store)
+        try {
+            withTimeout(5_000) {
+                vm.profileState.first { it is DataState.Success && it.data != null }
+                val draft = "我在点投递前关掉了页面，因为担心被拒绝。"
+                for (domain in listOf("深度思考", "反思与破局")) {
+                    val session = SocraticSession(id = domain, domain = domain, promptTitle = "为什么没投简历？",
+                        state = SocraticState.FEYNMAN_POLISH.name)
+                    vm.submitFeynmanArticulation(session, draft)
+                    val request = vm.aiService.webBridge.request.filterNotNull().first()
+                    assertEquals(AiTask.FEYNMAN, request.task)
+                    assertTrue(draft in request.prompt)
+                    for (term in listOf("情绪回避", "认知盲点", "明天可验证的最小一步")) {
+                        assertEquals("$domain · $term", domain == "反思与破局", term in request.prompt)
+                    }
+                    request.cancel()
+                    vm.feedback.first { !it.aiBusy }
+                }
+            }
+        } finally {
+            vm.viewModelScope.cancel()
+            Dispatchers.resetMain()
         }
     }
 
