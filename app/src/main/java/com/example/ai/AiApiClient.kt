@@ -30,10 +30,10 @@ class AiApiException(message: String) : IOException(message)
 
 class AiApiClient(client: OkHttpClient = qifeiHttpClient) {
     private val http = client.newBuilder()
-        .callTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(90, TimeUnit.SECONDS)
         .connectTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
         .followRedirects(false)
         .followSslRedirects(false)
         .retryOnConnectionFailure(false)

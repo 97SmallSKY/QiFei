@@ -1,0 +1,10 @@
+ai.your-domain.com {
+    request_body {
+        max_size 10485760
+    }
+    reverse_proxy 127.0.0.1:8787 {
+        transport http {
+            response_header_timeout 120s
+        }
+    }
+}

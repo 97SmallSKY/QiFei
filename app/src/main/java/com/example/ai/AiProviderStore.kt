@@ -138,6 +138,8 @@ class AiProviderStore internal constructor(
                 "https://api.deepseek.com/v1", "deepseek-chat"),
             AiProfileConfig("gemini", "Google Gemini API", AiProviderType.GEMINI_API,
                 "https://generativelanguage.googleapis.com", "gemini-2.5-flash"),
+            AiProfileConfig("cli-gateway", "自建 CLI 网关（Codex / Gemini）", AiProviderType.OPENAI_COMPATIBLE,
+                "https://ai.example.com/v1", "gemini-2.5-flash"),
             AiProfileConfig("chatgpt-web", "ChatGPT / Codex 网页版", AiProviderType.WEB_BRIDGE, webUrl = "https://chatgpt.com"),
             AiProfileConfig("gemini-web", "Gemini 网页版", AiProviderType.WEB_BRIDGE, webUrl = "https://gemini.google.com"),
             AiProfileConfig("claude-web", "Claude 网页版", AiProviderType.WEB_BRIDGE, webUrl = "https://claude.ai"),

@@ -1,0 +1,25 @@
+[Unit]
+Description=Qifei private Codex and Gemini CLI gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=qifei
+Group=qifei
+WorkingDirectory=/opt/qifei-ai-gateway
+Environment=HOME=/home/qifei
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# root:root 0600
+EnvironmentFile=/etc/qifei-ai-gateway.env
+ExecStart=/usr/bin/python3 /opt/qifei-ai-gateway/gateway.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/home/qifei
+
+[Install]
+WantedBy=multi-user.target

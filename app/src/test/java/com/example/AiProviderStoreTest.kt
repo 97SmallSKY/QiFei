@@ -38,6 +38,15 @@ class AiProviderStoreTest {
     private val otherSecret = "test-only-gemini-token"
 
     @Test
+    fun cliGatewayPresetUsesOpenAiChatCompletions() {
+        val gateway = AiProviderStore.templates.single { it.id == "cli-gateway" }
+        assertEquals(AiProviderType.OPENAI_COMPATIBLE, gateway.type)
+        assertEquals("自建 CLI 网关（Codex / Gemini）", gateway.name)
+        assertEquals("https://ai.example.com/v1", gateway.baseUrl)
+        assertEquals("gemini-2.5-flash", gateway.model)
+    }
+
+    @Test
     fun googleAccountsReplaceConflictingRoutesWithoutChangingOtherSites() {
         val site = AiProviderStore.templates.single { it.id == "gemini-web" }
         for ((index, hint) in listOf("0", " 1 ", "u/2", "/u/3").withIndex()) {
@@ -133,7 +142,7 @@ class AiProviderStoreTest {
         assertEquals(listOf(builtin), store.profiles.value)
         assertEquals(builtin, store.active.value)
         assertFalse(file.exists())
-        assertEquals(8, AiProviderStore.templates.map { it.id }.distinct().size)
+        assertEquals(9, AiProviderStore.templates.map { it.id }.distinct().size)
         AiProviderStore.templates.forEach { it.validated() }
 
         store.save(api, secret)

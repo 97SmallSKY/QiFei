@@ -60,10 +60,10 @@ class AiApiClientTest {
     fun chatCompletionsUsesTheConfiguredPathModelAndJsonForTextAndVision() = runBlocking {
         var calls = 0
         val client = AiApiClient(OkHttpClient.Builder().addInterceptor { chain ->
-            assertEquals(TimeUnit.SECONDS.toNanos(30), chain.call().timeout().timeoutNanos())
+            assertEquals(TimeUnit.SECONDS.toNanos(90), chain.call().timeout().timeoutNanos())
             assertEquals(30_000, chain.connectTimeoutMillis())
             assertEquals(30_000, chain.writeTimeoutMillis())
-            assertEquals(30_000, chain.readTimeoutMillis())
+            assertEquals(90_000, chain.readTimeoutMillis())
             val request = chain.request()
             assertEquals("https://chat.example.invalid/v1/chat/completions", request.url.toString())
             assertEquals("Bearer $credential", request.header("Authorization"))

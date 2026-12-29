@@ -1,0 +1,18 @@
+# 放入 nginx.conf 的 http 区块或 http 区块包含的 conf.d 目录。
+server {
+    listen 443 ssl;
+    server_name ai.your-domain.com;
+
+    ssl_certificate     /etc/letsencrypt/live/ai.your-domain.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/ai.your-domain.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    client_max_body_size 10m;
+    access_log off;
+    location / {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_set_header Host $host;
+        proxy_set_header Authorization $http_authorization;
+        proxy_read_timeout 120s;
+    }
+}
