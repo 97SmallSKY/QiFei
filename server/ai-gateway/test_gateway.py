@@ -213,11 +213,20 @@ class GatewayTests(unittest.TestCase):
 
     @patch("subprocess.run")
     def test_secret_echo_and_invalid_json_are_discarded(self, run):
-        for secret in (TOKEN, "-----BEGIN OPENSSH PRIVATE KEY-----", "sk-proj-123456789012345678901234"):
-            run.return_value = subprocess.CompletedProcess([], 0, secret.encode())
-            status, data = self.chat()
-            self.assertEqual(status, 502)
-            self.assertNotIn(secret, str(data))
+        api_key = "sk-proj-123456789012345678901234"
+        for prefix, secret in (
+            ("", TOKEN),
+            ("", "-----BEGIN OPENSSH PRIVATE KEY-----"),
+            ("", api_key),
+            ("你的密钥是", api_key),
+            ("", "-----BEGIN PGP PRIVATE KEY BLOCK-----"),
+        ):
+            with self.subTest(prefix=prefix, secret=secret):
+                output = json.dumps({"response": prefix + secret}).encode()
+                run.return_value = subprocess.CompletedProcess([], 0, output)
+                status, data = self.chat()
+                self.assertEqual(status, 502)
+                self.assertNotIn(secret, str(data))
         run.return_value = subprocess.CompletedProcess([], 0, b"not JSON")
         self.assertEqual(self.chat(response_format={"type": "json_object"})[0], 502)
 
