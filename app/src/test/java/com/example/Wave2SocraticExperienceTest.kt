@@ -95,14 +95,15 @@ class Wave2SocraticExperienceTest {
     @Test
     fun everyStudioDomainOffersDistinctOpenQuestions() {
         val prompts = SocraticStarterPrompts.byDomain
-        assertEquals(listOf("深度思考", "算法与系统", "语言与表达", "经济学与决策", "哲思与写作"), prompts.keys.toList())
+        assertEquals(listOf("深度思考", "反思与破局", "算法与系统", "语言与表达", "经济学与决策", "哲思与写作"), prompts.keys.toList())
         val all = prompts.values.flatten()
         assertEquals(all.size, all.distinct().size)
         prompts.forEach { (domain, questions) ->
             assertTrue(domain, questions.size in 2..3)
             questions.forEach { question ->
                 assertTrue(question, question.length in 12..200 && question.endsWith("？"))
-                assertTrue(question, listOf("怎样", "如何", "为什么", "哪些", "什么").any { it in question })
+                val reflectiveChoice = domain == "反思与破局" && "，是" in question && "，还是" in question
+                assertTrue(question, reflectiveChoice || listOf("怎样", "如何", "为什么", "哪些", "什么").any { it in question })
                 assertFalse(question, listOf("答案", "解法", "提示", "解析").any { it in question })
             }
         }

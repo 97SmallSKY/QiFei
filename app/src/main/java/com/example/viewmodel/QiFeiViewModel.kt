@@ -657,6 +657,7 @@ class QiFeiViewModel(
         launchAi("正在检查复述，整理笔记…") {
             val res = aiService.evaluateFeynmanArticulation(
                 promptTitle = session.promptTitle,
+                domain = session.domain,
                 originalStuckPoint = session.stuckPoint.ifBlank { session.draftText.take(200) },
                 feynmanDraft = feynmanText.ifBlank { "（已提交语音口述复述）" },
                 mentorStyle = profile.resolvedMentorStyle(),
