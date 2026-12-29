@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.os.SystemClock
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -60,8 +62,10 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
@@ -78,6 +82,7 @@ import com.example.domain.CrystallizationCard
 import com.example.domain.DifficultyTrack
 import com.example.domain.MentorStyle
 import com.example.domain.MultimodalClue
+import com.example.domain.ReflectionTimelineHelper
 import com.example.domain.SocraticSession
 import com.example.domain.SocraticStarterPrompts
 import com.example.domain.SocraticState
@@ -87,8 +92,9 @@ import com.example.domain.reforgeId
 import com.example.ui.components.RichMarkdownBlockEditor
 import com.example.ui.components.RichMarkdownViewer
 import com.example.ui.components.rememberVoiceCapture
-import com.example.ui.theme.EmberGlow
 import com.example.ui.theme.LocalQiFeiColors
+import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Locale
 import kotlinx.coroutines.delay
 
@@ -189,11 +195,23 @@ fun SocraticStudioScreen(
                 IconButton(onClick = { showMenu = true }, modifier = Modifier.testTag("session_menu")) {
                     Icon(Icons.Filled.MoreHoriz, "更多练习操作")
                 }
-                DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false },
+                    modifier = Modifier.widthIn(min = 248.dp)) {
                     DropdownMenuItem(text = { Text("新建练习") }, onClick = { selectedId = null; showMenu = false })
+                    val dateFormat = remember { SimpleDateFormat("M月d日", Locale.CHINA) }
                     unfinished.forEach { session ->
+                        val date = session.createdAt?.let { dateFormat.format(it.toDate()) }
+                        val stage = if (session.resolvedState() == SocraticState.FEYNMAN_POLISH) "待复述" else "探索中"
+                        val subtitle = listOfNotNull(date, session.domain, stage).joinToString(" · ")
                         DropdownMenuItem(
-                            text = { Text(session.promptTitle.practiceTitle, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                            text = {
+                                Column(Modifier.padding(vertical = 4.dp)) {
+                                    Text(session.promptTitle.practiceTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    Text(subtitle, Modifier.clearAndSetSemantics { stateDescription = subtitle },
+                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            },
                             onClick = { selectedId = session.id; showMenu = false },
                             modifier = Modifier.testTag("session_${session.id}")
                         )
@@ -209,6 +227,7 @@ fun SocraticStudioScreen(
         if (activeSession == null) {
             workspaces.SaveableStateProvider("new_challenge") {
                 var domain by rememberSaveable { mutableStateOf(SocraticStarterPrompts.byDomain.keys.first()) }
+                val reflection = ReflectionTimelineHelper.isReflectionDomain(domain)
                 var questionText by rememberSaveable { mutableStateOf("") }
                 var track by rememberSaveable { mutableStateOf(DifficultyTrack.REGULAR) }
                 var domainMenu by remember { mutableStateOf(false) }
@@ -227,9 +246,11 @@ fun SocraticStudioScreen(
                         }
                         controls()
                     }
-                    Text("今天想弄懂什么问题？", style = MaterialTheme.typography.headlineMedium)
+                    Text(if (reflection) "最近卡在哪件事上？" else "今天想弄懂什么问题？", style = MaterialTheme.typography.headlineMedium)
                     OutlinedTextField(questionText, { questionText = it.take(200) },
-                        placeholder = { Text("写下问题，或选择下方推荐题") }, minLines = 3,
+                        placeholder = {
+                            Text(if (reflection) "写下一直没做成的事（如投简历、准备面试），或选下方切口" else "写下问题，或选择下方推荐题")
+                        }, minLines = 3,
                         shape = MaterialTheme.shapes.medium,
                         modifier = Modifier.fillMaxWidth().testTag("challenge_prompt_input"))
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -241,7 +262,7 @@ fun SocraticStudioScreen(
                     Button(onClick = { onStartSession(domain, questionText.trim(), track, "") },
                         enabled = questionText.isNotBlank() && !aiBusy, shape = MaterialTheme.shapes.small,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp).testTag("start_socratic_session_button")) {
-                        Text("开始独立思考")
+                        Text(if (reflection) "开始自我反思" else "开始独立思考")
                     }
                     Text("推荐题", Modifier.fillMaxWidth(), style = MaterialTheme.typography.titleMedium)
                     val teaser = cards.firstOrNull { it.domain == domain }?.tomorrowTeaser?.takeIf { it.isNotBlank() }
@@ -297,6 +318,7 @@ private fun ColumnScope.ActiveSocraticWorkspace(
 ) {
     val qiFeiColors = LocalQiFeiColors.current
     val state = session.resolvedState()
+    val reflection = ReflectionTimelineHelper.isReflectionDomain(session.domain)
     val step = session.stepIndex
     var draftText by rememberSaveable(session.id) { mutableStateOf(session.draftText) }
     var stuckPoint by rememberSaveable(session.id) { mutableStateOf(session.stuckPoint) }
@@ -400,7 +422,29 @@ private fun ColumnScope.ActiveSocraticWorkspace(
     }
     Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        RichMarkdownViewer(session.promptTitle.practiceTitle, Modifier.semantics(mergeDescendants = true) { heading() }, style = MaterialTheme.typography.titleLarge)
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            RichMarkdownViewer(session.promptTitle.practiceTitle, Modifier.semantics(mergeDescendants = true) { heading() }, style = MaterialTheme.typography.titleLarge)
+            var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+            LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { nowMs = System.currentTimeMillis() }
+            LaunchedEffect(nowMs) {
+                val midnight = Calendar.getInstance().apply {
+                    timeInMillis = nowMs
+                    add(Calendar.DATE, 1)
+                    set(Calendar.HOUR_OF_DAY, 0)
+                    set(Calendar.MINUTE, 0)
+                    set(Calendar.SECOND, 0)
+                    set(Calendar.MILLISECOND, 0)
+                }
+                delay(midnight.timeInMillis - nowMs)
+                nowMs = System.currentTimeMillis()
+            }
+            val meta = remember(session.createdAt, session.updatedAt, nowMs) {
+                ReflectionTimelineHelper.formatSessionMeta(session.createdAt?.toDate()?.time, session.updatedAt?.toDate()?.time, nowMs)
+            }
+            Text(if (reflection) "${session.domain} · $meta" else meta,
+                modifier = Modifier.testTag("session_created_meta"), style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
         if (state == SocraticState.ASSESSING_EFFORT && !aiBusy) {
             OutlinedButton(
                 onClick = { onResumeAssessment(session) },
@@ -439,10 +483,11 @@ private fun ColumnScope.ActiveSocraticWorkspace(
         }
 
         if (state != SocraticState.FEYNMAN_POLISH) {
-            ThoughtEditor("思考草稿", "写下尝试过的办法和推理过程…", "socratic_draft_input", draftText, {
+            val draftHint = if (reflection) "写下当时发生了什么，以及你的真实感受…" else "写下尝试过的办法和推理过程…"
+            ThoughtEditor("思考草稿", draftHint, "socratic_draft_input", draftText, {
                 draftText = it
                 draftChanged = true
-            })
+            }, allowAppend = true)
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("${effort.currentChars} / ${effort.minChars} 字", style = MaterialTheme.typography.labelMedium)
                 Text(
@@ -458,7 +503,7 @@ private fun ColumnScope.ActiveSocraticWorkspace(
             }
             Column {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val tags = listOf("概念边界不清", "反例推不出来", "不知从哪开始")
+                    val tags = ReflectionTimelineHelper.stuckPointSuggestions(session.domain)
                     val separator = if (stuckPoint.isBlank() || stuckPoint.last() in "、，。\n ") "" else "、"
                     tags.forEach { tag ->
                         val added = tag in stuckPoint
@@ -481,7 +526,9 @@ private fun ColumnScope.ActiveSocraticWorkspace(
                     draftChanged = true
                 },
                 label = { Text("卡在哪里？") },
-                placeholder = { Text("例如：推到第二步时，不知道为什么局部最优不能合并…") },
+                placeholder = {
+                    Text(if (reflection) "例如：改了三遍简历，点投递前却关掉了页面…" else "例如：推到第二步时，不知道为什么局部最优不能合并…")
+                },
                 minLines = 2,
                 modifier = Modifier.fillMaxWidth().testTag("socratic_stuck_input")
             )
@@ -592,11 +639,13 @@ private fun CandleFocusTimer(running: Boolean, elapsedMillis: () -> Long, onTogg
             if (running) delay(1000 - elapsed % 1000)
         } while (running)
     }
-    Surface(onClick = onToggle, shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer,
+    Surface(onClick = onToggle, shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerLow,
+        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.testTag("focus_timer")) {
         Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Filled.LocalFireDepartment, if (running) "暂停专注" else "继续专注",
-                tint = EmberGlow, modifier = Modifier.size(16.dp))
+                modifier = Modifier.size(16.dp))
             Text("%02d:%02d".format(Locale.US, seconds / 60, seconds % 60), style = MaterialTheme.typography.labelMedium)
         }
     }
@@ -605,13 +654,34 @@ private fun CandleFocusTimer(running: Boolean, elapsedMillis: () -> Long, onTogg
 @Composable
 private fun ThoughtEditor(
     label: String, placeholder: String, tag: String, value: String, change: (String) -> Unit,
-    voiceEnabled: Boolean = true, onRecording: (Boolean) -> Unit = {}
+    allowAppend: Boolean = false, voiceEnabled: Boolean = true, onRecording: (Boolean) -> Unit = {}
 ) {
     var full by rememberSaveable { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
     val editor: @Composable () -> Unit = {
         Row(Modifier.fillMaxWidth().padding(start = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(label, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = colors.primary)
+            if (allowAppend) Box {
+                var expanded by remember { mutableStateOf(false) }
+                val context = LocalContext.current
+                fun append(result: String) {
+                    expanded = false
+                    if (result == value) Toast.makeText(context, "草稿最多 4000 字，剩余空间不足", Toast.LENGTH_SHORT).show()
+                    else change(result)
+                }
+                TextButton(onClick = { expanded = true }, modifier = Modifier.testTag("draft_append_menu"),
+                    contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Text("+ 续记", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                }
+                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    DropdownMenuItem(text = { Text("插入此刻时间") },
+                        onClick = { append(ReflectionTimelineHelper.appendTimestampHeading(value, System.currentTimeMillis())) },
+                        modifier = Modifier.testTag("draft_insert_timestamp"))
+                    DropdownMenuItem(text = { Text("插入反思框架") },
+                        onClick = { append(ReflectionTimelineHelper.appendReflectionTemplate(value, System.currentTimeMillis())) },
+                        modifier = Modifier.testTag("draft_insert_reflection_template"))
+                }
+            }
             IconButton({ full = !full }) {
                 if (full) Icon(Icons.Default.FullscreenExit, "退出全屏")
                 else Icon(Icons.Default.Fullscreen, "全屏专注写作")

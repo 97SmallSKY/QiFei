@@ -16,6 +16,7 @@ import com.example.data.DiagnosticEvent.*
 import com.example.domain.MentorStyle
 import com.example.domain.MultimodalClue
 import com.example.domain.MultimodalSourceType
+import com.example.domain.ReflectionTimelineHelper
 import com.example.domain.SocraticState
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
@@ -42,6 +43,13 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONException
 import org.json.JSONObject
+
+internal fun reflectionGuidanceAppendix(domain: String): String {
+    if (!ReflectionTimelineHelper.isReflectionDomain(domain)) return ""
+    return "\n你是克制、诚实的心理与行动反思伙伴。不灌鸡汤，不说教，不替用户做人生决定。" +
+        "从用户的描述中辨认可能的合理化借口、情绪回避和认知盲点，用具体、温和的追问帮助用户把模糊焦虑拆成明天可验证的最小一步。" +
+        "只要诚实写出具体卡住的场景、真实感受或反复拖延的经过，就算有诚意，不要求学术推导或公式。"
+}
 
 private val ANSWER_MARKER = Regex(
     """(?:答案|摘要|总结|解答|概述|answer|summary)[\s*】\]]*(?:[：:=是为]|如下|\bis\b)|(?:全文|本文)的?(?:摘要|总结|概述)""",
@@ -425,7 +433,7 @@ class SocraticAiService(
                 请先判定用户是否真正动脑（若仅敷衍、抄题或胡乱填充则 sincere=false 并退回）；
                 同时检测是否流露明显焦躁崩溃情绪（frustrationDetected）。
                 若 sincere=true，生成严格符合目标层级的 hintText。
-                """.trimIndent()
+                """.trimIndent() + reflectionGuidanceAppendix(domain)
             )
         }
         return infer(AiTask.HINT, prompt, targetHintLevel = targetHintLevel, privateClue = clueContext) {
@@ -454,7 +462,8 @@ class SocraticAiService(
         originalStuckPoint: String,
         feynmanDraft: String,
         mentorStyle: MentorStyle,
-        audioBytes: ByteArray? = null
+        audioBytes: ByteArray? = null,
+        domain: String = ""
     ): FeynmanResult {
         val styleNote = if (mentorStyle == MentorStyle.STRICT_MASTER) {
             "【严师模式】严查跳跃、偷换概念或空泛词汇。"
@@ -476,7 +485,7 @@ class SocraticAiService(
                 任务：
                 1. 判断表述是否清晰无跳跃（clearEnough）。若仍有含糊，给出 1 个精准追问（probeQuestion）。
                 2. 无论是否通过，提前提炼：顿悟瞬间（ahaMoment）、润色后的清晰表述（polishedArticulation）以及利用蔡格尼克效应吸引明日回归的延伸问题引子（tomorrowTeaser）。
-                """.trimIndent()
+                """.trimIndent() + reflectionGuidanceAppendix(domain)
             )
         }
         return infer(AiTask.FEYNMAN, prompt, topic = promptTitle, parse = ::parseFeynman)

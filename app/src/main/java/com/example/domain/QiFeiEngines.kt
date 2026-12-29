@@ -1,7 +1,10 @@
 package com.example.domain
 
 import com.example.data.stripMediaAndMarkdownForPlainText
+import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.roundToInt
 
@@ -318,12 +321,60 @@ data class EffortProgress(
     val ready: Boolean get() = !isPerfunctory && currentChars >= minChars
 }
 
+object ReflectionTimelineHelper {
+    const val REFLECTION_DOMAIN = "反思与破局"
+
+    fun isReflectionDomain(domain: String): Boolean = domain == REFLECTION_DOMAIN
+
+    fun daysPondering(createdAtMs: Long, nowMs: Long): Int {
+        if (nowMs < createdAtMs) return 1
+        // 分别使用两个时刻的本地时差，避免夏令时切换让一天只有 23 或 25 小时。
+        val zone = Calendar.getInstance().timeZone
+        fun localDay(ms: Long) = Math.floorDiv(ms + zone.getOffset(ms), 86_400_000L)
+        return (localDay(nowMs) - localDay(createdAtMs)).toInt() + 1
+    }
+
+    private fun timestamp(ms: Long) = SimpleDateFormat("M月d日 HH:mm", Locale.CHINA).format(Date(ms))
+
+    fun formatSessionMeta(createdAtMs: Long?, updatedAtMs: Long?, nowMs: Long): String {
+        if (createdAtMs == null) return "草稿自动保存，可随时改天继续"
+        val saved = if (updatedAtMs != null && updatedAtMs - createdAtMs >= 60_000L) " · 已自动保存" else ""
+        return "始于 ${timestamp(createdAtMs)} · 第 ${daysPondering(createdAtMs, nowMs)} 天$saved"
+    }
+
+    private fun appendBlock(currentDraft: String, block: String): String {
+        if (currentDraft.isBlank()) return block
+        if (currentDraft.length + 2 + block.length > 4000) return currentDraft
+        return "$currentDraft\n\n$block"
+    }
+
+    fun appendTimestampHeading(currentDraft: String, nowMs: Long): String =
+        appendBlock(currentDraft, "### ${timestamp(nowMs)}\n")
+
+    fun appendReflectionTemplate(currentDraft: String, nowMs: Long): String =
+        appendBlock(currentDraft, """
+            ### ${timestamp(nowMs)} · 反思
+            - **我在逃避或害怕什么**：
+            - **可能忽略的盲点**：
+            - [ ] 明天 15 分钟最小一步：
+        """.trimIndent())
+
+    fun stuckPointSuggestions(domain: String): List<String> =
+        if (isReflectionDomain(domain)) listOf("害怕失败/被拒", "总想准备好再动", "不知第一步做什么")
+        else listOf("概念边界不清", "反例推不出来", "不知从哪开始")
+}
+
 object SocraticStarterPrompts {
     val byDomain = mapOf(
         "深度思考" to listOf(
             "两位同学看完同一组实验数据，却得出相反结论，你会怎样找出分歧从哪里开始？",
             "怎样设计一次小实验，分清自己真的学会了，还是只记住了例题？",
             "如果只能收集一条新证据，你会选什么来检验自己最确信的判断？"
+        ),
+        ReflectionTimelineHelper.REFLECTION_DOMAIN to listOf(
+            "一件事一直拖着没做成（如投简历、准备面试），我真正在逃避的那个具体瞬间是什么？",
+            "回看最近一次半途而废，是客观难度太高，还是我在用“还没准备好”掩盖对被拒绝的恐惧？",
+            "如果把现在卡住的事拆成明天 15 分钟能验证的最小一步，我为什么还是迟迟没动？"
         ),
         "算法与系统" to listOf(
             "抢票时两个人同时选中最后一个座位，怎样判断一次分配是否公平且正确？",
