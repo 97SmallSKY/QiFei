@@ -12,8 +12,10 @@ usage() {
   --notes 文本          发布说明，默认取最近 v* 标签之后的非合并提交
   --notes-file 路径     从公开文件读取发布说明，与 --notes 二选一，禁止使用项目 .env
   --apk-base-url URL    自建 HTTPS 下载目录，默认使用 GitHub 附件
+  --sync-aws            另将安装包和自建更新清单同步到 AWS
+  --aws-host HOST       指定 SSH 主机，默认 aws
   --skip-tests          跳过单元测试
-  --skip-publish        只在本地生成 dist/ 下的 APK 和 latest.json，不提交
+  --skip-publish        跳过 Git 提交和 GitHub 发布，显式指定 --sync-aws 时仍同步
   --overwrite           覆盖同名 APK 并更新标题和说明，已有不同名 APK 时退出
   --allow-dirty         允许未提交改动，不自动提交版本修改，只推送已有提交
   --dry-run             只预览，不修改文件、不构建、不推送
@@ -26,9 +28,10 @@ die() { printf '错误：%s\n' "$*" >&2; exit 1; }
 version='' code='' variant=debug title='' base_url='' notes_file=''
 unset notes
 skip_tests=0 skip_publish=0 overwrite=0 allow_dirty=0 dry_run=0
+sync_aws=0 aws_host=aws
 while (($#)); do
   case "$1" in
-    --version|--version-code|--variant|--title|--notes|--notes-file|--apk-base-url)
+    --version|--version-code|--variant|--title|--notes|--notes-file|--apk-base-url|--aws-host)
       [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 缺少参数"
       case "$1" in
         --version) version=$2 ;;
@@ -38,9 +41,11 @@ while (($#)); do
         --notes) notes=$2 ;;
         --notes-file) notes_file=$2 ;;
         --apk-base-url) base_url=$2 ;;
+        --aws-host) aws_host=$2 ;;
       esac
       shift ;;
     --skip-tests) skip_tests=1 ;;
+    --sync-aws) sync_aws=1 ;;
     --skip-publish) skip_publish=1 ;;
     --overwrite) overwrite=1 ;;
     --allow-dirty) allow_dirty=1 ;;
@@ -51,6 +56,7 @@ while (($#)); do
   shift
 done
 [[ $variant == debug || $variant == release ]] || die "构建类型只能为 debug 或 release"
+[[ $aws_host =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$ ]] || die "AWS 主机名无效"
 [[ -z $notes_file || -z ${notes:-} ]] || die "--notes 和 --notes-file 只能选一个"
 project_dir="$(dirname "$0")/.."
 if [[ -n $notes_file ]]; then
@@ -110,6 +116,8 @@ filename="QiFei-$tag-$variant.apk"
 DIST_APK="dist/$filename"
 base_url=${base_url:-$repo_url/releases/download/$tag}
 apk_url="${base_url%/}/$filename"
+aws_dir=/opt/qifei-log-collector/updates
+aws_url="https://43.163.106.82/qifei-logs/updates/$filename"
 assemble=assembleDebug
 if [[ $variant == release ]]; then assemble=assembleRelease; fi
 flags=(--no-daemon --no-configuration-cache)
@@ -130,6 +138,10 @@ if (( dry_run )); then
   echo "QIFEI_BUILD_TIME_MS=<构建时间毫秒> ./gradlew $assemble ${flags[*]}"
   echo "校验签名、权限和 SHA-256，输出 $DIST_APK 和 dist/latest.json"
   echo "下载地址 $apk_url"
+  if (( sync_aws )); then
+    echo "使用 scp 和 ssh 同步到 $aws_host:$aws_dir/，校验安装包并备份 latest.json 为 latest.json.bak"
+    echo "自建下载地址 $aws_url"
+  fi
   if (( !skip_publish )); then
     echo "git push origin HEAD"
     if (( overwrite )); then
@@ -273,6 +285,34 @@ print()
 mv "$work/$filename" "$DIST_APK"
 mv "$work/latest.json" dist/latest.json
 
+if (( sync_aws )); then
+  python3 - "$aws_url" > "$work/latest.json" <<'PY'
+import json, sys
+from pathlib import Path
+feed = json.loads(Path('dist/latest.json').read_text(encoding='utf-8'))
+feed['apkUrl'] = sys.argv[1]
+print(json.dumps(feed, ensure_ascii=False, indent=2))
+PY
+  # 在同一文件系统暂存。安装包就位后才切换客户端读取的清单。
+  remote_work="$aws_dir/${work##*/}"
+  ssh "$aws_host" "mkdir -p '$aws_dir' && mkdir '$remote_work'"
+  scp "$DIST_APK" "$work/latest.json" "$aws_host:$remote_work/"
+  ssh "$aws_host" sh -s -- "$remote_work" "$filename" "$sha" <<'REMOTE'
+set -eu
+cd "$1"
+printf '%s  %s\n' "$3" "$2" | sha256sum -c -
+if [ -f ../latest.json ]; then
+  cp -p ../latest.json latest.json.bak
+  mv -f latest.json.bak ../latest.json.bak
+fi
+mv -f "$2" "../$2"
+mv -f latest.json ../latest.json
+cd ..
+rmdir "$1"
+REMOTE
+  echo "AWS 更新地址 $aws_url"
+fi
+
 if (( !skip_publish )); then
   commit=$(git rev-parse HEAD)
   git push origin HEAD
@@ -284,7 +324,7 @@ if (( !skip_publish )); then
   fi
   echo "GitHub Release：$repo_url/releases/tag/$tag"
 else
-  echo "本地构建完成，未推送或发布"
+  echo "本地构建完成，已跳过 GitHub 发布"
 fi
 printf '版本 %s（构建号 %s）\n发布时间 %s\n安装包 %s（%s 字节）\nSHA-256 %s\n更新文件 dist/latest.json\n' \
   "$tag" "$code" "$PUBLISHED_AT_ISO" "$DIST_APK" "$(wc -c < "$DIST_APK" | tr -d ' ')" "$sha"

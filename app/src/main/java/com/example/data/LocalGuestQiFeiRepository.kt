@@ -156,6 +156,10 @@ class LocalGuestQiFeiRepository(
     override fun observeDebts() = records.map { it.debts }.distinctUntilChanged()
     override fun observeReviews() = records.map { it.reviews }.distinctUntilChanged()
 
+    override suspend fun readLedgerWindow(startMs: Long, endMs: Long) = guestWrite {
+        ledger.filter { it.createdAt?.toDate()?.time in startMs until endMs }
+    }
+
     override suspend fun updateMentorStyle(style: MentorStyle): Result<Unit> = guestWrite {
         persistToDiskLocked(copy(profile = checkNotNull(profile).copy(mentorStyle = style.name, updatedAt = nowTs())))
     }
@@ -183,17 +187,22 @@ class LocalGuestQiFeiRepository(
         spawnPhysicalDebtOnViolation: Boolean,
         action: ScoreAction?
     ): Result<Boolean> = guestWrite {
+        val fixedId = action?.fixedLedgerId
+        if (fixedId != null && ledger.any { it.id == fixedId }) {
+            if (action is HabitCheckIn) action.alreadyRecorded = true
+            return@guestWrite false
+        }
         val base = checkNotNull(profile) { "请等待游客档案加载完成。" }
         val now = nowTs()
-        val today = ledgerDay(now.toDate().time)
+        val today = fixedId?.streakDay() ?: ledgerDay(now.toDate().time)
         val previous = if (updateStreak || action is LastHabitActionUndo) lastStreakDay() else null
-        val daysSinceLast = if (provisional) 0 else previous?.let { today - it } ?: 1
+        val daysSinceLast = if (provisional || (fixedId != null && !updateStreak)) 0 else previous?.let { today - it } ?: 1
         val (settled, destroySnap) = if (action is LastHabitActionUndo) action.reverseProfile(base, previous)
         else base.settle(
             delta, addedThinkMinutes, addedEpiphanies, updateStreak, succeededStreak, daysSinceLast
         )
         val entry = ScoreLedgerEntry(
-            id = if (action is LastHabitActionUndo) action.reversalId
+            id = fixedId ?: if (action is LastHabitActionUndo) action.reversalId
                 else if (updateStreak && daysSinceLast > 0) "${dailyLedgerId(today)}_${newId()}" else newId(),
             userId = GUEST_UID, delta = delta,
             scoreBefore = base.ruleScore, scoreAfter = settled.ruleScore,
@@ -204,10 +213,8 @@ class LocalGuestQiFeiRepository(
         var next = copy(profile = settled.copy(updatedAt = now), ledger = listOf(entry) + ledger)
         val debtId = if (delta < 0 && spawnPhysicalDebtOnViolation) newId() else null
         if (debtId != null) {
-            val debt = PhysicalDebt(
-                id = debtId, userId = GUEST_UID, reason = reason.take(180),
-                dueEpochMs = System.currentTimeMillis() + 48L * 3_600_000L,
-                createdAt = now, updatedAt = now
+            val debt = action.violationDebt(reason).copy(
+                id = debtId, userId = GUEST_UID, createdAt = now, updatedAt = now
             ).normalized()
             next = next.copy(debts = listOf(debt) + debts)
         }
@@ -238,7 +245,7 @@ class LocalGuestQiFeiRepository(
                     state = SocraticState.COMPLETED.name,
                     feynmanDraft = submitted.feynmanDraft.take(4000),
                     feynmanProbe = submitted.feynmanProbe.take(1500),
-                    durationMinutes = submitted.durationMinutes.coerceIn(0, 600),
+                    durationMinutes = submitted.durationMinutes.coerceIn(active.durationMinutes, 600),
                     updatedAt = now
                 )
                 val card = action.card.normalized().copy(
@@ -273,7 +280,7 @@ class LocalGuestQiFeiRepository(
                 )
                 next = next.copy(reviews = listOf(graded) + (reviews - review))
             }
-            null -> Unit
+            is OverdueDebtPenalty, null -> Unit
         }
         persistToDiskLocked(next)
         destroySnap
@@ -344,7 +351,8 @@ class LocalGuestQiFeiRepository(
             circuitBreakerTripped = (fields["circuitBreakerTripped"] as? Boolean) ?: s.circuitBreakerTripped,
             unripeFruit = (fields["unripeFruit"] as? Boolean) ?: s.unripeFruit,
             nextReforgeEpochMs = (fields["nextReforgeEpochMs"] as? Number)?.toLong() ?: s.nextReforgeEpochMs,
-            durationMinutes = (fields["durationMinutes"] as? Number)?.toInt() ?: s.durationMinutes,
+            durationMinutes = (fields["durationMinutes"] as? Number)?.toInt()
+                ?.coerceAtLeast(if (s.durationMinutes > 1) s.durationMinutes else 0) ?: s.durationMinutes,
             updatedAt = nowTs()
         ).normalized()
         val next = copy(sessions = listOf(updated) + (sessions - s))

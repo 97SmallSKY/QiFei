@@ -14,7 +14,6 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -256,6 +255,7 @@ class Wave3ContractsAndPetTest {
         val saved = repository.observeHabits().first()
         assertEquals(3, saved.count { it.resolvedStatus() == HabitStatus.ACTIVE })
         assertEquals(HabitStatus.BENCH_POOL, saved.single { it.title == "第四项" }.resolvedStatus())
+        assertEquals(3, saved.single { it.title == "第四项" }.rewardPoints)
     }
 
     @Test
@@ -494,6 +494,7 @@ class Wave3ContractsAndPetTest {
             onNodeWithTag("habit_penalty_input").performTextReplacement("51")
             onNodeWithText("保存修改").assertIsNotEnabled()
             onNodeWithTag("habit_penalty_input").performTextReplacement("8")
+            onNodeWithTag("habit_reward_input").performTextReplacement("4")
             onNodeWithText("保存修改").performClick()
             onNodeWithTag("habit_menu_${habit.id}").performClick()
             onNodeWithTag("delete_habit_${habit.id}").performClick()
@@ -503,6 +504,7 @@ class Wave3ContractsAndPetTest {
         val edited = repository.observeHabits().first().single { it.id == habit.id }
         assertEquals("关灯休息", edited.title)
         assertEquals(8, edited.penaltyPoints)
+        assertEquals(4, edited.rewardPoints)
         runComposeUiTest {
             setContent { Contracts(habits = listOf(edited)) }
             onNodeWithTag("contracts_list").performScrollToKey("habit_${habit.id}")
@@ -553,12 +555,11 @@ class Wave3ContractsAndPetTest {
         onNodeWithTag("review_answer_input").performTextReplacement("我先回忆一下传播路径")
         onNodeWithText("提交核验转正").performClick()
         assertEquals(listOf(false), submissions)
-        // 复查时间使用真实日期时钟，Robolectric 的虚拟时钟只推进 Android 秒表。
         item = item.copy(unlockEpochMs = System.currentTimeMillis() + 1_000L)
         onNodeWithText("提前自测").assertExists()
-        waitUntil(timeoutMillis = 5_000) {
-            onAllNodesWithText("30 秒抽查").fetchSemanticsNodes().isNotEmpty()
-        }
+        // 先等实际解锁时间到达，再让 Compose 执行下一次倒计时刷新。
+        waitUntil(timeoutMillis = 5_000) { System.currentTimeMillis() >= item.unlockEpochMs }
+        mainClock.advanceTimeBy(1100)
         assertTrue(System.currentTimeMillis() >= item.unlockEpochMs)
         onNodeWithTag("start_review_timed").assertTextContains("30 秒抽查").performClick()
         onNodeWithText("30 秒微抽查 · 剩余", substring = true).assertExists()

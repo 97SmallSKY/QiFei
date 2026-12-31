@@ -25,11 +25,14 @@ import com.example.data.UsageEventSample
 import com.example.domain.HabitModuleType
 import com.example.domain.HabitRule
 import com.example.domain.HabitStatus
+import com.example.domain.LedgerSourceModule
+import com.example.domain.ScoreLedgerEntry
 import com.example.domain.SocraticSession
 import com.example.domain.SocraticState
 import com.example.ui.screens.SocraticStudioScreen
 import com.example.viewmodel.DataState
 import com.example.viewmodel.QiFeiViewModel
+import com.google.firebase.Timestamp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
@@ -56,6 +59,7 @@ import org.robolectric.shadows.ShadowUsageStatsManager.EventBuilder
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Date
 import java.util.Locale
 
 @RunWith(RobolectricTestRunner::class)
@@ -232,14 +236,24 @@ class Wave1SecurityAndLogicTest {
     }
 
     @Test
-    fun foregroundSummaryPersistsOnlyLocallyWithoutSettling() = runBlocking {
+    fun foregroundSummaryAwardsOnceWithoutOfferingUndo() = runBlocking {
+        val access = shadowOf(context.getSystemService(AppOpsManager::class.java))
+        access.setMode(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName, AppOpsManager.MODE_IGNORED)
+        repository.ensureUserProfileInitialized("游客").getOrThrow()
+        val habit = repository.observeHabits().first().single { it.resolvedModuleType() == HabitModuleType.EARLY_SLEEP }
+        repository.updateHabit(habit.id, mapOf("rewardPoints" to 7)).getOrThrow()
         val local = LocalPrivacySandbox(context, "silent")
         val vm = QiFeiViewModel(context, "游客", repository, privacySandbox = local)
         vm.profileState.first { it is DataState.Success && it.data != null }
         vm.habitsState.first { it is DataState.Success && it.data.isNotEmpty() }
-        shadowOf(context.getSystemService(AppOpsManager::class.java)).setMode(
-            AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName, AppOpsManager.MODE_ALLOWED)
         val morning = Calendar.getInstance().apply { clear(); set(2026, 11, 28, 7, 0) }.timeInMillis
+        vm.refreshSleepInsight(morning).join()
+        assertNull(local.sleepInsight("2026-12-28").first())
+        access.setMode(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName, AppOpsManager.MODE_ALLOWED)
+        vm.refreshSleepInsight(morning - 31 * 60_000).join()
+        assertNull(local.sleepInsight("2026-12-28").first())
+        assertTrue(repository.observeLedger().first().isEmpty())
+        vm.refreshSleepInsight(morning - 30 * 60_000).join()
         withTimeout(5000) { vm.refreshSleepInsight(morning).join() }
         val insight = requireNotNull(LocalPrivacySandbox(context, "silent").sleepInsight("2026-12-28").first())
         assertEquals("2026-12-28", insight.dateKey)
@@ -248,9 +262,89 @@ class Wave1SecurityAndLogicTest {
         assertNull(LocalPrivacySandbox(context, "other").sleepInsight(insight.dateKey).first())
         assertNull(vm.feedback.value.bannerMessage)
         assertNull(vm.feedback.value.errorMessage)
+        assertEquals(insight.dateKey, local.lastSleepAuditDate.first())
+        assertEquals(7, repository.observeLedger().first().single().delta)
+        assertEquals(87, repository.observeProfile().first()?.ruleScore)
+        assertEquals(1, repository.observeProfile().first()?.streakDays)
+        assertEquals(insight.dateKey, local.getHabitSuccessDate(habit.id))
+        assertEquals(1, local.observeHabitCheckInHistory(habit.id).first().size)
+        assertTrue(local.habitActions.first().isEmpty())
+        vm.undoLastHabitAction(habit.id)
+        withTimeout(5000) { vm.feedback.first { it.errorMessage != null || it.bannerMessage != null } }
+        assertEquals(87, repository.observeProfile().first()?.ruleScore)
+        assertEquals(1, local.observeHabitCheckInHistory(habit.id).first().size)
         vm.viewModelScope.cancel()
-        assertNull(local.lastSleepAuditDate.first())
-        assertTrue(repository.observeLedger().first().isEmpty())
+    }
+
+    @Test
+    fun foregroundViolationSettlesEvenWithCachedReportAndDeduplicatesAcrossDevices() = runBlocking {
+        val access = shadowOf(context.getSystemService(AppOpsManager::class.java))
+        access.setMode(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName, AppOpsManager.MODE_IGNORED)
+        repository.ensureUserProfileInitialized("游客").getOrThrow()
+        val sleep = repository.observeHabits().first().single { it.resolvedModuleType() == HabitModuleType.EARLY_SLEEP }
+        repository.updateHabit(sleep.id, mapOf("penaltyPoints" to 9)).getOrThrow()
+        val vm = viewModel.value
+        val second = QiFeiViewModel(context, "游客", repository, privacySandbox = LocalPrivacySandbox(context, "other_device"))
+        try {
+            val priorActions = listOf(vm, second).associateWith { it.privacySandbox.habitActions.first() }
+            for (device in listOf(vm, second)) {
+                device.profileState.first { it is DataState.Success && it.data != null }
+                device.habitsState.first { it is DataState.Success && it.data.isNotEmpty() }
+            }
+            val morning = Calendar.getInstance().apply { clear(); set(2026, 11, 28, 6, 30) }.timeInMillis
+            recordUsage(morning - 600_000, morning - 300_000)
+            access.setMode(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName, AppOpsManager.MODE_ALLOWED)
+            val report = EarlySleepBacktrackVerifier.auditLastNightSleep(context, nowMs = morning)
+            assertTrue(report.violated)
+            vm.privacySandbox.saveSleepInsight(requireNotNull(report.insight))
+            val first = vm.refreshSleepInsight(morning)
+            second.refreshSleepInsight(morning).join()
+            first.join()
+            vm.refreshSleepInsight(morning + 60_000).join()
+            val snapshot = repository.loadSnapshotForMigration()
+            assertEquals(71, snapshot.profile?.ruleScore)
+            assertEquals(1, snapshot.profile?.petLazyStreak)
+            assertEquals(-9, snapshot.ledger.single().delta)
+            assertEquals(1, snapshot.debts.size)
+            assertEquals(1, snapshot.habits.single { it.id == sleep.id }.recentFailures)
+            for (device in listOf(vm, second)) {
+                assertEquals("2026-12-28", device.privacySandbox.lastSleepAuditDate.first())
+                assertTrue(device.privacySandbox.observeHabitCheckInHistory(sleep.id).first().isEmpty())
+                assertEquals(priorActions[device], device.privacySandbox.habitActions.first())
+                assertNull(device.feedback.value.bannerUndo)
+            }
+            repository.updateHabit(sleep.id, mapOf("status" to HabitStatus.BENCH_POOL.name)).getOrThrow()
+            vm.habitsState.first { state -> state is DataState.Success && state.data.any {
+                it.id == sleep.id && it.resolvedStatus() == HabitStatus.BENCH_POOL
+            } }
+            vm.refreshSleepInsight(morning + 86_400_000).join()
+            assertNull(vm.privacySandbox.sleepInsight("2026-12-29").first())
+            assertEquals(snapshot.ledger, repository.observeLedger().first())
+        } finally {
+            second.viewModelScope.cancel()
+        }
+    }
+
+    @Test
+    fun previousReleaseSleepLedgerBlocksASecondSettlementEvenWhenLocalDateIsOlder() = runBlocking {
+        shadowOf(context.getSystemService(AppOpsManager::class.java)).setMode(
+            AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName, AppOpsManager.MODE_ALLOWED)
+        repository.ensureUserProfileInitialized("游客").getOrThrow()
+        val original = repository.loadSnapshotForMigration()
+        val habit = original.habits.single { it.resolvedModuleType() == HabitModuleType.EARLY_SLEEP }
+        val morning = Calendar.getInstance().apply { clear(); set(2026, 11, 28, 6, 30) }.timeInMillis
+        val time = Timestamp(Date(morning + 1000))
+        val entry = ScoreLedgerEntry(id = "legacy", delta = -5, scoreBefore = 80, scoreAfter = 75,
+            reason = "早睡回溯违约：${habit.title}", sourceModule = LedgerSourceModule.EARLY_SLEEP.name,
+            createdAt = time, updatedAt = time)
+        val before = original.copy(profile = original.profile!!.copy(ruleScore = 75), ledger = listOf(entry))
+        repository.restoreSnapshot(before)
+        val vm = viewModel.value
+        vm.privacySandbox.setLastSleepAuditDate("2026-12-27")
+        vm.profileState.first { it is DataState.Success && it.data != null }
+        vm.refreshSleepInsight(morning + 2000).join()
+        assertEquals(before, repository.loadSnapshotForMigration())
+        assertEquals("2026-12-28", vm.privacySandbox.lastSleepAuditDate.first())
     }
 
     @Test
@@ -324,6 +418,7 @@ class Wave1SecurityAndLogicTest {
         val habit = repository.observeHabits().first().single { it.resolvedModuleType() == HabitModuleType.EARLY_SLEEP }
         val vm = viewModel.value
         vm.privacySandbox.setLastSleepAuditDate("2000-01-01")
+        val priorActions = vm.privacySandbox.habitActions.first()
         vm.profileState.first { it is DataState.Success && it.data != null }
         vm.runEarlySleepBacktrack(habit)
         vm.runEarlySleepBacktrack(habit)
@@ -333,6 +428,8 @@ class Wave1SecurityAndLogicTest {
         val report = requireNotNull(first.lastSleepAudit)
         assertEquals(240L, report.totalActiveSeconds)
         assertTrue(report.violated)
+        assertEquals(priorActions, vm.privacySandbox.habitActions.first())
+        assertNull(first.bannerUndo)
         assertEquals(SimpleDateFormat("yyyy-MM-dd", Locale.US).format(end.time),
             LocalPrivacySandbox(context).lastSleepAuditDate.first())
         val settled = repository.loadSnapshotForMigration()

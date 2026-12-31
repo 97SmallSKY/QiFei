@@ -28,6 +28,7 @@ import com.example.R
 import com.example.domain.*
 import java.text.SimpleDateFormat
 import java.util.*
+import kotlinx.coroutines.flow.Flow
 
 internal val stepNames = listOf("独立思考", "轻提示", "举个例子", "补全思路", "复述整理")
 
@@ -53,7 +54,8 @@ internal fun TodayDashboardScreen(
     onSync: () -> Unit, onThink: (String?) -> Unit, onSuccess: (HabitRule) -> Unit,
     onSleep: (HabitRule) -> Unit, onSlip: (HabitRule) -> Unit, onCalibrate: (HabitRule) -> Unit,
     onLaunchReforge: (CrystallizationCard) -> Unit, onOpenReview: (DelayedReviewItem) -> Unit,
-    onExercise: () -> Unit, lastSessionId: String? = null, focusSeconds: Int = 0,
+    onExercise: () -> Unit, lastSessionId: String? = null, focusSeconds: Int? = null,
+    observeFocus: ((SocraticSession) -> Flow<Int>)? = null,
     periodProgress: Map<String, PeriodProgress> = emptyMap(),
     pendingIds: Set<String> = emptySet(),
     undoableIds: Set<String> = emptySet(),
@@ -159,8 +161,12 @@ internal fun TodayDashboardScreen(
                         Text(current?.promptTitle?.practiceTitle ?: if (thought) "今天的思考已完成" else "挑一道题，先自己想一想",
                             style = type.titleMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
                         if (current != null) {
-                            val seconds = if (current.id == lastSessionId) focusSeconds else 0
-                            Text("第 ${current.stepIndex + 1}/5 步 · ${stepNames[current.stepIndex]} · %02d:%02d".format(seconds / 60, seconds % 60),
+                            val seconds = if (observeFocus != null) key(current.id) {
+                                remember(current.id, current.durationMinutes) { observeFocus(current) }
+                                    .collectAsStateWithLifecycle(initialValue = null).value
+                            } else focusSeconds?.takeIf { current.id == lastSessionId } ?: current.cloudFocusSeconds
+                            val time = seconds?.let { " · %02d:%02d".format(it / 60, it % 60) }.orEmpty()
+                            Text("第 ${current.stepIndex + 1}/5 步 · ${stepNames[current.stepIndex]}$time",
                                 style = type.bodySmall)
                         } else if (!thought && !yesterday?.tomorrowTeaser.isNullOrBlank()) {
                             Text("昨日延伸 · ${yesterday.tomorrowTeaser}", maxLines = 1, overflow = TextOverflow.Ellipsis, style = type.bodySmall)

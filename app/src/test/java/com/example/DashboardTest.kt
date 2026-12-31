@@ -101,6 +101,41 @@ class DashboardTest {
     }
 
     @Test
+    fun continueWaitsForTheSelectedTopicsPersistedTimeInsteadOfFlashingZero() = runComposeUiTest {
+        val seconds = kotlinx.coroutines.flow.MutableSharedFlow<Int>(replay = 1)
+        val sessions = listOf(SocraticSession(id = "recent"), SocraticSession(id = "selected", promptTitle = "旧题"))
+        setContent {
+            QiFeiTheme {
+                TodayDashboardScreen(UserProfile(), sessions, emptyList(), emptyList(), emptyList(),
+                    emptyList(), emptySet(), System.currentTimeMillis(), true, {}, {}, {}, {}, {}, {}, {}, {}, {},
+                    lastSessionId = "selected", observeFocus = { session ->
+                        assertEquals("selected", session.id)
+                        seconds
+                    })
+            }
+        }
+        onNodeWithText("旧题").assertExists()
+        onNodeWithText("00:00", substring = true).assertDoesNotExist()
+        seconds.tryEmit(137)
+        onNodeWithText("02:17", substring = true).assertExists()
+    }
+
+    @Test
+    fun missingLocalFocusFallsBackToMinutesOfTheVisibleUnfinishedSession() = runComposeUiTest {
+        val sessions = listOf(SocraticSession(id = "done", state = "COMPLETED", durationMinutes = 20),
+            SocraticSession(id = "open", promptTitle = "保留的问题", durationMinutes = 7))
+        setContent {
+            QiFeiTheme {
+                TodayDashboardScreen(UserProfile(), sessions, emptyList(), emptyList(), emptyList(),
+                    emptyList(), emptySet(), System.currentTimeMillis(), true, {}, {}, {}, {}, {}, {}, {}, {}, {},
+                    lastSessionId = "done", focusSeconds = 1200)
+            }
+        }
+        onNodeWithText("保留的问题").assertExists()
+        onNodeWithText("07:00", substring = true).assertExists()
+    }
+
+    @Test
     fun continueTargetsTheVisibleSessionAndOnlyOutstandingExercisesAppear() = runComposeUiTest {
         var opened = ""
         val sessions = listOf(SocraticSession(id = "old"), SocraticSession(id = "current", promptTitle = "如何证明？", state = "HINT_L1"))

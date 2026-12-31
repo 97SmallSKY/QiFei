@@ -8,12 +8,14 @@ import com.example.ai.AiProviderType
 import com.example.ai.AiTask
 import com.example.ai.WebAiRequest
 import com.example.data.LocalGuestQiFeiRepository
+import com.example.data.LocalPrivacySandbox
 import com.example.data.QiFeiDataSource
 import com.example.domain.MultimodalClue
 import com.example.domain.DifficultyTrack
 import com.example.domain.MultimodalSourceType
 import com.example.domain.ReviewStatus
 import com.example.domain.SocraticState
+import com.example.domain.SocraticSession
 import com.example.viewmodel.DataState
 import com.example.viewmodel.QiFeiViewModel
 import javax.crypto.KeyGenerator
@@ -76,6 +78,133 @@ class WebBridgeWorkflowTest {
     private suspend fun awaitFinish() {
         withTimeout(5000) { vm.feedback.first { !it.aiBusy } }
         assertNull(vm.aiService.webBridge.request.value)
+    }
+
+    @Test
+    fun killedHintRestoresOnlyTheRequestedLevelAndNeverResendsOrOverwritesDrafts() = runBlocking {
+        val id = repo.createSession(SocraticSession(promptTitle = "如何求和？", hintL1 = "考虑首尾",
+            state = "HINT_L1", draftText = draft, stuckPoint = stuck)).getOrThrow()
+        vm.requestNextSocraticHint(repo.observeSessions().first().single(), draft, stuck, null)
+        val request = pending(AiTask.HINT)
+        val local = LocalPrivacySandbox(context)
+        val saved = requireNotNull(local.pendingWebReply())
+        assertEquals(id, saved.sessionId)
+        assertEquals(SocraticState.HINT_L2, saved.targetHintLevel)
+        assertEquals(request.prompt, saved.prompt)
+        assertEquals(request.profile.id, saved.profileId)
+        assertFalse(saved.prompt.contains("web-test-credential"))
+        assertNull(LocalPrivacySandbox(context, "different").pendingWebReply())
+        vm.recoverSocraticSessions(repo.observeSessions().first())
+        assertSame(request, vm.aiService.webBridge.request.value)
+        vm.viewModelScope.cancel()
+        repo.updateSession(id, mapOf("draftText" to "切网页之后补写的推导")).getOrThrow()
+        val interrupted = repo.observeSessions().first().single()
+        assertEquals("ASSESSING_EFFORT", interrupted.state)
+        val reopened = QiFeiViewModel(context, null, repo, aiStore = store)
+        try {
+            reopened.recoverSocraticSessions(emptyList())
+            assertEquals(saved, local.pendingWebReply())
+            assertNull(reopened.pendingWebSessionId.value)
+            reopened.recoverSocraticSessions(listOf(interrupted))
+            assertEquals(id, reopened.pendingWebSessionId.value)
+            assertNull(reopened.aiService.webBridge.request.value)
+            reopened.resumeWebReply(interrupted)
+            val resumed = withTimeout(5000) { reopened.aiService.webBridge.request.filterNotNull().first() }
+            assertEquals(request.prompt, resumed.prompt)
+            assertTrue(resumed.restored)
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking { resumed.submit("提示：web-test-credential") }
+            }
+            assertNotNull(local.pendingWebReply())
+            resumed.submit("L1：不应覆盖\nL2：像折纸那样对折\nL3：不应提前展示")
+            withTimeout(5000) { reopened.feedback.first { !it.aiBusy } }
+            val after = repo.observeSessions().first().single()
+            assertEquals(interrupted.copy(state = "HINT_L2", hintL2 = "像折纸那样对折", updatedAt = after.updatedAt), after)
+            assertNull(local.pendingWebReply())
+        } finally {
+            reopened.viewModelScope.cancel()
+        }
+    }
+
+    @Test
+    fun expiredWebHintUnblocksTheSessionAndExplicitCancelRemovesTheContext() = runBlocking {
+        repo.createSession(SocraticSession(promptTitle = "如何求和？")).getOrThrow()
+        vm.requestNextSocraticHint(repo.observeSessions().first().single(), draft, stuck, null)
+        pending(AiTask.HINT).cancel()
+        awaitFinish()
+        assertNull(vm.privacySandbox.pendingWebReply())
+        vm.requestNextSocraticHint(repo.observeSessions().first().single(), draft, stuck, null)
+        pending(AiTask.HINT)
+        val saved = requireNotNull(vm.privacySandbox.pendingWebReply())
+        vm.viewModelScope.cancel()
+        val reopened = QiFeiViewModel(context, null, repo, aiStore = store)
+        try {
+            reopened.recoverSocraticSessions(repo.observeSessions().first(), saved.savedAtMs + 86_400_000)
+            val recovered = withTimeout(5000) { repo.observeSessions().first { it.single().state == "LOCKED" }.single() }
+            assertEquals(draft, recovered.draftText)
+            assertNull(reopened.privacySandbox.pendingWebReply())
+            assertNull(reopened.pendingWebSessionId.value)
+        } finally {
+            reopened.viewModelScope.cancel()
+        }
+    }
+
+    @Test
+    fun savedReplyCanStillBePastedWhenTheOriginalBrowserProfileIsGone() = runBlocking {
+        val id = repo.createSession(SocraticSession(promptTitle = "求和")).getOrThrow()
+        vm.requestNextSocraticHint(repo.observeSessions().first().single(), draft, stuck, null)
+        val original = pending(AiTask.HINT)
+        vm.viewModelScope.cancel()
+        store.delete(original.profile.id)
+        val reopened = QiFeiViewModel(context, null, repo, aiStore = store)
+        try {
+            val interrupted = repo.observeSessions().first().single()
+            reopened.recoverSocraticSessions(listOf(interrupted))
+            reopened.resumeWebReply(interrupted)
+            val restored = withTimeout(5000) { reopened.aiService.webBridge.request.filterNotNull().first() }
+            assertTrue(restored.restored)
+            assertEquals(original.prompt, restored.prompt)
+            restored.submit("L1：首尾配对后每组和是多少？")
+            withTimeout(5000) { reopened.feedback.first { !it.aiBusy } }
+            val saved = repo.observeSessions().first().single { it.id == id }
+            assertEquals("HINT_L1", saved.state)
+            assertEquals(draft, saved.draftText)
+            assertNull(reopened.privacySandbox.pendingWebReply())
+        } finally {
+            reopened.viewModelScope.cancel()
+        }
+    }
+
+    @Test
+    fun killedRetellingUsesSavedWritingAndTimeAndOnlyAwardsOneCard() = runBlocking {
+        val id = repo.createSession(SocraticSession(promptTitle = "题目", state = "FEYNMAN_POLISH",
+            draftText = "旧草稿", stuckPoint = stuck, hintL1 = "提示")).getOrThrow()
+        vm.privacySandbox.saveSessionFocusSeconds(id, 380)
+        vm.submitFeynmanArticulation(repo.observeSessions().first().single(), draft)
+        pending(AiTask.FEYNMAN)
+        assertEquals(AiTask.FEYNMAN, vm.privacySandbox.pendingWebReply()?.task)
+        vm.viewModelScope.cancel()
+        val reopened = QiFeiViewModel(context, null, repo, aiStore = store)
+        try {
+            reopened.profileState.first { it is DataState.Success && it.data != null }
+            val session = repo.observeSessions().first().single()
+            assertEquals(draft, session.feynmanDraft)
+            reopened.recoverSocraticSessions(listOf(session))
+            reopened.resumeWebReply(session)
+            val resumed = withTimeout(5000) { reopened.aiService.webBridge.request.filterNotNull().first() }
+            resumed.submit("顿悟：倒排再相加\n润色：重复的中间项也被算过两遍。\n明日问题：改变步长呢？")
+            withTimeout(5000) { reopened.feedback.first { !it.aiBusy } }
+            val saved = repo.loadSnapshotForMigration()
+            assertEquals(7, saved.sessions.single().durationMinutes)
+            assertEquals("COMPLETED", saved.sessions.single().state)
+            assertEquals("旧草稿", saved.sessions.single().draftText)
+            assertEquals(1, saved.cards.size)
+            assertEquals(5, saved.ledger.single().delta)
+            assertEquals(0, reopened.privacySandbox.getSessionFocusSeconds(id))
+            assertNull(reopened.privacySandbox.pendingWebReply())
+        } finally {
+            reopened.viewModelScope.cancel()
+        }
     }
 
     @Test

@@ -130,7 +130,7 @@ internal class DataBackupSyncManager(
     private suspend fun transfer(mode: BackupRestoreMode?): Boolean = withContext(Dispatchers.IO) {
         lock.withLock {
             val config = settings.first()
-            val result = try {
+            val failure = try {
                 val url = config.endpoint.toHttpUrlOrNull()
                 require(url != null && url.isHttps && url.username.isEmpty() && url.password.isEmpty() && url.fragment == null)
                 val bearer = config.tokenOverride.ifBlank {
@@ -151,7 +151,7 @@ internal class DataBackupSyncManager(
                     builder.put(json.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 } else builder.get()
                 http.newCall(builder.build()).execute().use { response ->
-                    if (!response.isSuccessful) "服务器返回 HTTP ${response.code}"
+                    if (!response.isSuccessful) "服务器返回 HTTP ${response.code}" to IOException("HTTP ${response.code}")
                     else {
                         if (mode != null) {
                             val stream = requireNotNull(response.body).byteStream()
@@ -163,26 +163,26 @@ internal class DataBackupSyncManager(
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: IOException) {
-                "读写失败，请检查网络和可用空间"
-            } catch (_: IllegalArgumentException) {
-                "请检查 HTTPS 同源凭据、备份格式和账号"
-            } catch (_: FirebaseFirestoreException) {
-                "云端读写失败，请检查网络和账号权限"
-            } catch (_: IllegalStateException) {
-                "请等待当前账号的数据加载或迁移完成"
+            } catch (e: IOException) {
+                "读写失败，请检查网络和可用空间" to e
+            } catch (e: IllegalArgumentException) {
+                "请检查 HTTPS 同源凭据、备份格式和账号" to e
+            } catch (e: FirebaseFirestoreException) {
+                "云端读写失败，请检查网络和账号权限" to e
+            } catch (e: IllegalStateException) {
+                "请等待当前账号的数据加载或迁移完成" to e
             }
             val event = when {
-                result != null -> DiagnosticEvent.BACKUP_FAILED
+                failure != null -> DiagnosticEvent.BACKUP_FAILED
                 mode == null -> DiagnosticEvent.BACKUP_SENT
                 else -> DiagnosticEvent.BACKUP_RESTORED
             }
-            if (result == null) AppDiagnosticLogger.info(event) else AppDiagnosticLogger.warn(event)
+            if (failure == null) AppDiagnosticLogger.info(event) else AppDiagnosticLogger.warn(event, failure.second)
             store.edit {
                 it[time] = System.currentTimeMillis()
-                it[status] = result ?: event.message
+                it[status] = failure?.first ?: event.message
             }
-            result == null
+            failure == null
         }
     }
 

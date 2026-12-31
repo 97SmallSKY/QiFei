@@ -6,8 +6,13 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.ai.AiProfileConfig
 import com.example.ai.AiProviderStore
 import com.example.ai.AiProviderType
+import com.example.ai.AiTask
+import com.example.ai.PendingWebReply
+import com.example.ai.WebAiResponseParser
+import com.example.ai.WebReplyJournal
 import com.example.data.DampAmbientAudioPlayer
 import com.example.data.DebtRedemption
 import com.example.data.DailySleepInsight
@@ -23,6 +28,7 @@ import com.example.data.JournalAndGoalStore
 import com.example.data.LocalGuestQiFeiRepository
 import com.example.data.LocalPrivacySandbox
 import com.example.data.NewReview
+import com.example.data.OverdueDebtPenalty
 import com.example.data.QiFeiDataSource
 import com.example.data.QiFeiRepository
 import com.example.data.ReceiptAuditResult
@@ -31,6 +37,7 @@ import com.example.data.SocraticAiService
 import com.example.data.WebPageExtractor
 import com.example.data.decodeScaledBitmapFromUri
 import com.example.data.ledgerDay
+import com.example.data.sleepLedgerId
 import com.example.data.streakDay
 import com.example.domain.BackgroundPolicy
 import com.example.domain.CARD_LINK
@@ -45,6 +52,7 @@ import com.example.domain.ExerciseType
 import com.example.domain.GoalCalibrationEngine
 import com.example.domain.HabitCompletionMode
 import com.example.domain.completionMode
+import com.example.domain.cloudFocusSeconds
 import com.example.domain.HabitCadence
 import com.example.domain.HabitModuleType
 import com.example.domain.HabitPeriodType
@@ -63,7 +71,9 @@ import com.example.domain.SocraticStateEngine
 import com.example.domain.ThemeState
 import com.example.domain.UserProfile
 import com.example.domain.reforgeId
+import com.example.domain.missedPeriods
 import com.example.domain.sleepLimitMinutes
+import com.google.firebase.Timestamp
 import com.google.firebase.ai.type.FirebaseAIException
 import com.example.notify.HabitReminderConfig
 import com.example.notify.ReminderScheduler
@@ -80,6 +90,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -99,6 +110,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import okio.ByteString.Companion.encodeUtf8
+import org.json.JSONObject
 
 sealed interface DataState<out T> {
     data object Loading : DataState<Nothing>
@@ -167,6 +180,9 @@ class QiFeiViewModel(
 
     val sessionsState: StateFlow<DataState<List<SocraticSession>>> =
         repository.observeSessions().asUiState("加载闭关记录失败")
+    val lastActiveSessionId = privacySandbox.lastActiveSessionId().asUiState("读取上次练习失败")
+    private val waitingSession = MutableStateFlow<String?>(null)
+    val pendingWebSessionId = waitingSession.asStateFlow()
 
     val cardsState: StateFlow<DataState<List<CrystallizationCard>>> =
         repository.observeCards().asUiState("加载认知结晶卡失败")
@@ -222,7 +238,6 @@ class QiFeiViewModel(
             }
             val res = repository.ensureUserProfileInitialized(displayName)
             if (res.isSuccess) {
-                refreshSleepInsight()
                 habitCheckInMutex.withLock { reconcilePendingHabit() }
             }
             res.onFailure { e ->
@@ -301,14 +316,35 @@ class QiFeiViewModel(
         }
     }
 
-    private fun launchAi(message: String, action: suspend () -> Unit) {
+    private fun launchAi(
+        message: String, sessionId: String? = null, target: SocraticState? = null,
+        restored: PendingWebReply? = null, action: suspend () -> Unit
+    ) {
         viewModelScope.launch {
             if (feedback.value.aiBusy) return@launch
+            if (sessionId != null && restored == null && waitingSession.value != null) {
+                return@launch postError("请先继续或取消上次网页请求。")
+            }
             _feedback.update { it.copy(aiBusy = true, busyMessage = message) }
+            var saved = false
             try {
-                // 用户切到浏览器后，等待粘贴不占用网络请求的超时时间。
-                if (aiStore.active.value.type == AiProviderType.WEB_BRIDGE) action()
-                else withTimeout(95_000L) { action() }
+                if (sessionId != null) aiStore.load()
+                val web = restored != null || aiStore.active.value.type == AiProviderType.WEB_BRIDGE
+                when {
+                    !web -> withTimeout(95_000L) { action() }
+                    sessionId == null -> action()
+                    else -> withContext(WebReplyJournal { request ->
+                        val pending = restored ?: PendingWebReply(sessionId, request.task, target, request.prompt,
+                            request.profile.id, System.currentTimeMillis())
+                        if (restored == null) {
+                            aiStore.checkWebReply(JSONObject().put("prompt", request.prompt))
+                            privacySandbox.savePendingWebReply(pending)
+                        }
+                        saved = true
+                        waitingSession.value = sessionId
+                        pending.savedAtMs
+                    }) { action() }
+                }
             } catch (e: TimeoutCancellationException) {
                 currentCoroutineContext().ensureActive()
                 postError("请求超时，请联网核对当前进度后再试。")
@@ -327,6 +363,11 @@ class QiFeiViewModel(
             } catch (e: IllegalStateException) {
                 postError(e.localizedMessage ?: "请求未完成，请稍后重试。")
             } finally {
+                // 显式取消只结束弹窗的等待。整个页面所属的作用域销毁时留给下次启动恢复。
+                if (saved && currentCoroutineContext().isActive) {
+                    privacySandbox.savePendingWebReply(null)
+                    waitingSession.value = null
+                }
                 _feedback.update { it.copy(aiBusy = false, busyMessage = "") }
             }
         }
@@ -424,8 +465,36 @@ class QiFeiViewModel(
         )
         submitOnce("newSession") {
             repository.createSession(session)
-                .onSuccess { postBanner("已进入闭关态（LOCKED）：请先在草稿板独立推演") }
+                .onSuccess {
+                    privacySandbox.saveLastActiveSessionId(it)
+                    postBanner("已进入闭关态（LOCKED）：请先在草稿板独立推演")
+                }
                 .onFailure { postError(it.localizedMessage ?: "创建闭关失败") }
+        }
+    }
+
+    fun sessionFocusSeconds(session: SocraticSession): Flow<Int> =
+        privacySandbox.sessionFocusSeconds(session.id, session.cloudFocusSeconds)
+
+    fun saveLastActiveSessionId(id: String) {
+        viewModelScope.launch { privacySandbox.saveLastActiveSessionId(id) }
+    }
+
+    fun saveSessionFocusSeconds(session: SocraticSession, seconds: Int, syncDuration: Boolean) {
+        // 完成或放弃会让旧页面退出，退出回调不能重新写入已经清理的计时。
+        val latest = (sessionsState.value as? DataState.Success)?.data?.find { it.id == session.id } ?: session
+        if (seconds <= 0 || latest.resolvedState() == SocraticState.COMPLETED) return
+        viewModelScope.launch {
+            try {
+                privacySandbox.saveSessionFocusSeconds(session.id, seconds)
+            } catch (_: IOException) {
+                postError("本机专注时间保存失败，请检查设备存储。")
+            }
+            val nextMinutes = (seconds / 60).coerceAtMost(600)
+            if (syncDuration && nextMinutes > latest.durationMinutes) {
+                repository.updateSession(session.id, mapOf("durationMinutes" to nextMinutes))
+                    .onFailure { postError("专注时间同步失败，请检查网络。") }
+            }
         }
     }
 
@@ -468,6 +537,13 @@ class QiFeiViewModel(
             return
         }
 
+        assessHint(session, currentState, draftText, stuckPoint, linkedClue, overdraftPlankCompleted)
+    }
+
+    private fun assessHint(
+        session: SocraticSession, currentState: SocraticState, draftText: String, stuckPoint: String,
+        linkedClue: MultimodalClue?, overdraftPlankCompleted: Boolean, restored: PendingWebReply? = null
+    ) {
         val targetHintLevel = SocraticStateEngine.nextHintState(currentState)
         val profile = currentProfileOrNull()
         val mentorStyle = profile?.resolvedMentorStyle() ?: session.resolvedMentorStyle()
@@ -477,10 +553,10 @@ class QiFeiViewModel(
             withTimeoutOrNull(10_000L) { repository.updateSession(session.id, fields) }
                 ?: Result.failure(IOException("闭关进度同步超时，请检查网络后重试。"))
 
-        launchAi("正在检查思路，准备下一步提示…") {
+        launchAi("正在检查思路，准备下一步提示…", session.id, targetHintLevel, restored) {
             var restoreState = true
             try {
-                writeAssessment(
+                if (restored == null) writeAssessment(
                     mapOf(
                         "state" to SocraticState.ASSESSING_EFFORT.name,
                         "draftText" to draftText.take(4000),
@@ -490,7 +566,9 @@ class QiFeiViewModel(
                     // 存储明确拒绝开始评估时，不能撤销另一台设备正在进行的评估。
                     if (it is IllegalStateException) restoreState = false
                 }.getOrThrow()
-                val res = aiService.assessEffortAndGenerateHint(
+                val res = if (restored != null) restored.awaitParsedReply(session) {
+                    aiService.parseEffort(it, targetHintLevel)
+                } else aiService.assessEffortAndGenerateHint(
                     promptTitle = session.promptTitle,
                     domain = session.domain,
                     draftText = draftText,
@@ -555,7 +633,7 @@ class QiFeiViewModel(
                     }
                 }
             } finally {
-                if (restoreState) {
+                if (restoreState && (currentCoroutineContext().isActive || waitingSession.value != session.id)) {
                     withContext(NonCancellable) {
                         writeAssessment(mapOf("state" to currentState.name))
                             .onFailure { postError("评估已中断，原进度未收到同步确认，请检查网络后重试。") }
@@ -565,17 +643,70 @@ class QiFeiViewModel(
         }
     }
 
-    fun resumeAssessment(session: SocraticSession) {
-        if (feedback.value.aiBusy || session.resolvedState() != SocraticState.ASSESSING_EFFORT) return
-        val previous = when {
-            session.hintL2.isNotBlank() -> SocraticState.HINT_L2
-            session.hintL1.isNotBlank() -> SocraticState.HINT_L1
+    private val SocraticSession.beforeAssessment: SocraticState
+        get() = when {
+            hintL2.isNotBlank() -> SocraticState.HINT_L2
+            hintL1.isNotBlank() -> SocraticState.HINT_L1
             else -> SocraticState.LOCKED
         }
+
+    suspend fun recoverSocraticSessions(sessions: List<SocraticSession>, nowMs: Long = System.currentTimeMillis()) {
+        if (feedback.value.aiBusy) return
+        val pending = privacySandbox.pendingWebReply(nowMs)
+        val waiting = pending?.let { reply ->
+            // 云端会话尚未返回时保留粘贴内容，也不锁住别的题目。
+            val session = sessions.find { it.id == reply.sessionId } ?: return@let null
+            val valid = when (reply.task) {
+                AiTask.HINT -> session.resolvedState() == SocraticState.ASSESSING_EFFORT &&
+                    reply.targetHintLevel == SocraticStateEngine.nextHintState(session.beforeAssessment)
+                AiTask.FEYNMAN -> session.resolvedState() == SocraticState.FEYNMAN_POLISH
+                else -> false
+            }
+            if (!valid) privacySandbox.savePendingWebReply(null)
+            session.takeIf { valid }
+        }
+        waitingSession.value = waiting?.id
+        sessions.filter { it.id != waiting?.id && it.resolvedState() == SocraticState.ASSESSING_EFFORT }
+            .forEach { resumeAssessment(it, silent = true) }
+    }
+
+    fun resumeWebReply(session: SocraticSession) {
+        viewModelScope.launch {
+            val reply = privacySandbox.pendingWebReply()
+            if (reply == null) {
+                waitingSession.value = null
+                resumeAssessment(session, silent = true)
+                return@launch postError("上次网页请求已过期，请重新申请。")
+            }
+            if (reply.sessionId != session.id) return@launch
+            when (reply.task) {
+                AiTask.HINT -> assessHint(session, session.beforeAssessment, session.draftText, session.stuckPoint,
+                    null, false, reply)
+                AiTask.FEYNMAN -> evaluateRetelling(session, session.feynmanDraft, null,
+                    sessionFocusSeconds(session).first(), reply)
+                else -> Unit
+            }
+        }
+    }
+
+    private suspend fun <T> PendingWebReply.awaitParsedReply(session: SocraticSession, parse: (JSONObject) -> T): T {
+        val profile = aiStore.profiles.value.firstOrNull { it.id == profileId && it.type == AiProviderType.WEB_BRIDGE }
+            ?: AiProfileConfig(profileId, "上次网页请求", AiProviderType.WEB_BRIDGE)
+        return aiService.webBridge.awaitReply(profile, task, prompt, null, restored = true) { raw ->
+            val json = WebAiResponseParser.parse(task, raw, session.promptTitle, targetHintLevel)
+            aiStore.checkWebReply(json)
+            parse(json)
+        }
+    }
+
+    fun resumeAssessment(session: SocraticSession, silent: Boolean = false) {
+        if (feedback.value.aiBusy || waitingSession.value == session.id ||
+            session.resolvedState() != SocraticState.ASSESSING_EFFORT) return
+        val previous = session.beforeAssessment
         submitOnce("session:${session.id}") {
             repository.updateSession(session.id, mapOf("state" to previous.name))
-                .onSuccess { postBanner("已恢复评估前的进度，草稿和已解锁提示均已保留。") }
-                .onFailure { postError("恢复失败，请联网核对题目进度。") }
+                .onSuccess { if (!silent) postBanner("已恢复评估前的进度，草稿和已解锁提示均已保留。") }
+                .onFailure { if (!silent) postError("恢复失败，请联网核对题目进度。") }
         }
     }
 
@@ -625,7 +756,7 @@ class QiFeiViewModel(
     fun abandonSocraticSession(session: SocraticSession, elapsedFocusSeconds: Int = 0) {
         if (session.resolvedState() == SocraticState.COMPLETED || feedback.value.aiBusy) return
         if (currentProfileOrNull() == null) return postError("书院档案还未加载，请稍后再退堂。")
-        val minutes = focusMinutes(elapsedFocusSeconds)
+        val minutes = maxOf(focusMinutes(elapsedFocusSeconds), session.cloudFocusSeconds / 60)
         submitOnce("session:${session.id}") {
             repository.updateSession(
                 session.id,
@@ -635,6 +766,7 @@ class QiFeiViewModel(
                     "durationMinutes" to minutes
                 )
             ).onSuccess {
+                privacySandbox.clearSessionFocus(session.id)
                 postBanner("已退堂，规则分 −3。本题记为未熟之果。")
             }.onFailure {
                 postError("退堂未能保存，本次未扣分。")
@@ -653,9 +785,21 @@ class QiFeiViewModel(
             postError("请至少写 10 个字，或录制一段语音。")
             return
         }
+        evaluateRetelling(session, feynmanText, audioBytes, elapsedFocusSeconds)
+    }
+
+    private fun evaluateRetelling(
+        session: SocraticSession, feynmanText: String, audioBytes: ByteArray?, elapsedFocusSeconds: Int,
+        restored: PendingWebReply? = null
+    ) {
         val profile = currentProfileOrNull() ?: return postError("书院档案尚未加载，请稍后重试。")
-        launchAi("正在检查复述，整理笔记…") {
-            val res = aiService.evaluateFeynmanArticulation(
+        launchAi("正在检查复述，整理笔记…", session.id, restored = restored) {
+            if (restored == null && aiStore.active.value.type == AiProviderType.WEB_BRIDGE &&
+                feynmanText.isNotBlank() && feynmanText != session.feynmanDraft) {
+                saveAiResult { repository.updateSession(session.id, mapOf("feynmanDraft" to feynmanText.take(4000))) }.getOrThrow()
+            }
+            val res = if (restored != null) restored.awaitParsedReply(session, aiService::parseFeynman)
+            else aiService.evaluateFeynmanArticulation(
                 promptTitle = session.promptTitle,
                 domain = session.domain,
                 originalStuckPoint = session.stuckPoint.ifBlank { session.draftText.take(200) },
@@ -675,7 +819,7 @@ class QiFeiViewModel(
                 }.getOrThrow()
                 postBanner("还有一处需要说明，请先回答 AI 的追问。")
             } else {
-                val thinkMins = focusMinutes(elapsedFocusSeconds, session.resolvedTrack())
+                val thinkMins = maxOf(session.durationMinutes, focusMinutes(elapsedFocusSeconds, session.resolvedTrack()))
                 val card = CrystallizationCard(
                     domain = session.domain,
                     title = session.promptTitle,
@@ -704,6 +848,7 @@ class QiFeiViewModel(
                 action = SessionCompletion(session, card)
             )
         }.getOrElse { return postError("结晶未能保存，请核对闭关进度后重试。") }
+        privacySandbox.clearSessionFocus(session.id)
         creditVerifiedHabits(HabitCompletionMode.AUTO_DEEP_THINKING, "深度思考",
             "结晶蓄火成功！规则分 +5，已生成个人认知结晶卡与明日引子。", recovered)
     }
@@ -824,6 +969,18 @@ class QiFeiViewModel(
         return habits.count { it.id != excludeId && it.resolvedStatus() == HabitStatus.ACTIVE }
     }
 
+    private suspend fun startHabitPeriod(habit: HabitRule): Boolean {
+        if (habit.resolvedModuleType() == HabitModuleType.EARLY_SLEEP) return true
+        val start = HabitCadence.fromHabit(habit).currentWindowBounds(System.currentTimeMillis()).first
+        return try {
+            privacySandbox.saveHabitSettledPeriods(mapOf(habit.id to start))
+            true
+        } catch (_: IOException) {
+            postError("习惯已保存，本机未能记录周期起点，请检查设备存储。")
+            false
+        }
+    }
+
     fun createHabitRule(
         title: String,
         domain: String,
@@ -831,12 +988,17 @@ class QiFeiViewModel(
         targetDesc: String,
         targetValue: Int,
         unit: String,
-        penaltyPoints: Int,
+        penaltyPoints: Int = 5,
         sleepCutoffHour: Int,
         sleepCutoffMinute: Int,
         forceBenchPool: Boolean = false,
-        reminder: HabitReminderConfig? = null
+        reminder: HabitReminderConfig? = null,
+        rewardPoints: Int = 3
     ) {
+        if (rewardPoints !in 1..50 || penaltyPoints !in 1..50) {
+            postError("奖惩分值应在 1 到 50 之间")
+            return
+        }
         val rule = HabitRule(
             title = title.trim(),
             domain = domain.ifBlank { "自律契约" },
@@ -844,8 +1006,8 @@ class QiFeiViewModel(
             targetDesc = targetDesc.ifBlank { "目标 $targetValue $unit" },
             targetValue = targetValue.coerceIn(1, 100000),
             unit = unit.ifBlank { "次" },
-            penaltyPoints = penaltyPoints.coerceIn(1, 50),
-            rewardPoints = penaltyPoints.coerceIn(1, 50),
+            penaltyPoints = penaltyPoints,
+            rewardPoints = rewardPoints,
             sleepCutoffHour = sleepCutoffHour.coerceIn(0, 23),
             sleepCutoffMinute = sleepCutoffMinute.coerceIn(0, 59)
         )
@@ -855,6 +1017,8 @@ class QiFeiViewModel(
                 val status = if (forceBenchPool || activeCount >= 3) HabitStatus.BENCH_POOL else HabitStatus.ACTIVE
                 repository.createHabit(rule.copy(status = status.name))
                     .onSuccess { id ->
+                        if (status == HabitStatus.ACTIVE && !startHabitPeriod(rule.copy(id = id, createdAt = Timestamp.now())))
+                            return@onSuccess
                         if (reminder != null && !saveReminder(id, reminder)) return@onSuccess
                         if (status == HabitStatus.BENCH_POOL) {
                             postBanner("防暴走初筛生效：已有 $activeCount 个活跃习惯，新契约已放入「候补池」！")
@@ -876,7 +1040,8 @@ class QiFeiViewModel(
         penaltyPoints: Int,
         sleepCutoffHour: Int,
         sleepCutoffMinute: Int,
-        reminder: HabitReminderConfig? = null
+        reminder: HabitReminderConfig? = null,
+        rewardPoints: Int = habit.rewardPoints
     ) {
         val name = title.trim()
         val description = targetDesc.trim()
@@ -886,7 +1051,7 @@ class QiFeiViewModel(
             description.length !in 1..120 -> "目标说明请填写 1 到 120 个字"
             targetValue !in 1..100000 -> "目标值应在 1 到 100000 之间"
             measure.length !in 1..20 -> "单位请填写 1 到 20 个字"
-            penaltyPoints !in 1..50 -> "未达标扣分应在 1 到 50 之间"
+            penaltyPoints !in 1..50 || rewardPoints !in 1..50 -> "奖惩分值应在 1 到 50 之间"
             sleepCutoffHour !in 0..23 || sleepCutoffMinute !in 0..59 -> "早睡时间应在 00:00 到 23:59 之间"
             else -> null
         }
@@ -903,11 +1068,15 @@ class QiFeiViewModel(
                     "targetValue" to targetValue,
                     "unit" to measure,
                     "penaltyPoints" to penaltyPoints,
-                    "rewardPoints" to habit.rewardPoints,
+                    "rewardPoints" to rewardPoints,
                     "sleepCutoffHour" to sleepCutoffHour,
                     "sleepCutoffMinute" to sleepCutoffMinute
                 )
             ).onSuccess {
+                val edited = habit.copy(unit = measure, targetValue = targetValue)
+                if (habit.resolvedStatus() == HabitStatus.ACTIVE &&
+                    HabitCadence.fromHabit(edited) != HabitCadence.fromHabit(habit) && !startHabitPeriod(edited))
+                    return@onSuccess
                 if (reminder == null || saveReminder(habit.id, reminder)) postBanner("已更新契约「$name」")
             }
                 .onFailure { postError(it.localizedMessage ?: "更新契约失败") }
@@ -964,6 +1133,71 @@ class QiFeiViewModel(
         optimisticHabitWrite(habit.id, history.value[habit.id].orEmpty()) { settleHabit(habit, false) }
     }
 
+    fun refreshAutomaticPenalties(nowMs: Long = System.currentTimeMillis()) = viewModelScope.launch(Dispatchers.IO) {
+        val profile = currentProfileOrNull() ?: return@launch
+        val state = habitsState.first { it !is DataState.Loading } as? DataState.Success ?: return@launch
+        val active = state.data.filter {
+            it.resolvedStatus() == HabitStatus.ACTIVE && it.resolvedModuleType() != HabitModuleType.EARLY_SLEEP
+        }
+        try {
+            habitCheckInMutex.withLock {
+                if (!reconcilePendingHabit()) return@launch
+                val next = mutableMapOf<String, Long>()
+                val missed = active.flatMap { habit ->
+                    val cadence = HabitCadence.fromHabit(habit)
+                    val start = cadence.currentWindowBounds(nowMs).first
+                    val checked = privacySandbox.habitSettledPeriod(habit.id)
+                    if (checked != null && checked >= start) return@flatMap emptyList()
+                    next[habit.id] = start
+                    // 新安装和首次升级只记当前周期，不读取或改写升级前的打卡记录。
+                    if (checked == null) return@flatMap emptyList()
+                    val times = privacySandbox.observeHabitCheckInHistory(habit.id).first()
+                    habit.missedPeriods(checked, nowMs, times).take(3).map { period ->
+                        Triple(habit, period, cadence.currentWindowBounds(period).second)
+                    }
+                }.sortedWith(compareByDescending<Triple<HabitRule, Long, Long>> { it.third }
+                    .thenByDescending { it.second }.thenBy { it.first.id })
+
+                // 先选定最近三笔再记账。部分提交后重试，已入账的周期仍占用原来的额度。
+                var remaining = 15
+                for ((habit, period, end) in missed.take(3)) {
+                    if (remaining == 0) break
+                    val points = minOf(habit.penaltyPoints, remaining)
+                    val key = if (habit.id.length <= 100 && '-' !in habit.id) habit.id else habit.id.encodeUtf8().sha256().hex()
+                    val action = HabitCheckIn(habit.id, nowMs, "miss_${key}_${ledgerDay(period)}")
+                    writeHabitScore {
+                        repository.applyRuleScoreChange(
+                            profile, -points, "漏打卡：${habit.title}",
+                            "${habitDateKey(Date(period))} 至 ${habitDateKey(Date(end - 1))} 未完成目标",
+                            LedgerSourceModule.MANUAL_PLEDGE, spawnPhysicalDebtOnViolation = true, action = action
+                        )
+                    }.onFailure { return@launch postError("漏打卡结算未完成，下次打开时将核对账本。") }
+                    remaining -= points
+                }
+                if (next.isNotEmpty()) privacySandbox.saveHabitSettledPeriods(next)
+
+                val date = habitDateKey(Date(nowMs))
+                if (privacySandbox.lastDebtOverduePenaltyDate.first() == date) return@launch
+                val debts = debtsState.first { it !is DataState.Loading } as? DataState.Success ?: return@launch
+                val overdue = debts.data.count {
+                    it.resolvedStatus() == DebtStatus.PENDING && it.dueEpochMs > 0 && nowMs > it.dueEpochMs
+                }
+                if (overdue > 0) {
+                    writeHabitScore {
+                        repository.applyRuleScoreChange(
+                            profile, -2 * minOf(overdue, 3), "体能债逾期", "$date 有 $overdue 笔逾期，每天最多扣 6 分",
+                            LedgerSourceModule.PHYSICAL_DEBT, spawnPhysicalDebtOnViolation = false,
+                            action = OverdueDebtPenalty(date)
+                        )
+                    }.onFailure { return@launch postError("逾期扣分未完成，下次打开时将核对账本。") }
+                }
+                privacySandbox.saveDebtPenaltyDate(date)
+            }
+        } catch (_: IOException) {
+            postError("无法保存结算进度，下次打开时将核对账本。")
+        }
+    }
+
     fun refreshSleepInsight(nowMs: Long = System.currentTimeMillis()) =
         viewModelScope.launch(Dispatchers.IO) {
             val morning = Calendar.getInstance().apply { timeInMillis = nowMs }
@@ -972,17 +1206,21 @@ class QiFeiViewModel(
             val state = habitsState.first { it !is DataState.Loading } as? DataState.Success ?: return@launch
             val habit = state.data.firstOrNull {
                 it.resolvedStatus() == HabitStatus.ACTIVE && it.completionMode() == HabitCompletionMode.AUTO_EARLY_SLEEP
-            }
+            } ?: return@launch
             try {
-                sleepReportMutex.withLock {
-                    if (privacySandbox.sleepInsight(habitDateKey(Date(nowMs))).first() != null) return@launch
-                    val report = EarlySleepBacktrackVerifier.auditLastNightSleep(appContext,
-                        habit?.sleepCutoffHour ?: 23, habit?.sleepCutoffMinute ?: 30,
-                        maxAllowedMinutes = habit?.sleepLimitMinutes ?: 3, nowMs = nowMs)
-                    report.insight?.let { privacySandbox.saveSleepInsight(it) }
+                val report = sleepReportMutex.withLock {
+                    val date = habitDateKey(Date(nowMs))
+                    if (privacySandbox.lastSleepAuditDate.first() == date &&
+                        privacySandbox.sleepInsight(date).first() != null) return@launch
+                    val audit = EarlySleepBacktrackVerifier.auditLastNightSleep(appContext,
+                        habit.sleepCutoffHour, habit.sleepCutoffMinute, maxAllowedMinutes = habit.sleepLimitMinutes,
+                        nowMs = nowMs)
+                    privacySandbox.saveSleepInsight(audit.insight ?: return@launch)
+                    audit
                 }
+                settleHabit(habit, !report.violated, report, nowMs, automatic = true)
             } catch (_: IOException) {
-                // 静默总结未保存时，下次进入前台再试。
+                postError("早睡记录未能保存，下次打开时将核对账本。")
             }
         }
 
@@ -1004,7 +1242,11 @@ class QiFeiViewModel(
             }
             _feedback.update { it.copy(lastSleepAudit = report) }
             if (report.windowEndMs == null) return@launch postError(report.summary)
-            settleHabit(rule, !report.violated, report)
+            try {
+                settleHabit(rule, !report.violated, report)
+            } catch (_: IOException) {
+                postError("早睡记录未能保存，下次打开时将核对账本。")
+            }
         }
     }
 
@@ -1061,20 +1303,39 @@ class QiFeiViewModel(
         return false
     }
 
-    private suspend fun settleHabit(habit: HabitRule, success: Boolean, report: EarlySleepAuditReport? = null) {
+    private suspend fun settleHabit(
+        habit: HabitRule, success: Boolean, report: EarlySleepAuditReport? = null,
+        now: Long = System.currentTimeMillis(), automatic: Boolean = false
+    ) {
         if (habit.resolvedStatus() != HabitStatus.ACTIVE) return postError("请先启用习惯「${habit.title}」再打卡。")
         habitCheckInMutex.withLock {
             if (!reconcilePendingHabit()) return
-            val now = System.currentTimeMillis()
             val auditDate = report?.windowEndMs?.let { habitDateKey(Date(it)) }
+            val auditId = report?.windowEndMs?.let { sleepLedgerId(ledgerDay(it)) }
             val cadence = HabitCadence.fromHabit(habit)
             val times = privacySandbox.observeHabitCheckInHistory(habit.id).first()
             val completed = cadence.progressInCurrentPeriod(times, now).completed
-            if (auditDate != null && (privacySandbox.lastSleepAuditDate.first() == auditDate ||
-                    (success && (completed || privacySandbox.getHabitSuccessDate(habit.id).orEmpty() >= auditDate)))) {
-                return postBanner("$auditDate 的早睡记录已结算，本次仅刷新报告。")
+            if (auditDate != null) {
+                val last = privacySandbox.lastSleepAuditDate.first()
+                // 旧版账目没有固定编号。按两次 06:30 之间的写入时间核对旧账，避免下载全量账本。
+                val recorded = if (last == auditDate) true else {
+                    val start = report.windowEndMs
+                    val end = Calendar.getInstance().apply { timeInMillis = start; add(Calendar.DATE, 1) }.timeInMillis
+                    val entries = repository.readLedgerWindow(start, end).getOrElse {
+                        return postError("无法核对早睡账本，请联网后重试。")
+                    }
+                    entries.any { entry ->
+                        entry.id == auditId || (!entry.id.endsWith("_sleep") &&
+                            entry.resolvedSourceModule() == LedgerSourceModule.EARLY_SLEEP && entry.reason.startsWith("早睡回溯"))
+                    }
+                }
+                if (recorded || (last == null && success && privacySandbox.getHabitSuccessDate(habit.id) == auditDate)) {
+                    if (last != auditDate) privacySandbox.setLastSleepAuditDate(auditDate)
+                    if (!automatic) postBanner("$auditDate 的早睡记录已结算，本次仅刷新报告。")
+                    return
+                }
             }
-            if (success && completed) {
+            if (report == null && success && completed) {
                 return postBanner(if (cadence.periodType == HabitPeriodType.DAILY)
                     "今日已完成「${habit.title}」守约打卡，明天继续保持！" else "本周期目标已全部完成！")
             }
@@ -1091,7 +1352,7 @@ class QiFeiViewModel(
                 success -> "契约守约打卡"
                 else -> "契约违约自报"
             }
-            val action = HabitCheckIn(habit.id, now)
+            val action = HabitCheckIn(habit.id, now, auditId)
             val result = withContext(HabitWriteJournal(privacySandbox, auditDate)) {
                 writeHabitScore {
                     repository.applyRuleScoreChange(
@@ -1117,10 +1378,17 @@ class QiFeiViewModel(
                     null -> return postError("打卡结果尚未确认，请联网核对，勿重复打卡。")
                 }
             }
+            if (auditDate != null && action.alreadyRecorded) {
+                privacySandbox.discardPendingHabitWrite()
+                privacySandbox.setLastSleepAuditDate(auditDate)
+                if (!automatic) postBanner("$auditDate 的早睡记录已结算，本次仅刷新报告。")
+                return
+            }
             val undo = action.receipt.copy(auditDate = auditDate)
             try {
                 privacySandbox.appendHabitCheckIn(habit.id, now, undo)
             } catch (_: IOException) {
+                if (report != null) return postError("早睡已记账，本机记录将在下次打开时恢复。")
                 val reversed = writeHabitScore {
                     repository.applyRuleScoreChange(
                         profile, -undo.deltaApplied, "撤销保存失败的打卡：${habit.title}", "冲正原记录 ${undo.entryId}",
@@ -1135,6 +1403,7 @@ class QiFeiViewModel(
             }
             val recovered = result.getOrDefault(false)
             if (recovered && !clearLocalSnap()) return
+            if (automatic) return
             checkHabitCalibration(habit.copy(
                 recentSuccesses = (undo.previousRecentSuccesses + if (success) 1 else 0).coerceAtMost(1000),
                 recentFailures = (undo.previousRecentFailures + if (success) 0 else 1).coerceAtMost(1000)
@@ -1142,7 +1411,7 @@ class QiFeiViewModel(
             val message = report?.summary ?: if (success) {
                 "「${habit.title}」打卡成功，规则分 +${undo.deltaApplied}" + if (recovered) "，已重回安全线并清除本地抓拍" else ""
             } else "已记账 ${undo.deltaApplied} 分（含 48 小时体能赎罪窗口）"
-            postBanner(message, undo)
+            postBanner(message, undo.takeIf { report == null })
         }
     }
 
@@ -1162,11 +1431,13 @@ class QiFeiViewModel(
                         ?: return@optimisticHabitWrite postError("没有可撤销的记录。")
                     val habit = (habitsState.value as? DataState.Success)?.data?.find { it.id == habitId }
                         ?: return@optimisticHabitWrite postError("请等待习惯加载完成。")
+                    if (habit.completionMode() != HabitCompletionMode.MANUAL)
+                        return@optimisticHabitWrite postError("自动核验的记录不能撤销。")
                     val entries = repository.observeLedger(limit = null).catch {
                         postError("无法读取旧账本，请联网后重试。")
                     }.firstOrNull() ?: return@optimisticHabitWrite
                     val credit = entries.singleOrNull { entry ->
-                        entry.reason in listOf("契约守约打卡：${habit.title}", "早睡回溯守约：${habit.title}") &&
+                        entry.reason == "契约守约打卡：${habit.title}" &&
                             entry.createdAt?.let { ledgerDay(it.toDate().time) } == ledgerDay(time) &&
                             entries.none { it.id == "undo_${entry.id}" }
                     } ?: return@optimisticHabitWrite postError("旧版只保存了打卡日期，未找到唯一对应的加分记录。")
@@ -1182,6 +1453,9 @@ class QiFeiViewModel(
                         prior, credit.delta, credit.id, null)
                     action.receipt
                 }
+                if (original.wasSuccess && (habitsState.value as? DataState.Success)?.data
+                        ?.find { it.id == original.habitId }?.completionMode() != HabitCompletionMode.MANUAL)
+                    return@optimisticHabitWrite postError("仅支持撤销手动打卡和手动自报。")
                 val next = if (original.streakEntryId == null) null else actions.getOrNull(actions.indexOf(original) + 1)
                 val undo = original.copy(nextSameDay = next?.takeIf {
                     ledgerDay(it.checkinTimestampMs) == ledgerDay(original.checkinTimestampMs)
@@ -1274,6 +1548,8 @@ class QiFeiViewModel(
                 }
                 repository.updateHabit(habit.id, mapOf("status" to status.name))
                     .onSuccess {
+                        if (status == HabitStatus.ACTIVE && habit.resolvedStatus() != HabitStatus.ACTIVE &&
+                            !startHabitPeriod(habit)) return@onSuccess
                         dismissCalibrationDialog()
                         postBanner("契约「${habit.title}」状态已更新为 ${status.name}")
                     }.onFailure { postError(it.localizedMessage ?: "更新习惯状态失败") }

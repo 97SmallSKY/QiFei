@@ -55,6 +55,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -78,6 +79,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.example.data.countMeaningfulThoughtChars
+import com.example.domain.cloudFocusSeconds
 import com.example.domain.CrystallizationCard
 import com.example.domain.DifficultyTrack
 import com.example.domain.MentorStyle
@@ -121,8 +123,13 @@ fun SocraticStudioScreen(
         { session, text, audio, _ -> onSubmitFeynman(session, text, audio) },
     requestedSession: String? = null,
     onSessionOpened: () -> Unit = {},
-    onFocusSaved: (String, Int) -> Unit = { _, _ -> },
+    lastSessionId: String? = null,
+    onSessionSelected: (String) -> Unit = {},
+    loadFocusSeconds: suspend (SocraticSession) -> Int = { it.cloudFocusSeconds },
+    onFocusSaved: (SocraticSession, Int, Boolean) -> Unit = { _, _, _ -> },
     onAbandonSession: ((SocraticSession, Int) -> Unit)? = null,
+    pendingWebSessionId: String? = null,
+    onResumeWebReply: (SocraticSession) -> Unit = {},
     onResumeAssessment: (SocraticSession) -> Unit = {}
 ) {
     val unfinished = remember(sessions) { sessions.filter { it.resolvedState() != SocraticState.COMPLETED } }
@@ -131,7 +138,7 @@ fun SocraticStudioScreen(
     // 两个数据源都会按更新时间排序。保存草稿只改变顺序，选中的题目保持不变。
     val openIds = unfinished.mapTo(linkedSetOf()) { it.id }
     var previousIds by rememberSaveable { mutableStateOf(openIds) }
-    var selectedId by rememberSaveable { mutableStateOf(openIds.firstOrNull()) }
+    var selectedId by rememberSaveable { mutableStateOf(requestedSession ?: lastSessionId ?: openIds.firstOrNull()) }
     val newSession = unfinished.firstOrNull { it.id !in previousIds }
     val selectedSession = when {
         newSession != null -> newSession
@@ -156,6 +163,9 @@ fun SocraticStudioScreen(
             onSessionOpened()
         }
     }
+    LaunchedEffect(activeSession?.id) {
+        activeSession?.let { onSessionSelected(it.id) }
+    }
 
     var hintSessionId by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -179,6 +189,16 @@ fun SocraticStudioScreen(
     }
 
     Column(modifier.fillMaxSize().testTag("studio_list").padding(horizontal = 20.dp)) {
+        if (!aiBusy && pendingWebSessionId != null) {
+            unfinished.firstOrNull { it.id == pendingWebSessionId }?.let { waiting ->
+                OutlinedButton(onClick = {
+                    selectedId = waiting.id
+                    onResumeWebReply(waiting)
+                }, modifier = Modifier.fillMaxWidth().testTag("resume_web_reply")) {
+                    Text("继续粘贴网页回复 · ${waiting.promptTitle.practiceTitle}", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
         if (aiBusy) {
             Text(busyMessage.ifBlank { "正在检查思路…" }, style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
@@ -282,12 +302,13 @@ fun SocraticStudioScreen(
                 ActiveSocraticWorkspace(
                     session = activeSession, linkedClue = linkedClue, aiBusy = aiBusy,
                     controls = controls, confirmAbandon = abandoning, dismissAbandon = { abandoning = false },
-                    onFocusSaved = onFocusSaved, onSaveDraft = onSaveDraft, onSaveFeynmanDraft = onSaveFeynmanDraft,
+                    loadFocusSeconds = loadFocusSeconds, onFocusSaved = onFocusSaved,
+                    onSaveDraft = onSaveDraft, onSaveFeynmanDraft = onSaveFeynmanDraft,
                     onRequestHint = { draft, stuck, plank ->
                         hintSessionId = activeSession.id
                         onRequestHint(activeSession, draft, stuck, linkedClue, plank)
                     },
-                    onResumeAssessment = onResumeAssessment,
+                    onResumeAssessment = onResumeAssessment.takeUnless { activeSession.id == pendingWebSessionId },
                     onEnterFeynman = { draft, stuck -> onEnterFeynman(activeSession, draft, stuck) },
                     onAbandonSession = onAbandonSession,
                     onSubmitFeynman = { text, audio, seconds ->
@@ -305,13 +326,14 @@ private fun ColumnScope.ActiveSocraticWorkspace(
     controls: @Composable () -> Unit,
     confirmAbandon: Boolean,
     dismissAbandon: () -> Unit,
-    onFocusSaved: (String, Int) -> Unit,
+    loadFocusSeconds: suspend (SocraticSession) -> Int,
+    onFocusSaved: (SocraticSession, Int, Boolean) -> Unit,
     linkedClue: MultimodalClue?,
     aiBusy: Boolean,
     onSaveDraft: (SocraticSession, String, String) -> Unit,
     onSaveFeynmanDraft: (SocraticSession, String) -> Unit,
     onRequestHint: (String, String, Boolean) -> Unit,
-    onResumeAssessment: (SocraticSession) -> Unit,
+    onResumeAssessment: ((SocraticSession) -> Unit)?,
     onEnterFeynman: (String, String) -> Unit,
     onAbandonSession: ((SocraticSession, Int) -> Unit)?,
     onSubmitFeynman: (String, ByteArray?, Int) -> Unit
@@ -327,20 +349,24 @@ private fun ColumnScope.ActiveSocraticWorkspace(
     var feynmanChanged by remember(session.id) { mutableStateOf(false) }
 
     // 只累计本题在前台的时间。切题或退到后台时保留未满一秒的部分。
-    var focusMillis by rememberSaveable(session.id) { mutableLongStateOf(0L) }
+    val initialSeconds by produceState<Int?>(null, session.id) { value = loadFocusSeconds(session) }
+    val initialMillis = (initialSeconds ?: return) * 1000L
+    var focusMillis by rememberSaveable(session.id) { mutableLongStateOf(initialMillis) }
     var paused by rememberSaveable(session.id) { mutableStateOf(false) }
     var startedAt by remember(session.id) { mutableStateOf<Long?>(null) }
-    fun elapsedMillis() = focusMillis + (startedAt?.let { SystemClock.elapsedRealtime() - it } ?: 0L)
+    // 系统保存界面快照后，计时器仍会写入本机。恢复旧快照时不能丢掉这段时间。
+    fun elapsedMillis() = maxOf(focusMillis, initialMillis) + (startedAt?.let { SystemClock.elapsedRealtime() - it } ?: 0L)
     LifecycleResumeEffect(session.id, paused) {
         if (!paused) startedAt = SystemClock.elapsedRealtime()
         onPauseOrDispose {
             focusMillis = elapsedMillis()
             startedAt = null
-            onFocusSaved(session.id, (focusMillis / 1000).toInt())
+            onFocusSaved(session, (focusMillis / 1000).toInt(), true)
         }
     }
 
     val savePendingDrafts by rememberUpdatedState {
+        if (draftChanged || feynmanChanged) onFocusSaved(session, (elapsedMillis() / 1000).toInt(), true)
         if (draftChanged) {
             onSaveDraft(session, draftText, stuckPoint)
             draftChanged = false
@@ -417,7 +443,7 @@ private fun ColumnScope.ActiveSocraticWorkspace(
                     .semantics { contentDescription = label; stateDescription = status })
             }
         }
-        CandleFocusTimer(startedAt != null, ::elapsedMillis) { paused = !paused }
+        CandleFocusTimer(startedAt != null, ::elapsedMillis, { onFocusSaved(session, it, false) }) { paused = !paused }
         controls()
     }
     Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
@@ -445,7 +471,7 @@ private fun ColumnScope.ActiveSocraticWorkspace(
                 modifier = Modifier.testTag("session_created_meta"), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        if (state == SocraticState.ASSESSING_EFFORT && !aiBusy) {
+        if (state == SocraticState.ASSESSING_EFFORT && !aiBusy && onResumeAssessment != null) {
             OutlinedButton(
                 onClick = { onResumeAssessment(session) },
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("resume_assessment_button")
@@ -630,13 +656,16 @@ private fun ColumnScope.ActiveSocraticWorkspace(
 }
 
 @Composable
-private fun CandleFocusTimer(running: Boolean, elapsedMillis: () -> Long, onToggle: () -> Unit) {
+private fun CandleFocusTimer(running: Boolean, elapsedMillis: () -> Long, onTick: (Int) -> Unit, onToggle: () -> Unit) {
     var seconds by remember { mutableIntStateOf((elapsedMillis() / 1000).toInt()) }
     LaunchedEffect(running) {
         do {
             val elapsed = elapsedMillis()
             seconds = (elapsed / 1000).toInt()
-            if (running) delay(1000 - elapsed % 1000)
+            if (running) {
+                onTick(seconds)
+                delay(1000 - elapsed % 1000)
+            }
         } while (running)
     }
     Surface(onClick = onToggle, shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerLow,

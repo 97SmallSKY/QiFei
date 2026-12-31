@@ -95,7 +95,7 @@ sealed class MarkdownBlock(val id: Long, val text: String = "", val prefix: Stri
     }
 }
 
-private val marker = Regex("""^(#{1,3}|>|[ \t]*(?:- )?\[[ xX]?]|[-*]|\d{1,9}\.) """)
+private val marker = Regex("""^(#{1,3}|>|[ \t]*(?:- )?\[[ xX]?\]|[-*]|\d{1,9}\.) """)
 private fun parseLine(line: String, id: Long): MarkdownBlock {
     if (line == "---") return Divider(id)
     NoteMediaToken.parse(line)?.let { return Media(id, it) }
@@ -130,7 +130,7 @@ fun parseMarkdownBlocks(markdown: String): List<MarkdownBlock> = buildList {
 
 fun serializeMarkdownBlocks(blocks: List<MarkdownBlock>) = blocks.joinToString("\n") { it.markdown() }
 
-private val inlinePattern = Regex("""(\*\*|~~|==|`|\*)(.+?)\1|\[([^\]\n]+)]\(https?://[^)\n]+\)""")
+private val inlinePattern = Regex("""(\*\*|~~|==|`|\*)(.+?)\1|\[([^\]\n]+)\]\(https?://[^)\n]+\)""")
 private val faint = SpanStyle(color = Color(0x888B9793), fontSize = 11.sp)
 private val highlight = Color(0x66FFC34A)
 

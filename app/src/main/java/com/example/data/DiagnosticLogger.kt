@@ -48,7 +48,15 @@ private fun Throwable.diagnosticSummary(): String {
         is UnknownHostException -> "域名解析失败"
         else -> null
     }
-    return listOfNotNull(javaClass.simpleName, reason).joinToString(" · ").take(300)
+    val causes = generateSequence(this) { it.cause }.toList()
+    val classes = causes.joinToString(" <- ") { it.javaClass.simpleName }
+    val location = causes.firstNotNullOfOrNull { cause ->
+        cause.stackTrace.firstOrNull { it.className.startsWith("com.example.") && it.lineNumber > 0 }
+    }?.let { frame ->
+        val file = frame.fileName ?: frame.className.substringAfterLast('.').substringBefore('$') + ".kt"
+        "$file:${frame.lineNumber}"
+    }
+    return listOfNotNull(classes, reason, location).joinToString(" · ").take(300)
 }
 
 internal class AppDiagnosticLogger(private val directory: File) {

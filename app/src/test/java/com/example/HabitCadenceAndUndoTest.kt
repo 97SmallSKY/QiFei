@@ -16,6 +16,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ApplicationProvider
 import com.example.auth.getCurrentAppSigningSha1
 import com.example.auth.googleLoginError
+import com.example.data.BackupRestoreMode
 import com.example.data.QiFeiDataSource
 import com.example.data.ScoreAction
 import com.example.data.streakSelection
@@ -61,7 +62,11 @@ class HabitCadenceAndUndoTest {
     private lateinit var vm: QiFeiViewModel
 
     @Before
-    fun start() = Dispatchers.setMain(Dispatchers.Unconfined)
+    fun start() {
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        // Robolectric 会在不同用例之间复用游客 DataStore。每个用例从独立的打卡历史开始。
+        runBlocking { LocalPrivacySandbox(context).restoreCheckIns(emptyMap(), BackupRestoreMode.REPLACE) }
+    }
 
     @After
     fun stop() {
@@ -259,8 +264,8 @@ class HabitCadenceAndUndoTest {
                 if (today.value) TodayDashboardScreen(UserProfile(), emptyList(), listOf(habit), emptyList(),
                     emptyList(), emptyList(), emptySet(), System.currentTimeMillis(), true, {}, {}, { fail() }, {}, {}, {}, {}, {}, {})
                 else ContractsAndPetScreen(UserProfile(), listOf(habit), emptyList(), emptyList(), emptyList(),
-                    null, null, null, false, {}, { fail() }, {}, { _, _, _, _, _, _, _, _, _, _, _ -> },
-                    { _, _, _, _, _, _, _, _, _ -> }, {}, {}, { _, _ -> }, { _, _, _ -> }, { _, _ -> }, { _, _ -> },
+                    null, null, null, false, {}, { fail() }, {}, { _, _, _, _, _, _, _, _, _, _, _, _ -> },
+                    { _, _, _, _, _, _, _, _, _, _ -> }, {}, {}, { _, _ -> }, { _, _, _ -> }, { _, _ -> }, { _, _ -> },
                     { _, _, _, _ -> }, { _, _, _ -> }, { _, _ -> }, { _, _, _ -> }, {})
             }
         }
@@ -289,6 +294,38 @@ class HabitCadenceAndUndoTest {
                 provisional, addedThinkMinutes, addedEpiphanies, updateStreak, succeededStreak,
                 spawnPhysicalDebtOnViolation, action)
         }
+    }
+
+    @Test
+    fun interruptedCatchUpResumesOnlyMissingLedgerEntriesAndRetainsTheOriginalCap() = runBlocking {
+        repo.ensureUserProfileInitialized(null).getOrThrow()
+        val habit = manual()
+        repo.restoreSnapshot(repo.loadSnapshotForMigration().copy(habits = listOf(habit)))
+        val disk = LocalPrivacySandbox(context, "partial_catchup")
+        var submitted = 0
+        val source = interceptScore { _, commit ->
+            val applied = commit()
+            if (++submitted == 2) Result.failure(java.io.IOException("第二笔回执丢失")) else applied
+        }
+        vm = QiFeiViewModel(context, "游客", source, privacySandbox = disk)
+        vm.profileState.first { it is DataState.Success && it.data != null }
+        vm.refreshAutomaticPenalties(date(3, 1)).join()
+        vm.refreshAutomaticPenalties(date(3, 10)).join()
+        assertNotNull(vm.feedback.value.errorMessage)
+        assertEquals(2, repo.observeLedger().first().size)
+        assertEquals(date(3, 1), disk.habitSettledPeriod(habit.id))
+        vm.viewModelScope.coroutineContext.job.cancelAndJoin()
+        val reopened = LocalGuestQiFeiRepository(context)
+        vm = QiFeiViewModel(context, "游客", reopened, privacySandbox = disk)
+        vm.profileState.first { it is DataState.Success && it.data != null }
+        vm.refreshAutomaticPenalties(date(3, 10)).join()
+        val result = reopened.loadSnapshotForMigration()
+        assertEquals(date(3, 10), disk.habitSettledPeriod(habit.id))
+        assertEquals(65, result.profile?.ruleScore)
+        assertEquals(3, result.ledger.distinctBy { it.id }.size)
+        assertEquals(3, result.debts.size)
+        assertEquals(3, result.habits.single().recentFailures)
+        assertTrue(disk.habitActions.first().isEmpty())
     }
 
     @Test
@@ -717,7 +754,39 @@ class HabitCadenceAndUndoTest {
         assertEquals("按时吃药", saved?.title)
         assertEquals("日常自律", saved?.domain)
         assertEquals("次/天", saved?.unit)
+        assertEquals(3, saved?.rewardPoints)
+        assertEquals(5, saved?.penaltyPoints)
         assertEquals(HabitCompletionMode.MANUAL, saved?.completionMode())
+    }
+
+    @Test
+    fun existingHabitPreservesIndependentValuesAndRejectsInvalidAdjustments() = runComposeUiTest {
+        val existing = HabitRule(id = "old", title = "跑步", rewardPoints = 7, penaltyPoints = 11,
+            recentSuccesses = 20, recentFailures = 3)
+        var saved: HabitRule? = null
+        setContent { QiFeiTheme { HabitEditorSheet(existing, 1, { rule, _ -> saved = rule }, {}) } }
+        val reward = onNodeWithTag("habit_reward_input")
+        val penalty = onNodeWithTag("habit_penalty_input")
+        reward.assertTextContains("7")
+        penalty.assertTextContains("11")
+        reward.performTextReplacement("0")
+        onNodeWithTag("save_habit_button").assertIsNotEnabled()
+        reward.performTextReplacement("51")
+        onNodeWithTag("save_habit_button").assertIsNotEnabled()
+        reward.performTextReplacement("50")
+        penalty.assertTextContains("11")
+        onNodeWithText("轻度 +2 / -3").performScrollTo().performClick()
+        reward.assertTextContains("2")
+        penalty.assertTextContains("3")
+        onNodeWithText("标准 +3 / -5").performScrollTo().performClick()
+        reward.assertTextContains("3")
+        penalty.assertTextContains("5")
+        penalty.performTextReplacement("1")
+        onNodeWithTag("save_habit_button").performClick()
+        assertEquals(3, saved?.rewardPoints)
+        assertEquals(1, saved?.penaltyPoints)
+        assertEquals(20, saved?.recentSuccesses)
+        assertEquals(3, saved?.recentFailures)
     }
 
     @Test
@@ -726,22 +795,23 @@ class HabitCadenceAndUndoTest {
         setContent { QiFeiTheme { HabitEditorSheet(HabitRule(), 3, { rule, _ -> saved = rule }, {}) } }
         onNodeWithText("深度思考（每周2次）").performClick()
         onNodeWithText("每周").performScrollTo().performClick()
-        onNodeWithTag("habit_preview").assertTextContains("每周完成 2 次 · 每次达标 +5 分，未做到 -5 分")
+        onNodeWithTag("habit_preview").assertTextContains("每周完成 2 次 · 每次达标 +3 分，未做到 -5 分")
         onNodeWithText("每月").performScrollTo().performClick()
         onNodeWithTag("habit_count_minus").performScrollTo().performClick()
         onNodeWithTag("habit_preview").assertTextContains("每月完成 1 次", substring = true)
         onNodeWithText("自定义天数").performScrollTo().performClick()
         onNodeWithText("30天").performScrollTo().performClick()
         onNodeWithTag("habit_count_plus").performScrollTo().performClick()
-        onNodeWithTag("habit_preview").assertTextContains("每 30 天完成 2 次 · 每次达标 +5 分，未做到 -5 分")
+        onNodeWithTag("habit_preview").assertTextContains("每 30 天完成 2 次 · 每次达标 +3 分，未做到 -5 分")
         onNodeWithTag("habit_days_input").performTextReplacement("366")
         onNodeWithTag("save_habit_button").assertIsNotEnabled()
         onNodeWithTag("habit_days_input").performTextReplacement("14")
-        onNodeWithText("严格 ±10").performScrollTo().performClick()
+        onNodeWithText("严格 +5 / -10").performScrollTo().performClick()
         onNodeWithText("加入备选列表").performClick()
         assertEquals("题/14天", saved?.unit)
         assertEquals(2, saved?.targetValue)
-        assertEquals(10, saved?.rewardPoints)
+        assertEquals(5, saved?.rewardPoints)
+        assertEquals(10, saved?.penaltyPoints)
         assertEquals(HabitStatus.BENCH_POOL, saved?.resolvedStatus())
     }
 
@@ -817,9 +887,9 @@ class HabitCadenceAndUndoTest {
     @Test
     fun legacyDateUsesHistoricCreditEvenAfterRewardEdit() = runBlocking {
         repo.ensureUserProfileInitialized(null).getOrThrow()
-        val habit = repo.observeHabits().first().first()
+        val habit = manual()
         repo.applyRuleScoreChange(requireNotNull(repo.observeProfile().first()), 7, "契约守约打卡：${habit.title}", "",
-            LedgerSourceModule.EARLY_SLEEP, updateStreak = true, action = HabitCheckIn(habit.id)).getOrThrow()
+            LedgerSourceModule.SOCRATIC, updateStreak = true, action = HabitCheckIn(habit.id)).getOrThrow()
         LocalPrivacySandbox(context).markHabitSuccessToday(habit.id, SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()))
         open()
         withTimeout(5000) { vm.habitsState.first { it is DataState.Success } }
@@ -851,8 +921,8 @@ class HabitCadenceAndUndoTest {
                     ContractsAndPetScreen(
                         UserProfile(), listOf(habit), emptyList(), emptyList(), emptyList(), null, null, null, false,
                         onRunEarlySleepAudit = {}, onRecordHabitSuccess = {}, onRecordHonestSlip = {},
-                        onCreateHabit = { _, _, _, _, _, _, _, _, _, _, _ -> },
-                        onEditHabit = { _, _, _, _, _, _, _, _, _ -> }, onDeleteHabit = {}, onCheckHabitCalibration = {},
+                        onCreateHabit = { _, _, _, _, _, _, _, _, _, _, _, _ -> },
+                        onEditHabit = { _, _, _, _, _, _, _, _, _, _ -> }, onDeleteHabit = {}, onCheckHabitCalibration = {},
                         onSetHabitStatus = { _, _ -> }, onAuditSpendingUri = { _, _, _ -> },
                         onCreateDebt = { _, _ -> }, onLogDebtProgress = { _, _ -> },
                         onCreateDelayedReview = { _, _, _, _ -> }, onSubmitReviewAnswer = { _, _, _ -> },

@@ -83,7 +83,8 @@ internal fun HabitEditorSheet(
     var days by rememberSaveable { mutableStateOf(if (initial.periodDays > 1) initial.periodDays.toString() else "14") }
     var count by rememberSaveable { mutableIntStateOf(initial.timesPerPeriod) }
     var unit by rememberSaveable { mutableStateOf(initial.actionUnit) }
-    var penalty by rememberSaveable { mutableStateOf(habit.penaltyPoints.toString()) }
+    var rewardText by rememberSaveable { mutableStateOf(if (editing) habit.rewardPoints.toString() else "3") }
+    var penalty by rememberSaveable { mutableStateOf(if (editing) habit.penaltyPoints.toString() else "5") }
     var cutoff by rememberSaveable { mutableIntStateOf(habit.sleepCutoffHour * 60 + habit.sleepCutoffMinute) }
     val custom = period == HabitPeriodType.CUSTOM_DAYS
     val numberOfDays = days.toIntOrNull() ?: 0
@@ -101,10 +102,11 @@ internal fun HabitEditorSheet(
         ?: configs?.get(habit.id)?.takeIf { initial.periodType == period || module == HabitModuleType.EARLY_SLEEP }
         ?: defaultReminder
     val validDays = !custom || numberOfDays in 2..365
-    val reward = if (editing && points == habit.penaltyPoints) habit.rewardPoints else points
+    val reward = rewardText.toIntOrNull() ?: 0
+    val validPoints = reward in 1..50 && points in 1..50
     val reservedTitle = mode == HabitCompletionMode.MANUAL && module == HabitModuleType.DEEP_THINKING &&
         title.trim() in listOf("深度思考", "每日深度闭关一题")
-    val valid = title.isNotBlank() && !reservedTitle && points in 1..50 && validDays && (!editing || configs != null)
+    val valid = title.isNotBlank() && !reservedTitle && validPoints && validDays && (!editing || configs != null)
     val colors = MaterialTheme.colorScheme
     val typography = MaterialTheme.typography
     val numbers = KeyboardOptions(keyboardType = KeyboardType.Number)
@@ -135,6 +137,7 @@ internal fun HabitEditorSheet(
                                 days = if (period == HabitPeriodType.CUSTOM_DAYS) template.cadence.periodDays.toString() else "14"
                                 count = template.cadence.timesPerPeriod
                                 unit = template.cadence.actionUnit
+                                rewardText = "3"
                                 penalty = "5"
                                 cutoff = 23 * 60 + 30
                             }, label = { Text("${template.name}（${template.label}）") }, shape = CircleShape)
@@ -191,7 +194,7 @@ internal fun HabitEditorSheet(
                 Surface(color = colors.primaryContainer, shape = MaterialTheme.shapes.large, modifier = Modifier.fillMaxWidth()) {
                     Text(when {
                         !validDays -> "请填写 2 到 365 之间的天数"
-                        points !in 1..50 -> "奖惩分值应在 1 到 50 之间"
+                        !validPoints -> "奖惩分值应在 1 到 50 之间"
                         else -> "${cadence.periodName}完成 $count 次 · 每次达标 +$reward 分，未做到 -$points 分"
                     }, Modifier.padding(16.dp).testTag("habit_preview"), style = typography.titleMedium)
                 }
@@ -214,11 +217,17 @@ internal fun HabitEditorSheet(
                 HabitReminderEditor(draft, reminder, settings.forcedModeEnabled) { reminderJson = it.json().toString() }
                 Text("奖惩分值", style = typography.titleMedium)
                 FlowRow(horizontalArrangement = gap) {
-                    listOf(3 to "轻度", 5 to "标准", 10 to "严格").forEach { (value, label) ->
-                        FilterChip(points == value, { penalty = value.toString() }, label = { Text("$label ±$value") })
+                    listOf(Triple("轻度", 2, 3), Triple("标准", 3, 5), Triple("严格", 5, 10)).forEach { (label, gain, loss) ->
+                        FilterChip(reward == gain && points == loss, {
+                            rewardText = gain.toString()
+                            penalty = loss.toString()
+                        }, label = { Text("$label +$gain / -$loss") })
                     }
                 }
-                OutlinedTextField(penalty, { penalty = it.filter(Char::isDigit).take(2) }, label = { Text("自定分值（1 到 50）") },
+                OutlinedTextField(rewardText, { rewardText = it }, label = { Text("达标加分（1 到 50）") },
+                    singleLine = true, isError = reward !in 1..50, keyboardOptions = numbers,
+                    modifier = Modifier.fillMaxWidth().testTag("habit_reward_input"))
+                OutlinedTextField(penalty, { penalty = it }, label = { Text("未做到扣分（1 到 50）") },
                     singleLine = true, isError = points !in 1..50, keyboardOptions = numbers,
                     modifier = Modifier.fillMaxWidth().testTag("habit_penalty_input"))
                 OutlinedTextField(description, { description = it.take(120) }, label = { Text("怎样算完成（选填）") },

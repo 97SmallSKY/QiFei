@@ -24,14 +24,20 @@ import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.ai.AiTask
+import com.example.ai.PendingWebReply
+import com.example.ai.WEB_REPLY_TTL_MS
 import com.example.data.DiagnosticEvent.SLEEP_MISSED
 import com.example.data.DiagnosticEvent.SLEEP_NO_ACCESS
 import com.example.data.DiagnosticEvent.SLEEP_PASS
 import com.example.data.DiagnosticEvent.SLEEP_UNAVAILABLE
 import com.example.domain.PetUpdateSnapshot
 import com.example.domain.SharedContentParser
+import com.example.domain.SocraticState
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -426,6 +432,62 @@ open class LocalPrivacySandbox internal constructor(
     private val prefix = owner?.let { "$it:" }.orEmpty()
     private val keyAlias = "${prefix}qifei_damp_snap"
     private val sleepAuditKey = stringPreferencesKey("${prefix}last_sleep_audit_date")
+    private val debtPenaltyKey = stringPreferencesKey("${prefix}last_debt_overdue_penalty_date")
+    private fun settledPeriodKey(id: String) = longPreferencesKey("${prefix}habit_settled_period_$id")
+    private val activeSessionKey = stringPreferencesKey("${prefix}last_active_session_id")
+    private val pendingWebKey = stringPreferencesKey("${prefix}pending_web_reply")
+    private fun focusKey(id: String) = intPreferencesKey("${prefix}session_focus_sec_$id")
+
+    fun sessionFocusSeconds(sessionId: String, fallbackSeconds: Int = 0): Flow<Int> =
+        preferences.data.map { it[focusKey(sessionId)] ?: fallbackSeconds }.distinctUntilChanged()
+
+    suspend fun getSessionFocusSeconds(sessionId: String): Int = sessionFocusSeconds(sessionId).first()
+
+    suspend fun saveSessionFocusSeconds(sessionId: String, seconds: Int) {
+        preferences.edit { it[focusKey(sessionId)] = seconds }
+    }
+
+    fun lastActiveSessionId(): Flow<String?> = preferences.data.map { it[activeSessionKey] }.distinctUntilChanged()
+
+    suspend fun saveLastActiveSessionId(sessionId: String?) {
+        preferences.edit {
+            if (sessionId == null) it.remove(activeSessionKey) else it[activeSessionKey] = sessionId
+        }
+    }
+
+    suspend fun clearSessionFocus(sessionId: String) {
+        preferences.edit {
+            it.remove(focusKey(sessionId))
+            if (it[activeSessionKey] == sessionId) it.remove(activeSessionKey)
+        }
+    }
+
+    internal suspend fun savePendingWebReply(reply: PendingWebReply?) {
+        preferences.edit { prefs ->
+            if (reply == null) prefs.remove(pendingWebKey)
+            else prefs[pendingWebKey] = JSONObject()
+                .put("sessionId", reply.sessionId).put("task", reply.task.name)
+                .put("targetHintLevel", reply.targetHintLevel?.name ?: JSONObject.NULL)
+                .put("prompt", reply.prompt).put("profileId", reply.profileId)
+                .put("savedAtMs", reply.savedAtMs).toString()
+        }
+    }
+
+    internal suspend fun pendingWebReply(nowMs: Long = System.currentTimeMillis()): PendingWebReply? {
+        val raw = preferences.data.first()[pendingWebKey] ?: return null
+        val json = JSONObject(raw)
+        val savedAt = json.getLong("savedAtMs")
+        if (nowMs - savedAt >= WEB_REPLY_TTL_MS) {
+            savePendingWebReply(null)
+            return null
+        }
+        return PendingWebReply(
+            json.getString("sessionId"), AiTask.valueOf(json.getString("task")),
+            (json.opt("targetHintLevel") as? String)?.let(SocraticState::valueOf),
+            json.getString("prompt"), json.getString("profileId"), savedAt
+        )
+    }
+
     private val sandboxDir = File(context.filesDir, "qifei_private_sandbox").let { root ->
         if (owner == null) root else File(root, owner)
     }
@@ -565,6 +627,19 @@ open class LocalPrivacySandbox internal constructor(
         preferences.edit { it[sleepAuditKey] = date }
     }
 
+    val lastDebtOverduePenaltyDate = preferences.data.map { it[debtPenaltyKey] }.distinctUntilChanged()
+
+    internal suspend fun saveDebtPenaltyDate(date: String) {
+        preferences.edit { it[debtPenaltyKey] = date }
+    }
+
+    internal suspend fun habitSettledPeriod(habitId: String): Long? =
+        preferences.data.first()[settledPeriodKey(habitId)]
+
+    internal suspend fun saveHabitSettledPeriods(starts: Map<String, Long>) {
+        preferences.edit { prefs -> starts.forEach { (id, start) -> prefs[settledPeriodKey(id)] = start } }
+    }
+
     private fun habitSuccessKey(habitId: String) = stringPreferencesKey("${prefix}habit_success_date_$habitId")
 
     private fun historyKey(id: String) = stringPreferencesKey("${prefix}habit_checkins_$id")
@@ -647,7 +722,8 @@ open class LocalPrivacySandbox internal constructor(
         }
     }.toString()
 
-    val habitActions = habitPreferences.map { it[undoKey] }.distinctUntilChanged().map { actions(it) }
+    val habitActions = habitPreferences.map { it[undoKey] }.distinctUntilChanged()
+        .map { raw -> actions(raw).filter { it.auditDate == null } }
 
     // 同一账号一次只结算一笔。独立保存待核对的凭据，保留原始历史直到确认冲正。
     internal suspend fun savePendingHabitWrite(action: LastHabitActionUndo, reversing: Boolean) {
@@ -673,9 +749,12 @@ open class LocalPrivacySandbox internal constructor(
             if (action?.wasSuccess != false) saveHistory(prefs, habitId, history(prefs, habitId) + epochMs)
             if (action != null) {
                 prefs.remove(pendingKey)
-                val recent = actions(prefs).filter { ledgerDay(epochMs) - ledgerDay(it.checkinTimestampMs) < 365 }
-                prefs[undoKey] = encodeActions(recent + action)
-                action.auditDate?.let { prefs[sleepAuditKey] = it }
+                if (action.auditDate != null) {
+                    prefs[sleepAuditKey] = action.auditDate
+                } else {
+                    val recent = actions(prefs).filter { ledgerDay(epochMs) - ledgerDay(it.checkinTimestampMs) < 365 }
+                    prefs[undoKey] = encodeActions(recent + action)
+                }
             }
         }
     }

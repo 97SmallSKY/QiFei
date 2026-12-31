@@ -67,7 +67,7 @@ class DiagnosticLoggerTest {
         assertEquals(listOf("Auth", "Auth", "AI", "Sync"), entries.map { it.tag })
         assertTrue(entries.first().error.orEmpty().contains("DEVELOPER_ERROR"))
         assertTrue(entries[1].error.orEmpty().contains("ERROR_INVALID_CREDENTIAL"))
-        assertEquals("IOException", entries[2].error)
+        assertTrue(entries[2].error.orEmpty().startsWith("IOException · DiagnosticLoggerTest.kt:"))
         assertTrue(entries.last().error.orEmpty().contains("PERMISSION_DENIED"))
         assertTrue(entries.all { it.ts > 0 && it.message.length <= 500 && it.error.orEmpty().length <= 300 })
         val lines = File(directory, "diagnostics.jsonl").readLines()
@@ -76,6 +76,43 @@ class DiagnosticLoggerTest {
         for (line in lines) {
             assertEquals(setOf("seq", "ts", "level", "tag", "message", "error"), JSONObject(line).keys().asSequence().toSet())
         }
+    }
+
+    @Test
+    fun initializerFailureIncludesCauseAndFirstAppFrameWithoutRawText() = runBlocking {
+        val cause = java.util.regex.PatternSyntaxException("私密草稿", "隐私表达式", 0).apply {
+            stackTrace = arrayOf(
+                StackTraceElement("android.icu.Regex", "compile", "Regex.java", 7),
+                StackTraceElement("com.example.ai.WebAiResponseParser", "<clinit>", "WebAiResponseParser.kt", 36),
+                StackTraceElement("com.example.MainActivity", "start", "MainActivity.kt", 100)
+            )
+        }
+        val failure = ExceptionInInitializerError(cause).apply { stackTrace = emptyArray() }
+        AppDiagnosticLogger.error(CRASH, failure)
+        assertEquals("ExceptionInInitializerError <- PatternSyntaxException · WebAiResponseParser.kt:36",
+            logger.readRecent().single().error)
+        assertFalse(logger.exportText().contains("隐私表达式"))
+    }
+
+    @Test
+    fun failedBackupTransfersAlwaysLogAnErrorWithoutResponseOrCredentials() = runBlocking {
+        val repo = LocalGuestQiFeiRepository(context)
+        repo.ensureUserProfileInitialized(null).getOrThrow()
+        val manager = DataBackupSyncManager(context, repo, JournalAndGoalStore(context), LocalPrivacySandbox(context), client)
+        manager.saveSettings(BackupSettings(false, endpointOverride = "https://backup.invalid", tokenOverride = "secret-bearer"))
+        code = 503
+        assertFalse(manager.syncNowToServer())
+        code = 0
+        assertFalse(manager.restoreFromServer(BackupRestoreMode.MERGE))
+        code = 200
+        assertFalse(manager.restoreFromServer(BackupRestoreMode.REPLACE))
+        val failures = logger.readRecent().filter { it.message == BACKUP_FAILED.message }
+        assertEquals(3, failures.size)
+        assertTrue(failures.all { !it.error.isNullOrBlank() })
+        assertTrue(failures[1].error!!.contains("IOException"))
+        assertTrue(failures[2].error!!.contains("IllegalArgumentException"))
+        assertFalse(logger.exportText().contains("不应显示"))
+        assertFalse(logger.exportText().contains("secret-bearer"))
     }
 
     @Test
@@ -116,7 +153,7 @@ class DiagnosticLoggerTest {
                 val row = JSONObject(File(directory, "diagnostics.jsonl").readLines().last())
                 assertEquals("Crash", row.getString("tag"))
                 assertEquals("ERROR", row.getString("level"))
-                assertEquals("IllegalStateException", row.getString("error"))
+                assertTrue(row.getString("error").startsWith("IllegalStateException · DiagnosticLoggerTest.kt:"))
                 calls++
             }
             repeat(2) { AppDiagnosticLogger.installCrashHandler(context) }

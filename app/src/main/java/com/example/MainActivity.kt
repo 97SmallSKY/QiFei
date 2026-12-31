@@ -130,6 +130,7 @@ import com.google.firebase.auth.auth
 import java.util.Calendar
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
@@ -446,12 +447,18 @@ private fun QiFeiAuthenticatedShell(
     var openGoals by rememberSaveable { mutableStateOf(false) }
     var requestedTool by rememberSaveable { mutableStateOf<HabitTool?>(null) }
     var requestedSession by rememberSaveable { mutableStateOf<String?>(null) }
-    var lastSession by rememberSaveable { mutableStateOf<String?>(null) }
-    var focusSeconds by rememberSaveable { mutableIntStateOf(0) }
+    val lastSessionState by vm.lastActiveSessionId.collectAsStateWithLifecycle()
+    val lastSession = (lastSessionState as? DataState.Success)?.data
     var resumedAt by remember { mutableStateOf(System.currentTimeMillis()) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         resumedAt = System.currentTimeMillis()
-        vm.refreshSleepInsight(resumedAt)
+    }
+    val habitsReady = profile != null && habitsState is DataState.Success
+    LaunchedEffect(vm, resumedAt, habitsReady, habits.isEmpty()) {
+        if (habitsReady) {
+            vm.refreshSleepInsight(resumedAt)
+            vm.refreshAutomaticPenalties(resumedAt)
+        }
     }
     val now by produceState(resumedAt, reviews, cards, debts, selectedTab, resumedAt) {
         val deadlines = reviews.map { it.unlockEpochMs } + cards.map { it.nextReforgeEpochMs }
@@ -512,8 +519,9 @@ private fun QiFeiAuthenticatedShell(
             if (habit.id in pending) return@filter false
             if (habit.completionMode() == HabitCompletionMode.MANUAL &&
                 (progress[habit.id]?.doneCount ?: 0) > 0) return@filter true
-            val time = last[habit.id]?.checkinTimestampMs ?: return@filter false
-            time >= HabitCadence.fromHabit(habit).currentWindowBounds(now).first
+            val action = last[habit.id] ?: return@filter false
+            if (action.wasSuccess && habit.completionMode() != HabitCompletionMode.MANUAL) return@filter false
+            action.checkinTimestampMs >= HabitCadence.fromHabit(habit).currentWindowBounds(now).first
         }.mapTo(mutableSetOf()) { it.id }
     }
     fun practice(id: String? = null) {
@@ -632,8 +640,8 @@ private fun QiFeiAuthenticatedShell(
 
                         Box(modifier = Modifier.weight(1f).widthIn(max = 760.dp).fillMaxWidth()) {
                             val sources = when (selectedTab) {
-                                0 -> listOf(profileState, sessionsState, habitsState, cardsState, debtsState, reviewsState)
-                                1 -> if (materials) listOf(cluesState) else listOf(sessionsState, cluesState, cardsState)
+                                0 -> listOf(profileState, sessionsState, lastSessionState, habitsState, cardsState, debtsState, reviewsState)
+                                1 -> if (materials) listOf(cluesState) else listOf(sessionsState, lastSessionState, cluesState, cardsState)
                                 2 -> listOf(habitsState, reviewsState, debtsState, ledgerState)
                                 else -> listOf(cardsState)
                             }
@@ -662,6 +670,11 @@ private fun QiFeiAuthenticatedShell(
                                     )
                                 }
                                 val page = if (selectedTab == 1 && materials) 4 else selectedTab
+                                if (page == 1) {
+                                    LaunchedEffect(vm, resumedAt, feedback.aiBusy, sessions.map { it.id to it.state }) {
+                                        vm.recoverSocraticSessions(sessions)
+                                    }
+                                }
                                 tabState.SaveableStateProvider(page) {
                                     when (page) {
                                         0 -> TodayDashboardScreen(
@@ -703,13 +716,16 @@ private fun QiFeiAuthenticatedShell(
                                             onLaunchReforge = reforge,
                                             onOpenReview = { requestedReviewId = it.id; selectedTab = 2 },
                                             onExercise = { requestedTool = HabitTool.EXERCISE; selectedTab = 2 },
-                                            lastSessionId = lastSession, focusSeconds = focusSeconds
+                                            lastSessionId = lastSession, observeFocus = vm::sessionFocusSeconds
                                         )
 
                                         1 -> SocraticStudioScreen(
                                             requestedSession = requestedSession,
                                             onSessionOpened = { requestedSession = null },
-                                            onFocusSaved = { id, seconds -> lastSession = id; focusSeconds = seconds },
+                                            lastSessionId = lastSession,
+                                            onSessionSelected = vm::saveLastActiveSessionId,
+                                            loadFocusSeconds = { vm.sessionFocusSeconds(it).first() },
+                                            onFocusSaved = vm::saveSessionFocusSeconds,
                                             profile = profile,
                                             sessions = sessions,
                                             clues = clues,
@@ -728,6 +744,8 @@ private fun QiFeiAuthenticatedShell(
                                             onSubmitFeynman = vm::submitFeynmanArticulation,
                                             onSubmitFeynmanWithFocus = vm::submitFeynmanArticulation,
                                             onAbandonSession = vm::abandonSocraticSession,
+                                            pendingWebSessionId = vm.pendingWebSessionId.collectAsStateWithLifecycle().value,
+                                            onResumeWebReply = vm::resumeWebReply,
                                             onResumeAssessment = vm::resumeAssessment
                                         )
 

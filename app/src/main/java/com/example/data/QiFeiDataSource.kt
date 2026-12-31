@@ -35,9 +35,16 @@ internal val starterHabits = listOf(
 )
 
 // 业务记录与账本必须一起保存，避免断网后只留下已完成的题目或已还清的债务。
-sealed interface ScoreAction
+sealed interface ScoreAction {
+    val fixedLedgerId: String? get() = null
+}
 data class SessionCompletion(val session: SocraticSession, val card: CrystallizationCard) : ScoreAction
-class HabitCheckIn(val habitId: String, val timestampMs: Long = System.currentTimeMillis()) : ScoreAction {
+class HabitCheckIn(
+    val habitId: String,
+    val timestampMs: Long = System.currentTimeMillis(),
+    override val fixedLedgerId: String? = null
+) : ScoreAction {
+    internal var alreadyRecorded = false
     // 使用事务实际读到的分数和次数，避免连点时界面还停留在上一笔。
     lateinit var receipt: LastHabitActionUndo
         private set
@@ -97,6 +104,15 @@ data class LastHabitActionUndo(
 }
 
 data class DebtRedemption(val debtId: String, val completedAmount: Int) : ScoreAction
+internal data class OverdueDebtPenalty(val date: String) : ScoreAction {
+    override val fixedLedgerId = "debt_overdue_${date.replace("-", "")}"
+}
+
+internal fun ScoreAction?.violationDebt(reason: String): PhysicalDebt {
+    val settledAt = (this as? HabitCheckIn)?.timestampMs ?: System.currentTimeMillis()
+    return PhysicalDebt(reason = reason.take(180), dueEpochMs = settledAt + 48L * 3_600_000L)
+}
+
 data class NewReview(val item: DelayedReviewItem) : ScoreAction {
     // 保存成功后用真实记录编号预约抽查，跳转系统时钟前就能完成本机预约。
     internal lateinit var savedId: String
@@ -113,6 +129,8 @@ internal fun ledgerDay(now: Long = System.currentTimeMillis(), zone: TimeZone = 
     ((now + zone.getOffset(now)) / 86_400_000L).toInt()
 
 internal fun dailyLedgerId(day: Int) = "day_" + day.toString().padStart(8, '0')
+
+internal fun sleepLedgerId(day: Int) = "${dailyLedgerId(day)}_sleep"
 
 internal fun String.streakDay(): Int? =
     if (startsWith("day_")) removePrefix("day_").substringBefore('_').toIntOrNull() else null
@@ -190,6 +208,7 @@ interface QiFeiDataSource {
     fun observeProfile(): Flow<UserProfile?>
     fun observeHabits(): Flow<List<HabitRule>>
     fun observeLedger(limit: Int? = 40): Flow<List<ScoreLedgerEntry>>
+    suspend fun readLedgerWindow(startMs: Long, endMs: Long): Result<List<ScoreLedgerEntry>>
     fun observeSessions(): Flow<List<SocraticSession>>
     fun observeCards(): Flow<List<CrystallizationCard>>
     fun observeClues(): Flow<List<MultimodalClue>>

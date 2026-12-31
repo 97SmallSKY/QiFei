@@ -8,6 +8,10 @@ import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.roundToInt
 
+// 旧版本新建题目时默认写入 1 分钟，不能算作实际专注时长。
+internal val SocraticSession.cloudFocusSeconds: Int
+    get() = if (durationMinutes > 1) durationMinutes * 60 else 0
+
 enum class HabitCompletionMode {
     AUTO_EARLY_SLEEP, AUTO_DEEP_THINKING, AUTO_DELAYED_REVIEW, AUTO_SPENDING_BUDGET, MANUAL
 }
@@ -117,6 +121,25 @@ data class HabitCadence(
 }
 
 private fun localDay(ms: Long) = Math.floorDiv(ms + TimeZone.getDefault().getOffset(ms), 86_400_000L).toInt()
+
+// 只检查启用本地结算后完整结束的周期，从最近一项开始。日历边界沿用进度卡的定义。
+internal fun HabitRule.missedPeriods(watermarkMs: Long?, nowMs: Long, checkIns: List<Long>): List<Long> {
+    if (watermarkMs == null || resolvedStatus() != HabitStatus.ACTIVE ||
+        resolvedModuleType() == HabitModuleType.EARLY_SLEEP) return emptyList()
+    val cadence = HabitCadence.fromHabit(this)
+    var end = cadence.currentWindowBounds(nowMs).first
+    if (end <= watermarkMs) return emptyList()
+    val counts = checkIns.asSequence().filter { it in watermarkMs until end }
+        .groupingBy { cadence.currentWindowBounds(it).first }.eachCount()
+    return buildList {
+        while (end > watermarkMs) {
+            val start = cadence.currentWindowBounds(end - 1).first
+            if (start < watermarkMs) break
+            if ((counts[start] ?: 0) < cadence.timesPerPeriod) add(start)
+            end = start
+        }
+    }
+}
 
 val HabitRule.sleepLimitMinutes: Int
     get() = if (unit == "分钟") targetValue.coerceIn(1, 30) else 3

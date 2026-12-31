@@ -15,6 +15,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -23,6 +24,7 @@ import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.LocalGuestQiFeiRepository
+import com.example.data.LocalPrivacySandbox
 import com.example.data.QiFeiDataSource
 import com.example.domain.BackgroundPolicy
 import com.example.domain.DanmakuLevel
@@ -308,6 +310,91 @@ class Wave2SocraticExperienceTest {
         onNodeWithText("新建练习").performClick()
         sessions = listOf(SocraticSession(id = "third", promptTitle = "第三题", draftText = "新立题"), first, second)
         onNodeWithTag("socratic_draft_input").assertTextContains("新立题")
+    }
+
+    @Test
+    fun coldStartRestoresSelectedTopicAndExactLocalSecondsByAccount() = runBlocking {
+        val local = LocalPrivacySandbox(context)
+        local.saveSessionFocusSeconds("picked", 137)
+        local.saveLastActiveSessionId("picked")
+        val reopened = LocalPrivacySandbox(context)
+        assertEquals(137, reopened.getSessionFocusSeconds("picked"))
+        assertEquals(0, reopened.sessionFocusSeconds("other").first())
+        val another = LocalPrivacySandbox(context, "other")
+        assertEquals(null, another.lastActiveSessionId().first())
+        assertEquals(0, another.getSessionFocusSeconds("picked"))
+        val selected = reopened.lastActiveSessionId().first()
+        val open = listOf(SocraticSession(id = "newer", promptTitle = "新题目"),
+            SocraticSession(id = "picked", promptTitle = "选中的题目", draftText = "旧草稿", durationMinutes = 7))
+        val vm = viewModel.value
+        runComposeUiTest {
+            setContent {
+                QiFeiTheme {
+                    SocraticStudioScreen(null, open, emptyList(), emptyList(), false, "", null,
+                        {}, { _, _, _, _ -> }, { _, _, _ -> }, { _, _ -> }, { _, _, _, _, _ -> }, {}, {},
+                        { _, _, _ -> }, { _, _, _ -> }, lastSessionId = selected,
+                        loadFocusSeconds = { vm.sessionFocusSeconds(it).first() },
+                        onFocusSaved = vm::saveSessionFocusSeconds)
+                }
+            }
+            waitUntil(timeoutMillis = 5000) { onAllNodesWithText("02:17").fetchSemanticsNodes().isNotEmpty() }
+            onNodeWithText("选中的题目").assertExists()
+            onNodeWithTag("socratic_draft_input").assertTextContains("旧草稿")
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(4))
+            onNodeWithTag("focus_timer").performClick()
+            onNodeWithText("02:21").assertExists()
+        }
+        withTimeout(5000) { reopened.sessionFocusSeconds("picked").first { it == 141 } }
+        reopened.saveLastActiveSessionId(null)
+        assertEquals(null, reopened.lastActiveSessionId().first())
+    }
+
+    @Test
+    fun secondsAreLocalUntilASyncPointAndFinishingRemovesOnlyThatTimer() = runBlocking {
+        repository.ensureUserProfileInitialized(null).getOrThrow()
+        val id = repository.createSession(SocraticSession(draftText = "原样保留")).getOrThrow()
+        val session = repository.observeSessions().first().single()
+        val vm = viewModel.value
+        vm.profileState.first { it is DataState.Success && it.data != null }
+        val local = vm.privacySandbox
+        local.saveLastActiveSessionId(id)
+        local.saveSessionFocusSeconds("other", 53)
+        vm.saveSessionFocusSeconds(session, 179, false)
+        withTimeout(5000) { local.sessionFocusSeconds(id).first { it == 179 } }
+        assertEquals(1, repository.observeSessions().first().single().durationMinutes)
+        vm.saveSessionFocusSeconds(session, 179, true)
+        withTimeout(5000) { repository.observeSessions().first { it.single().durationMinutes == 2 } }
+        vm.saveSessionFocusSeconds(session, 40_000, true)
+        val saved = withTimeout(5000) { repository.observeSessions().first { it.single().durationMinutes == 600 }.single() }
+        assertEquals("原样保留", saved.draftText)
+        vm.abandonSocraticSession(saved, 40_000)
+        withTimeout(5000) { vm.feedback.first { it.bannerMessage?.contains("退堂") == true } }
+        assertEquals(0, local.getSessionFocusSeconds(id))
+        assertEquals(null, local.lastActiveSessionId().first())
+        assertEquals(53, local.getSessionFocusSeconds("other"))
+    }
+
+    @Test
+    fun cloudMinutesInitializeAnOngoingSessionButTheDefaultMinuteIsNotTimeSpent() = runComposeUiTest {
+        setContent {
+            Studio(listOf(SocraticSession(id = "cloud", durationMinutes = 13), SocraticSession(id = "new")))
+        }
+        onNodeWithText("13:00").assertExists()
+        onNodeWithTag("session_menu").performClick()
+        onNodeWithTag("session_new").performClick()
+        onNodeWithText("00:00").assertExists()
+    }
+
+    @Test
+    fun delayedTimeUpdatesCannotShortenPersistedWorkOrRewriteUserContent() = runBlocking {
+        repository.ensureUserProfileInitialized("游客").getOrThrow()
+        val id = repository.createSession(SocraticSession(promptTitle = "保留题目", draftText = "已有草稿",
+            stuckPoint = "问题", hintL1 = "提示", state = "HINT_L1", durationMinutes = 3)).getOrThrow()
+        val before = repository.observeSessions().first().single()
+        repository.updateSession(id, mapOf("durationMinutes" to 17)).getOrThrow()
+        repository.updateSession(id, mapOf("durationMinutes" to 8)).getOrThrow()
+        val after = LocalGuestQiFeiRepository(context).observeSessions().first().single()
+        assertEquals(before.copy(durationMinutes = 17, updatedAt = after.updatedAt), after)
     }
 
     @Test

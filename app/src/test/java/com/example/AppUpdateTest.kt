@@ -65,6 +65,7 @@ class AppUpdateTest {
     private val requests = mutableListOf<Request>()
     private val redirects = mutableMapOf<String, String>()
     private var feedResponse = feed
+    private var githubResponse = github
     private var offline = false
     private var apkBody = "abc".toResponseBody()
     private val client = UpdateClient(OkHttpClient.Builder().addInterceptor { chain ->
@@ -78,7 +79,7 @@ class AppUpdateTest {
         }
         val body = when (url) {
             feedUrl -> if (offline) throw IOException("服务不可达") else feedResponse
-            githubUrl -> github
+            githubUrl -> githubResponse
             apkUrl -> return@addInterceptor response.code(200).message("OK").body(apkBody).build()
             else -> "abc"
         }
@@ -227,15 +228,39 @@ class AppUpdateTest {
     }
 
     @Test
-    fun autoPrefersSelfHostedAndOnlyAuthenticatesTheExactFeedOrigin() {
+    fun autoChecksBothSourcesAndChoosesTheNewerGitHubApkWithoutCredentials() {
+        feedResponse = feed.replace("1.3.0", "1.4.0")
+        githubResponse = github.replace("1.3.0", "1.7.0")
+        val release = client.check(settings)
+        assertEquals("1.7.0", release.versionName)
+        assertEquals("GitHub", release.sourceLabel)
+        client.newApkCall(settings, release).execute().close()
+        assertEquals(listOf(feedUrl, githubUrl, release.apkUrl), requests.map { it.url.toString() })
+        assertEquals(listOf("Bearer fixture", null, null), requests.map { it.header("Authorization") })
+    }
+
+    @Test
+    fun autoKeepsNewerSelfHostedFeedAndToleratesOnlyOneFailedSource() {
+        feedResponse = feed.replace("1.3.0", "1.10.0")
+        githubResponse = github.replace("1.3.0", "1.9.0")
+        assertEquals("1.10.0", client.check(settings).versionName)
+        githubResponse = "{}"
+        assertEquals("1.10.0", client.check(settings).versionName)
+        offline = true
+        assertThrows(IOException::class.java) { client.check(settings) }
+        assertEquals(List(3) { listOf(feedUrl, githubUrl) }.flatten(), requests.map { it.url.toString() })
+    }
+
+    @Test
+    fun equalVersionsPreferSelfHostedAndOnlyAuthenticateTheExactFeedOrigin() {
         val release = client.check(settings)
         assertEquals("自有服务器", release.sourceLabel)
-        assertEquals(feedUrl, requests.single().url.toString())
+        assertEquals(listOf(feedUrl, githubUrl), requests.map { it.url.toString() })
         for (url in listOf(apkUrl, "https://updates.invalid:8443/qifei.apk",
             "https://cdn.updates.invalid/qifei.apk", "https://github.com/qifei.apk")) {
             client.newApkCall(settings, release.copy(apkUrl = url)).execute().close()
         }
-        assertEquals(listOf("Bearer fixture", "Bearer fixture", null, null, null),
+        assertEquals(listOf("Bearer fixture", null, "Bearer fixture", null, null, null),
             requests.map { it.header("Authorization") })
     }
 
@@ -269,7 +294,7 @@ class AppUpdateTest {
         val target = "https://api.github.com/private/latest.json"
         redirects[target] = feedUrl
         client.check(settings.copy(customFeedUrl = target))
-        assertEquals(listOf(target, feedUrl), requests.map { it.url.toString() })
+        assertEquals(listOf(target, feedUrl, githubUrl), requests.map { it.url.toString() })
         assertTrue(requests.all { it.header("Authorization") == null })
     }
 
@@ -324,14 +349,14 @@ class AppUpdateTest {
         try {
             reopened.checkOnStartup()
             reopened.uiState.first { it.phase == UpdatePhase.IDLE }
-            assertEquals(1, requests.size)
+            assertEquals(2, requests.size)
             AppUpdateStore(context).setLastCheck(0)
             reopened.checkOnStartup()
             assertFalse(reopened.uiState.first { it.phase == UpdatePhase.AVAILABLE }.showDialog)
             reopened.checkNow()
             val manual = reopened.uiState.first { it.phase == UpdatePhase.AVAILABLE }
             assertEquals("1.4.0", manual.release?.versionName)
-            assertEquals(3, requests.size)
+            assertEquals(6, requests.size)
         } finally {
             reopened.viewModelScope.cancel()
         }
@@ -415,7 +440,7 @@ class AppUpdateTest {
         }
         assertTrue(installer.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
         assertTrue(installer.flags and Intent.FLAG_ACTIVITY_NEW_TASK != 0)
-        assertEquals(listOf(feedUrl, apkUrl), requests.map { it.url.toString() })
+        assertEquals(listOf(feedUrl, githubUrl, apkUrl), requests.map { it.url.toString() })
         val entries = logger.readRecent().filter { it.tag == "Update" }
         assertTrue(entries.isNotEmpty())
         assertFalse(entries.any { "updates.invalid" in it.toString() || "fixture" in it.toString() })

@@ -84,6 +84,22 @@ class ScreenRecoveryTest {
     }
 
     @Test
+    fun pendingWebReplyOffersOneTapPasteInsteadOfResettingTheAssessment() = runComposeUiTest {
+        val waiting = SocraticSession(id = "waiting", promptTitle = "标题", state = "ASSESSING_EFFORT")
+        var opened: SocraticSession? = null
+        setContent {
+            QiFeiTheme {
+                SocraticStudioScreen(null, listOf(waiting), emptyList(), emptyList(), false, "", null,
+                    {}, { _, _, _, _ -> }, { _, _, _ -> }, { _, _ -> }, { _, _, _, _, _ -> }, {}, {},
+                    { _, _, _ -> }, { _, _, _ -> }, pendingWebSessionId = waiting.id, onResumeWebReply = { opened = it })
+            }
+        }
+        onNodeWithTag("resume_assessment_button").assertDoesNotExist()
+        onNodeWithTag("resume_web_reply").performClick()
+        assertEquals(waiting, opened)
+    }
+
+    @Test
     fun interruptedAssessmentRequiresAnExplicitRecoveryRequest() = runComposeUiTest {
         var busy by mutableStateOf(true)
         val session = SocraticSession(id = "effort", state = SocraticState.ASSESSING_EFFORT.name)
@@ -110,6 +126,25 @@ class ScreenRecoveryTest {
         onNodeWithTag("enter_feynman_button").assertIsNotEnabled()
         onNodeWithTag("socratic_draft_input").performTextReplacement("我先试了最小值和最大值")
         onNodeWithTag("enter_feynman_button").assertIsEnabled()
+    }
+
+    @Test
+    fun restoredWorkspaceKeepsSecondsWrittenAfterTheUiSnapshot() = runComposeUiTest {
+        val session = SocraticSession(id = "active", draftText = "保留原文")
+        var localSeconds = 23
+        val restoration = StateRestorationTester(this)
+        restoration.setContent {
+            QiFeiTheme {
+                SocraticStudioScreen(null, listOf(session), emptyList(), emptyList(), false, "", null,
+                    {}, { _, _, _, _ -> }, { _, _, _ -> }, { _, _ -> }, { _, _, _, _, _ -> }, {}, {},
+                    { _, _, _ -> }, { _, _, _ -> }, loadFocusSeconds = { localSeconds })
+            }
+        }
+        onNodeWithText("00:23").assertExists()
+        localSeconds = 137
+        restoration.emulateSaveAndRestore()
+        onNodeWithText("02:17").assertExists()
+        onNodeWithTag("socratic_draft_input").assertTextContains("保留原文")
     }
 
     @Test
@@ -183,8 +218,8 @@ class ScreenRecoveryTest {
                     profile = null, habits = listOf(habit), debts = emptyList(), reviews = emptyList(), ledger = emptyList(),
                     lastSleepAudit = null, lastReceiptAudit = null, calibrationDialog = null, aiBusy = false,
                     onRunEarlySleepAudit = {}, onRecordHabitSuccess = {}, onRecordHonestSlip = {},
-                    onCreateHabit = { _, _, _, _, _, _, _, _, _, _, _ -> },
-                    onEditHabit = { original, title, _, _, _, _, _, _, _ -> saved += original.id to title },
+                    onCreateHabit = { _, _, _, _, _, _, _, _, _, _, _, _ -> },
+                    onEditHabit = { original, title, _, _, _, _, _, _, _, _ -> saved += original.id to title },
                     onDeleteHabit = {}, onCheckHabitCalibration = {}, onSetHabitStatus = { _, _ -> },
                     onAuditSpendingUri = { _, _, _ -> }, onCreateDebt = { _, _ -> }, onLogDebtProgress = { _, _ -> },
                     onCreateDelayedReview = { _, _, _, _ -> }, onSubmitReviewAnswer = { _, _, _ -> },

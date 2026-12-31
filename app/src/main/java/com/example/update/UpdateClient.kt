@@ -59,22 +59,28 @@ internal class UpdateClient(client: OkHttpClient = qifeiHttpClient) {
 
     fun check(settings: AppUpdateSettings): RemoteReleaseInfo {
         val mode = settings.sourceMode
-        if (mode != UpdateSourceMode.GITHUB && settings.effectiveFeedUrl.isNotBlank()) {
+        val hosted = if (mode != UpdateSourceMode.GITHUB && settings.effectiveFeedUrl.isNotBlank()) {
             AppDiagnosticLogger.info(DiagnosticEvent.UPDATE_CHECK_SELF)
             try {
                 val url = httpsUrl(settings.effectiveFeedUrl) ?: throw IOException("请使用 HTTPS 更新地址")
                 if (settings.customToken.any { it !in '!'..'~' }) throw IOException("无效的更新令牌")
                 val json = fetch(request(url, settings.customToken, url))
-                return parseSelfHostedFeed(json) ?: throw IOException("无效的版本信息")
+                parseSelfHostedFeed(json) ?: throw IOException("无效的版本信息")
             } catch (failure: IOException) {
                 if (mode == UpdateSourceMode.SELF_HOSTED) throw failure
-                AppDiagnosticLogger.warn(DiagnosticEvent.UPDATE_FALLBACK)
+                AppDiagnosticLogger.warn(DiagnosticEvent.UPDATE_FALLBACK, failure)
+                null
             }
-        }
-        if (mode == UpdateSourceMode.SELF_HOSTED) throw IOException("请填写自建服务器更新地址")
+        } else null
+        if (mode == UpdateSourceMode.SELF_HOSTED) return hosted ?: throw IOException("请填写自建服务器更新地址")
         AppDiagnosticLogger.info(DiagnosticEvent.UPDATE_CHECK_GITHUB)
-        val json = fetch(Request.Builder().url(GITHUB_LATEST).build())
-        return parseGitHubRelease(json) ?: throw IOException("GitHub 没有可用的安装包")
+        val github = try {
+            val json = fetch(Request.Builder().url(GITHUB_LATEST).build())
+            parseGitHubRelease(json) ?: throw IOException("GitHub 没有可用的安装包")
+        } catch (failure: IOException) {
+            return hosted ?: throw failure
+        }
+        return if (hosted != null && compareSemanticVersions(hosted.versionName, github.versionName) >= 0) hosted else github
     }
 
     fun newApkCall(settings: AppUpdateSettings, release: RemoteReleaseInfo): Call {

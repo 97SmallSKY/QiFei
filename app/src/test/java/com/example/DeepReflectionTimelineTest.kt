@@ -177,17 +177,20 @@ class DeepReflectionTimelineTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val store = webStore(context)
         Dispatchers.setMain(Dispatchers.Unconfined)
-        val vm = QiFeiViewModel(context, "游客", LocalGuestQiFeiRepository(context), aiStore = store)
+        val repository = LocalGuestQiFeiRepository(context)
+        val vm = QiFeiViewModel(context, "游客", repository, aiStore = store)
         try {
             withTimeout(5_000) {
                 vm.profileState.first { it is DataState.Success && it.data != null }
                 val draft = "我在点投递前关掉了页面，因为担心被拒绝。"
                 val guidanceTerms = listOf("情绪回避", "认知盲点", "明天可验证的最小一步")
                 for (domain in listOf("深度思考", "反思与破局", "深度思考")) {
-                    val session = SocraticSession(id = domain, domain = domain, promptTitle = "为什么没投简历？",
+                    val session = SocraticSession(domain = domain, promptTitle = "为什么没投简历？",
                         state = SocraticState.FEYNMAN_POLISH.name)
-                    vm.submitFeynmanArticulation(session, draft)
+                    val id = repository.createSession(session).getOrThrow()
+                    vm.submitFeynmanArticulation(session.copy(id = id), draft)
                     val request = vm.aiService.webBridge.request.filterNotNull().first()
+                    assertEquals(draft, repository.observeSessions().first().single { it.id == id }.feynmanDraft)
                     assertEquals(AiTask.FEYNMAN, request.task)
                     assertTrue(draft in request.prompt)
                     val expected = if (domain == "反思与破局") guidanceTerms else emptyList()

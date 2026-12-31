@@ -130,6 +130,7 @@ internal fun parseBackup(rawJson: String, ownerId: String): QiFeiFullBackup {
     }
     try {
         require(root.get("schemaVersion") == 1L)
+        if (root.has("serverSyncedAt")) require(root.remove("serverSyncedAt") is String)
         val data = SnapshotJson(ownerId).decode(root)
         require(data.habits.count { it.resolvedStatus() == HabitStatus.ACTIVE } <= 3)
         val checkIns = root.getJSONObject("habitCheckIns")

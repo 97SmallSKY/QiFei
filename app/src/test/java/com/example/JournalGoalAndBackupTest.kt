@@ -162,12 +162,33 @@ class JournalGoalAndBackupTest {
     }
 
     @Test
+    fun serverTimestampIsOptionalOnlyAtRootAndSurvivesBothRestoreModes() = runBlocking {
+        journal.saveMemo(memo)
+        journal.saveGoal(goal)
+        repo.createSession(SocraticSession(promptTitle = "已有标题", draftText = "原始推导",
+            stuckPoint = "保留卡点", hintL1 = "从条件出发", state = SocraticState.HINT_L1.name)).getOrThrow()
+        val saved = backup.snapshot()
+        val server = saved.json().put("serverSyncedAt", "2026-12-31T06:45:00Z")
+        journal.deleteMemo(memo.id)
+        journal.saveMemo(memo.copy(id = "local"))
+        backup.importBackupJson(server.toString(), BackupRestoreMode.MERGE)
+        assertEquals(setOf("idea", "local"), backup.snapshot().journal.quickMemos.map { it.id }.toSet())
+        backup.importBackupJson(server.toString(), BackupRestoreMode.REPLACE)
+        assertEquals(saved, backup.snapshot())
+        assertFalse(backup.snapshot().json().has("serverSyncedAt"))
+    }
+
+    @Test
     fun malformedOrIncompleteBackupsNeverChangeExistingData() = runBlocking {
         journal.saveMemo(memo)
         val raw = backup.exportBackupJson(backup.snapshot())
         journal.saveGoal(goal)
         val before = backup.snapshot()
         val invalid = listOf("{", raw + "trailing", "[]", raw.replaceFirst("{", "{\"schemaVersion\":1,"),
+            JSONObject(raw).put("serverSyncedAt", 123).toString(),
+            JSONObject(raw).put("serverSyncedAt", JSONObject.NULL).toString(),
+            JSONObject(raw).put("serverSyncedAt", "iso").put("otherServerField", true).toString(),
+            JSONObject(raw).apply { getJSONObject("profile").put("serverSyncedAt", "iso") }.toString(),
             JSONObject(raw).put("schemaVersion", 2).toString(), JSONObject(raw).put("schemaVersion", "1").toString(),
             JSONObject(raw).apply { remove("cards") }.toString(),
             JSONObject(raw).apply { getJSONObject("profile").put("ruleScore", -1) }.toString(),

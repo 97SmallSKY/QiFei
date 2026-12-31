@@ -33,7 +33,7 @@ internal object WebAiResponseParser {
     private val levelMarker = Regex(
         """(?i)(?:(?:clue|hint)?L([123])|第?([一二三])[级层])\s*(?:提示|线索)?(?:[（(][^）)\n]*[）)])?\s*[:：]"""
     )
-    private val jsonStart = Regex("""\{\s*(?:["']|[a-zA-Z]+\s*:|})""")
+    private val jsonStart = Regex("""\{\s*(?:["']|[a-zA-Z]+\s*:|\})""")
 
     private fun verdict(value: String): Boolean? {
         val word = value.trimStart(' ', '*').takeWhile { it.isLetter() }.lowercase()

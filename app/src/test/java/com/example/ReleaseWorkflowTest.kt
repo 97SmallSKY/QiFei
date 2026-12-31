@@ -120,6 +120,30 @@ class ReleaseWorkflowTest {
     }
 
     @Test
+    fun returningToThinkingSilentlyRepairsOnlyAbandonedAssessments() = runBlocking {
+        repo.ensureUserProfileInitialized(null).getOrThrow()
+        val before = (0..2).map { level ->
+            val id = repo.createSession(SocraticSession(state = "ASSESSING_EFFORT",
+                promptTitle = "已有标题$level", draftText = "保留 **我的推导**", stuckPoint = "仍有疑问",
+                hintL1 = if (level > 0) "原反问" else "", hintL2 = if (level == 2) "原类比" else "",
+                hintL3 = "原有留白", feynmanDraft = "旧复述", failCountAtLevel = 1)).getOrThrow()
+            repo.observeSessions().first().single { it.id == id }
+        }
+        val vm = model.value
+        vm.recoverSocraticSessions(before)
+        val saved = withTimeout(5000) {
+            repo.observeSessions().first { list -> list.none { it.state == "ASSESSING_EFFORT" } }
+        }
+        before.forEachIndexed { level, original ->
+            val recovered = saved.single { it.id == original.id }
+            assertEquals(original.copy(state = listOf("LOCKED", "HINT_L1", "HINT_L2")[level],
+                updatedAt = recovered.updatedAt), recovered)
+        }
+        assertNull(vm.feedback.value.bannerMessage)
+        assertNull(vm.feedback.value.errorMessage)
+    }
+
+    @Test
     fun recoveryUsesOnlyPreviouslyDeliveredHintsAndKeepsTheDraft() = runBlocking {
         val vm = model.value
         for (level in 0..2) {
@@ -220,5 +244,21 @@ class ReleaseWorkflowTest {
             backgroundPolicy = BackgroundPolicy.FRONT_CAMERA_LIVE.name).toCreateMap("user")
         assertEquals(ThemeState.SCHOLAR_PAPER.name, light["themeState"])
         assertEquals(BackgroundPolicy.NONE.name, light["backgroundPolicy"])
+    }
+}
+
+class ReleaseScriptTest {
+    @Test fun awsPreviewShowsBothTargetsWithoutEditingTheVersionOrContactingTheHost() {
+        val gradle = java.io.File("build.gradle.kts")
+        val before = gradle.readText()
+        val output = ProcessBuilder("../scripts/release_apk.sh", "--dry-run", "--version", "1.7.1",
+            "--sync-aws", "--aws-host", "preview.invalid").redirectErrorStream(true).start()
+        val preview = output.inputStream.bufferedReader().readText()
+        assertEquals(preview, 0, output.waitFor())
+        assertTrue(preview.contains("preview.invalid:/opt/qifei-log-collector/updates/"))
+        assertTrue(preview.contains("https://43.163.106.82/qifei-logs/updates/QiFei-v1.7.1-debug.apk"))
+        assertTrue(preview.contains("latest.json.bak"))
+        assertTrue(preview.contains("github.com/97SmallSKY/QiFei/releases/download/"))
+        assertEquals(before, gradle.readText())
     }
 }

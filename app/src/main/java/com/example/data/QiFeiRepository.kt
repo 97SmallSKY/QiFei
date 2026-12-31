@@ -32,6 +32,7 @@ import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
+import java.util.Date
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.coroutineContext
@@ -334,6 +335,13 @@ class QiFeiRepository(
         user.collection("scoreLedger").document(id).get(Source.SERVER).await().toObject(ScoreLedgerEntry::class.java)
     }
 
+    override suspend fun readLedgerWindow(startMs: Long, endMs: Long) = write(OperationType.LIST) { user ->
+        user.collection("scoreLedger")
+            .whereGreaterThanOrEqualTo("createdAt", Timestamp(Date(startMs)))
+            .whereLessThan("createdAt", Timestamp(Date(endMs)))
+            .get(Source.SERVER).await().toObjects(ScoreLedgerEntry::class.java)
+    }
+
     // 账本只追加。已撤销的首笔不能占住当天连胜，再次打卡时使用新的日账编号。
     private suspend fun CollectionReference.streakWindow(today: Int): Pair<Int?, DocumentReference> {
         val ordered = orderBy(FieldPath.documentId(), Query.Direction.DESCENDING)
@@ -376,18 +384,25 @@ class QiFeiRepository(
     ): Result<Boolean> = write(OperationType.WRITE) { user ->
         val uid = user.id
         val ledger = user.collection("scoreLedger")
-        val today = ledgerDay()
+        val fixedEntry = action?.fixedLedgerId?.let { ledger.document(it) }
+        val today = fixedEntry?.id?.streakDay() ?: ledgerDay()
         val (previous, daily) = if (updateStreak || action is LastHabitActionUndo) ledger.streakWindow(today)
             else null to ledger.document(dailyLedgerId(today))
         val journal = coroutineContext[HabitWriteJournal]
         val debtRef = if (delta < 0 && spawnPhysicalDebtOnViolation) user.collection("debts").document() else null
         db.runTransaction { transaction ->
+            if (fixedEntry != null && transaction.get(fixedEntry).exists()) {
+                if (action is HabitCheckIn) action.alreadyRecorded = true
+                return@runTransaction false
+            }
             // 两台设备在同日首次记分时，第二笔事务重读当天账目，只增加分数。
-            val daysSinceLast = if (provisional || (updateStreak && transaction.get(daily).exists())) 0
+            val countedToday = updateStreak && (previous == today || transaction.get(daily).exists() ||
+                (fixedEntry == null && transaction.get(ledger.document(sleepLedgerId(today))).exists()))
+            val daysSinceLast = if (provisional || countedToday || (fixedEntry != null && !updateStreak)) 0
                 else previous?.let { today - it } ?: 1
             val base = checkNotNull(transaction.get(user).toObject(UserProfile::class.java)) { "书院档案尚未加载。" }
             val now = FieldValue.serverTimestamp()
-            val entryRef = when {
+            val entryRef = fixedEntry ?: when {
                 action is LastHabitActionUndo -> ledger.document(action.reversalId)
                 updateStreak && daysSinceLast > 0 -> daily
                 else -> ledger.document()
@@ -427,7 +442,7 @@ class QiFeiRepository(
                         "state" to SocraticState.COMPLETED.name,
                         "feynmanDraft" to submitted.feynmanDraft.take(4000),
                         "feynmanProbe" to submitted.feynmanProbe.take(1500),
-                        "durationMinutes" to submitted.durationMinutes.coerceIn(0, 600),
+                        "durationMinutes" to submitted.durationMinutes.coerceIn(session.getLong("durationMinutes")?.toInt() ?: 0, 600),
                         "updatedAt" to now
                     ))
                     transaction.set(user.collection("cards").document(), action.card.toCreateMap(uid))
@@ -462,7 +477,7 @@ class QiFeiRepository(
                         "updatedAt" to now
                     ))
                 }
-                null -> Unit
+                is OverdueDebtPenalty, null -> Unit
             }
             val (settled, destroySnap) = if (action is LastHabitActionUndo) action.reverseProfile(base, previous)
             else base.settle(
@@ -477,8 +492,7 @@ class QiFeiRepository(
             transaction.set(entryRef, entry.toCreateMap(uid))
 
             if (debtRef != null) {
-                val debt = PhysicalDebt(reason = reason.take(180), dueEpochMs = System.currentTimeMillis() + 48L * 3_600_000L)
-                transaction.set(debtRef, debt.toCreateMap(uid))
+                transaction.set(debtRef, action.violationDebt(reason).toCreateMap(uid))
             }
             destroySnap
         }.await()
@@ -513,7 +527,7 @@ class QiFeiRepository(
         write(OperationType.UPDATE) { user ->
             val ref = user.collection("sessions").document(sessionId)
             val payload = fields + ("updatedAt" to FieldValue.serverTimestamp())
-            if ("state" in fields) {
+            if ("state" in fields || "durationMinutes" in fields) {
                 val abandoning = fields["state"] == SocraticState.COMPLETED.name
                 val ledger = user.collection("scoreLedger")
                 val today = ledgerDay()
@@ -521,15 +535,16 @@ class QiFeiRepository(
                 db.runTransaction { transaction ->
                     val stored = checkNotNull(transaction.get(ref).toObject(SocraticSession::class.java)) { "未找到闭关记录。" }
                     stored.checkUpdate(fields)
+                    val minutes = (fields["durationMinutes"] as? Number)?.toInt()
+                        ?.coerceIn(if (stored.durationMinutes > 1) stored.durationMinutes else 0, 600)
                     if (abandoning) {
                         val profile = checkNotNull(transaction.get(user).toObject(UserProfile::class.java)) { "书院档案尚未加载。" }
-                        val minutes = (fields["durationMinutes"] as? Number)?.toInt() ?: stored.durationMinutes
                         val daysSinceLast = if (transaction.get(daily).exists()) 0 else previous?.let { today - it } ?: 1
-                        val (settled, entry) = profile.settleAbandonment(stored, minutes, daysSinceLast)
+                        val (settled, entry) = profile.settleAbandonment(stored, minutes ?: stored.durationMinutes, daysSinceLast)
                         transaction.update(user, settled.toCreateMap(user.id) - "createdAt" - "userId")
                         transaction.set(if (daysSinceLast > 0) daily else ledger.document(), entry.toCreateMap(user.id))
                     }
-                    transaction.update(ref, payload)
+                    transaction.update(ref, if (minutes == null) payload else payload + ("durationMinutes" to minutes))
                 }.await()
             } else {
                 ref.update(payload).await()

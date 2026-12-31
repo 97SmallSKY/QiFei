@@ -144,8 +144,8 @@ fun ContractsAndPetScreen(
     onRunEarlySleepAudit: (HabitRule) -> Unit,
     onRecordHabitSuccess: (HabitRule) -> Unit,
     onRecordHonestSlip: (HabitRule) -> Unit,
-    onCreateHabit: (String, String, HabitModuleType, String, Int, String, Int, Int, Int, Boolean, HabitReminderConfig) -> Unit,
-    onEditHabit: (HabitRule, String, String, Int, String, Int, Int, Int, HabitReminderConfig) -> Unit,
+    onCreateHabit: (String, String, HabitModuleType, String, Int, String, Int, Int, Int, Boolean, HabitReminderConfig, Int) -> Unit,
+    onEditHabit: (HabitRule, String, String, Int, String, Int, Int, Int, HabitReminderConfig, Int) -> Unit,
     onDeleteHabit: (String) -> Unit,
     onCheckHabitCalibration: (HabitRule) -> Unit,
     onSetHabitStatus: (HabitRule, HabitStatus) -> Unit,
@@ -315,12 +315,12 @@ fun ContractsAndPetScreen(
                     onCreateHabit(
                         rule.title, rule.domain, rule.resolvedModuleType(), rule.targetDesc, rule.targetValue,
                         rule.unit, rule.penaltyPoints, rule.sleepCutoffHour, rule.sleepCutoffMinute,
-                        rule.resolvedStatus() == HabitStatus.BENCH_POOL, reminder
+                        rule.resolvedStatus() == HabitStatus.BENCH_POOL, reminder, rule.rewardPoints
                     )
                 } else {
                     onEditHabit(
-                        rule, rule.title, rule.targetDesc, rule.targetValue, rule.unit,
-                        rule.penaltyPoints, rule.sleepCutoffHour, rule.sleepCutoffMinute, reminder
+                        original, rule.title, rule.targetDesc, rule.targetValue, rule.unit,
+                        rule.penaltyPoints, rule.sleepCutoffHour, rule.sleepCutoffMinute, reminder, rule.rewardPoints
                     )
                 }
             },
