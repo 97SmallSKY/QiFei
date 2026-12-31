@@ -132,6 +132,15 @@ internal fun dailyLedgerId(day: Int) = "day_" + day.toString().padStart(8, '0')
 
 internal fun sleepLedgerId(day: Int) = "${dailyLedgerId(day)}_sleep"
 
+// 新打卡在账本摘要末尾记录本机打卡时间和习惯编号。标题可改名，入账时间也可能晚于打卡时间。
+internal const val CHECK_IN_MARKER = "\n#qifei-checkin:"
+
+internal fun String.withHabitCheckIns(time: Long, habits: List<HabitRule>): String {
+    // 空列表表示本次核验没有计入任何习惯，和旧版未记录编号的账目区分开。
+    val stamp = "$CHECK_IN_MARKER$time:${habits.joinToString(",") { it.id }}"
+    return take(500 - stamp.length) + stamp
+}
+
 internal fun String.streakDay(): Int? =
     if (startsWith("day_")) removePrefix("day_").substringBefore('_').toIntOrNull() else null
 

@@ -10,14 +10,19 @@ import com.example.ai.WebAiRequest
 import com.example.data.LocalGuestQiFeiRepository
 import com.example.data.LocalPrivacySandbox
 import com.example.data.QiFeiDataSource
+import com.example.data.ScoreAction
+import com.example.data.SessionCompletion
+import com.example.domain.LedgerSourceModule
 import com.example.domain.MultimodalClue
 import com.example.domain.DifficultyTrack
 import com.example.domain.MultimodalSourceType
 import com.example.domain.ReviewStatus
 import com.example.domain.SocraticState
 import com.example.domain.SocraticSession
+import com.example.domain.UserProfile
 import com.example.viewmodel.DataState
 import com.example.viewmodel.QiFeiViewModel
+import java.io.IOException
 import javax.crypto.KeyGenerator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -67,17 +72,17 @@ class WebBridgeWorkflowTest {
         Dispatchers.resetMain()
     }
 
-    private suspend fun pending(task: AiTask): WebAiRequest {
-        val request = withTimeout(5000) { vm.aiService.webBridge.request.filterNotNull().first() }
+    private suspend fun pending(task: AiTask, model: QiFeiViewModel = vm): WebAiRequest {
+        val request = withTimeout(5000) { model.aiService.webBridge.request.filterNotNull().first() }
         assertEquals(task, request.task)
         assertEquals(store.active.value, request.profile)
-        assertTrue(vm.feedback.value.aiBusy)
+        assertTrue(model.feedback.value.aiBusy)
         return request
     }
 
-    private suspend fun awaitFinish() {
-        withTimeout(5000) { vm.feedback.first { !it.aiBusy } }
-        assertNull(vm.aiService.webBridge.request.value)
+    private suspend fun awaitFinish(model: QiFeiViewModel = vm) {
+        withTimeout(5000) { model.feedback.first { !it.aiBusy } }
+        assertNull(model.aiService.webBridge.request.value)
     }
 
     @Test
@@ -127,6 +132,52 @@ class WebBridgeWorkflowTest {
     }
 
     @Test
+    fun anotherDeviceCanRecoverTheAssessmentWithoutLosingThePendingSecondHint() = runBlocking {
+        val id = repo.createSession(SocraticSession(promptTitle = "如何求和？", state = "HINT_L1",
+            hintL1 = "先看首尾", draftText = draft, stuckPoint = stuck)).getOrThrow()
+        vm.requestNextSocraticHint(repo.observeSessions().first().single(), draft, stuck, null)
+        val original = pending(AiTask.HINT)
+        val saved = requireNotNull(vm.privacySandbox.pendingWebReply())
+        assertEquals(SocraticState.HINT_L2, saved.targetHintLevel)
+        vm.viewModelScope.cancel()
+
+        val second = QiFeiViewModel(context, null, repo, aiStore = store,
+            privacySandbox = LocalPrivacySandbox(context, "second_device"))
+        val previous = try {
+            assertNull(second.privacySandbox.pendingWebReply())
+            val interrupted = repo.observeSessions().first().single()
+            assertEquals("ASSESSING_EFFORT", interrupted.state)
+            second.recoverSocraticSessions(listOf(interrupted))
+            withTimeout(5000) { repo.observeSessions().first { it.single().state == "HINT_L1" }.single() }
+        } finally {
+            second.viewModelScope.cancel()
+        }
+        val first = QiFeiViewModel(context, null, repo, aiStore = store)
+        try {
+            first.recoverSocraticSessions(listOf(previous))
+            assertEquals(id, first.pendingWebSessionId.value)
+            assertEquals(saved, first.privacySandbox.pendingWebReply())
+            assertEquals(previous, repo.observeSessions().first().single())
+            repo.updateSession(id, mapOf("draftText" to "另一台设备补写的草稿", "stuckPoint" to "新卡点")).getOrThrow()
+            val latest = repo.observeSessions().first().single()
+            first.resumeWebReply(previous)
+            val restored = pending(AiTask.HINT, first)
+            assertTrue(restored.restored)
+            assertEquals(original.prompt, restored.prompt)
+            val assessing = repo.observeSessions().first().single()
+            assertEquals(latest.copy(state = "ASSESSING_EFFORT", updatedAt = assessing.updatedAt), assessing)
+            restored.submit("L1：旧提示不能覆盖\nL2：想象把纸对折\nL3：不能提前展示")
+            awaitFinish(first)
+            val result = repo.observeSessions().first().single()
+            assertEquals(latest.copy(state = "HINT_L2", hintL2 = "想象把纸对折", updatedAt = result.updatedAt), result)
+            assertNull(first.privacySandbox.pendingWebReply())
+            assertNull(first.pendingWebSessionId.value)
+        } finally {
+            first.viewModelScope.cancel()
+        }
+    }
+
+    @Test
     fun expiredWebHintUnblocksTheSessionAndExplicitCancelRemovesTheContext() = runBlocking {
         repo.createSession(SocraticSession(promptTitle = "如何求和？")).getOrThrow()
         vm.requestNextSocraticHint(repo.observeSessions().first().single(), draft, stuck, null)
@@ -172,6 +223,63 @@ class WebBridgeWorkflowTest {
             assertNull(reopened.privacySandbox.pendingWebReply())
         } finally {
             reopened.viewModelScope.cancel()
+        }
+    }
+
+    @Test
+    fun restoredRetellingSurvivesFailedCardSaveAndCanBePastedAgainAfterRestart() = runBlocking {
+        val id = repo.createSession(SocraticSession(promptTitle = "题目", state = "FEYNMAN_POLISH",
+            draftText = "原草稿", stuckPoint = stuck, hintL1 = "首尾配对")).getOrThrow()
+        vm.privacySandbox.saveSessionFocusSeconds(id, 380)
+        vm.submitFeynmanArticulation(repo.observeSessions().first().single(), draft)
+        pending(AiTask.FEYNMAN)
+        val saved = requireNotNull(vm.privacySandbox.pendingWebReply())
+        vm.viewModelScope.cancel()
+        val before = repo.loadSnapshotForMigration()
+        val session = before.sessions.single()
+        val reply = "顿悟：倒排再相加\n润色：重复的中间项也被算过两遍。\n明日问题：改变步长呢？"
+        val offline = object : QiFeiDataSource by repo {
+            override suspend fun applyRuleScoreChange(
+                currentProfile: UserProfile, delta: Int, reason: String, evidenceSummary: String,
+                sourceModule: LedgerSourceModule, provisional: Boolean, addedThinkMinutes: Int,
+                addedEpiphanies: Int, updateStreak: Boolean, succeededStreak: Boolean,
+                spawnPhysicalDebtOnViolation: Boolean, action: ScoreAction?
+            ): Result<Boolean> {
+                assertTrue(action is SessionCompletion)
+                return Result.failure(IOException("写入失败"))
+            }
+        }
+        val failed = QiFeiViewModel(context, null, offline, aiStore = store)
+        try {
+            failed.profileState.first { it is DataState.Success && it.data != null }
+            failed.recoverSocraticSessions(before.sessions)
+            failed.resumeWebReply(session)
+            pending(AiTask.FEYNMAN, failed).submit(reply)
+            awaitFinish(failed)
+            assertTrue(failed.feedback.value.errorMessage.orEmpty().contains("结晶未能保存"))
+            assertEquals(before, repo.loadSnapshotForMigration())
+            assertEquals(380, failed.privacySandbox.getSessionFocusSeconds(id))
+            assertEquals(saved, failed.privacySandbox.pendingWebReply())
+            assertEquals(id, failed.pendingWebSessionId.value)
+        } finally {
+            failed.viewModelScope.cancel()
+        }
+        val retry = QiFeiViewModel(context, null, repo, aiStore = store)
+        try {
+            retry.profileState.first { it is DataState.Success && it.data != null }
+            retry.recoverSocraticSessions(repo.observeSessions().first())
+            assertEquals(id, retry.pendingWebSessionId.value)
+            retry.resumeWebReply(session)
+            pending(AiTask.FEYNMAN, retry).submit(reply)
+            awaitFinish(retry)
+            val result = repo.loadSnapshotForMigration()
+            assertEquals("COMPLETED", result.sessions.single().state)
+            assertEquals("重复的中间项也被算过两遍。", result.cards.single().finalArticulation)
+            assertEquals(5, result.ledger.single().delta)
+            assertNull(retry.privacySandbox.pendingWebReply())
+            assertNull(retry.pendingWebSessionId.value)
+        } finally {
+            retry.viewModelScope.cancel()
         }
     }
 

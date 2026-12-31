@@ -90,6 +90,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.data.CHECK_IN_MARKER
 import com.example.data.EarlySleepAuditReport
 import com.example.data.JournalAndGoalStore
 import com.example.data.EarlySleepBacktrackVerifier
@@ -767,7 +768,8 @@ fun ContractsAndPetScreen(
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text("${entry.scoreBefore} → ${entry.scoreAfter} 分", style = MaterialTheme.typography.labelMedium)
                                         Text(entry.reason.displayText(), style = MaterialTheme.typography.titleSmall)
-                                        Text(entry.evidenceSummary.displayText(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text(entry.evidenceSummary.substringBeforeLast(CHECK_IN_MARKER).displayText(),
+                                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                     Spacer(Modifier.width(8.dp))
                                     val deltaStr = if (entry.delta >= 0) "+${entry.delta}" else "${entry.delta}"

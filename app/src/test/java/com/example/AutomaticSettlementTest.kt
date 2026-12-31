@@ -5,17 +5,23 @@ import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.LocalGuestQiFeiRepository
 import com.example.data.LocalPrivacySandbox
+import com.example.data.QiFeiDataSource
 import com.example.data.ledgerDay
+import com.example.domain.CrystallizationCard
 import com.example.domain.HabitCadence
 import com.example.domain.HabitModuleType
 import com.example.domain.DebtStatus
 import com.example.domain.HabitRule
 import com.example.domain.HabitStatus
+import com.example.domain.LedgerSourceModule
 import com.example.domain.PhysicalDebt
+import com.example.domain.ScoreLedgerEntry
+import com.example.domain.SocraticSession
 import com.example.domain.missedPeriods
 import com.example.viewmodel.DataState
 import com.example.viewmodel.QiFeiViewModel
 import com.google.firebase.Timestamp
+import java.io.IOException
 import java.util.Calendar
 import java.util.Date
 import kotlinx.coroutines.Dispatchers
@@ -58,9 +64,9 @@ class AutomaticSettlementTest {
         Dispatchers.resetMain()
     }
 
-    private suspend fun open(owner: String) {
+    private suspend fun open(owner: String, source: QiFeiDataSource = repo) {
         if (::vm.isInitialized) vm.viewModelScope.coroutineContext.job.cancelAndJoin()
-        vm = QiFeiViewModel(context, "游客", repo, privacySandbox = LocalPrivacySandbox(context, owner))
+        vm = QiFeiViewModel(context, "游客", source, privacySandbox = LocalPrivacySandbox(context, owner))
         withTimeout(5000) { vm.profileState.first { it is DataState.Success && it.data != null } }
     }
 
@@ -114,6 +120,190 @@ class AutomaticSettlementTest {
         vm.refreshAutomaticPenalties(day(10)).join()
         assertEquals(saved, repo.loadSnapshotForMigration())
         assertEquals(day(10), vm.privacySandbox.habitSettledPeriod(habit.id))
+    }
+
+    @Test
+    fun secondDeviceWithNoLocalHistoryHonorsBothCheckInsEvenAfterTheHabitIsRenamed() = runBlocking {
+        repo.ensureUserProfileInitialized(null).getOrThrow()
+        repo.restoreSnapshot(repo.loadSnapshotForMigration().copy(habits = listOf(habit)))
+        val now = System.currentTimeMillis()
+        val (today, tomorrow) = HabitCadence.fromHabit(habit).currentWindowBounds(now)
+        open("reader_tablet")
+        vm.refreshAutomaticPenalties(now).join()
+        assertEquals(today, vm.privacySandbox.habitSettledPeriod(habit.id))
+        open("reader_phone")
+        vm.refreshAutomaticPenalties(now).join()
+        repeat(2) {
+            vm.recordHabitSuccess(habit)
+            withTimeout(5000) { vm.pendingHabitOps.first { it.isEmpty() } }
+        }
+        assertEquals(2, vm.privacySandbox.observeHabitCheckInHistory(habit.id).first().size)
+        repo.updateHabit(habit.id, mapOf("title" to "阅读")).getOrThrow()
+        val completed = repo.loadSnapshotForMigration()
+        assertEquals(96, completed.profile?.ruleScore)
+        assertEquals(2, completed.ledger.size)
+        open("reader_tablet")
+        assertTrue(vm.privacySandbox.observeHabitCheckInHistory(habit.id).first().isEmpty())
+        vm.refreshAutomaticPenalties(tomorrow).join()
+        val after = repo.loadSnapshotForMigration()
+        assertEquals(96, after.profile?.ruleScore)
+        assertTrue(after.debts.isEmpty())
+        assertEquals(completed, after)
+        assertEquals(tomorrow, vm.privacySandbox.habitSettledPeriod(habit.id))
+        assertTrue(vm.privacySandbox.observeHabitCheckInHistory(habit.id).first().isEmpty())
+    }
+
+    @Test
+    fun transferredStreakDoesNotCountAnUndoneCheckInOrCountTheSameCheckInTwice() = runBlocking {
+        repo.ensureUserProfileInitialized(null).getOrThrow()
+        val other = habit.copy(id = "other", targetValue = 1)
+        repo.restoreSnapshot(repo.loadSnapshotForMigration().copy(habits = listOf(other, habit)))
+        val now = System.currentTimeMillis()
+        val (today, tomorrow) = HabitCadence.fromHabit(habit).currentWindowBounds(now)
+        open("second_reader")
+        vm.refreshAutomaticPenalties(now).join()
+        open("first_reader")
+        vm.refreshAutomaticPenalties(now).join()
+        for (rule in listOf(other, habit)) {
+            vm.recordHabitSuccess(rule)
+            withTimeout(5000) { vm.pendingHabitOps.first { it.isEmpty() } }
+        }
+        vm.undoLastHabitAction(other.id)
+        withTimeout(5000) { vm.pendingHabitOps.first { it.isEmpty() } }
+        assertTrue(repo.observeLedger().first().first().id.startsWith("transfer_"))
+        assertEquals(1, vm.privacySandbox.observeHabitCheckInHistory(habit.id).first().size)
+        assertTrue(vm.privacySandbox.observeHabitCheckInHistory(other.id).first().isEmpty())
+
+        vm.refreshAutomaticPenalties(tomorrow).join()
+        val result = repo.loadSnapshotForMigration()
+        assertEquals(78, result.profile?.ruleScore)
+        assertEquals(2, result.debts.size)
+        assertEquals(setOf("miss_read_${ledgerDay(today)}", "miss_other_${ledgerDay(today)}"),
+            result.ledger.filter { it.id.startsWith("miss_") }.map { it.id }.toSet())
+        open("second_reader")
+        vm.refreshAutomaticPenalties(tomorrow).join()
+        assertEquals(result, repo.loadSnapshotForMigration())
+    }
+
+    @Test
+    fun aVerifiedSessionCountsForBothThinkingGoalsOnAnotherDeviceWithoutExtraLedgerRows() = runBlocking {
+        repo.ensureUserProfileInitialized(null).getOrThrow()
+        val first = habit.copy(id = "math", title = "数学推演", unit = "题/天", targetValue = 1)
+        val second = first.copy(id = "science", title = "科学推演")
+        repo.restoreSnapshot(repo.loadSnapshotForMigration().copy(habits = listOf(first, second)))
+        val now = System.currentTimeMillis()
+        val tomorrow = HabitCadence.fromHabit(first).currentWindowBounds(now).second
+        open("thinking_tablet")
+        vm.refreshAutomaticPenalties(now).join()
+        open("thinking_phone")
+        val session = SocraticSession(promptTitle = "求和", state = "FEYNMAN_POLISH")
+        val id = repo.createSession(session).getOrThrow()
+        vm.savePassedArticulation(requireNotNull(repo.observeProfile().first()), session.copy(id = id),
+            CrystallizationCard(title = session.promptTitle, finalArticulation = "倒排再相加"))
+        val before = repo.loadSnapshotForMigration()
+        assertEquals(5, before.ledger.single().delta)
+        for (goal in before.habits) assertEquals(1, vm.privacySandbox.observeHabitCheckInHistory(goal.id).first().size)
+        open("thinking_tablet")
+        vm.refreshAutomaticPenalties(tomorrow).join()
+        assertEquals(before, repo.loadSnapshotForMigration())
+        for (goal in before.habits) {
+            assertEquals(tomorrow, vm.privacySandbox.habitSettledPeriod(goal.id))
+            assertTrue(vm.privacySandbox.observeHabitCheckInHistory(goal.id).first().isEmpty())
+        }
+    }
+
+    @Test
+    fun anEarlierSessionWithoutGoalsDoesNotBlockSettlementForANewThinkingGoal() = runBlocking {
+        repo.ensureUserProfileInitialized(null).getOrThrow()
+        repo.restoreSnapshot(repo.loadSnapshotForMigration().copy(habits = emptyList()))
+        open("before_goal")
+        val session = SocraticSession(promptTitle = "求和", state = "FEYNMAN_POLISH")
+        val id = repo.createSession(session).getOrThrow()
+        vm.savePassedArticulation(requireNotNull(repo.observeProfile().first()), session.copy(id = id),
+            CrystallizationCard(title = session.promptTitle, finalArticulation = "倒排再相加"))
+
+        val thinking = habit.copy(title = "数学推演", unit = "题/天", targetValue = 1)
+        val goalId = repo.createHabit(thinking).getOrThrow()
+        val now = System.currentTimeMillis()
+        val (today, tomorrow) = HabitCadence.fromHabit(thinking).currentWindowBounds(now)
+        open("after_goal")
+        vm.refreshAutomaticPenalties(now).join()
+        vm.refreshAutomaticPenalties(tomorrow).join()
+        val result = repo.loadSnapshotForMigration()
+        assertEquals(listOf(-5, 5), result.ledger.map { it.delta })
+        assertEquals("miss_${goalId}_${ledgerDay(today)}", result.ledger.first().id)
+        assertEquals(1, result.debts.size)
+        assertEquals(tomorrow, vm.privacySandbox.habitSettledPeriod(goalId))
+    }
+
+    @Test
+    fun legacyCreditWithoutHabitIdDoesNotTriggerAGuessedPenalty() = runBlocking {
+        repo.ensureUserProfileInitialized(null).getOrThrow()
+        val single = habit.copy(targetValue = 1)
+        repo.restoreSnapshot(repo.loadSnapshotForMigration().copy(habits = listOf(single, single.copy(id = "other"))))
+        val now = System.currentTimeMillis()
+        val (today, tomorrow) = HabitCadence.fromHabit(single).currentWindowBounds(now)
+        open("legacy_credit")
+        vm.refreshAutomaticPenalties(now).join()
+        repo.applyRuleScoreChange(requireNotNull(repo.observeProfile().first()), 8, "契约守约打卡：读书",
+            "完成 1 次 · 每天 1 次 · 读一页", LedgerSourceModule.SOCRATIC).getOrThrow()
+        val before = repo.loadSnapshotForMigration()
+        vm.refreshAutomaticPenalties(tomorrow).join()
+        assertEquals(before, repo.loadSnapshotForMigration())
+        assertEquals(today, vm.privacySandbox.habitSettledPeriod(single.id))
+        assertEquals(today, vm.privacySandbox.habitSettledPeriod("other"))
+    }
+
+    @Test
+    fun oldClientsWithoutHabitIdsCannotProveAMissAfterRenamingOrCompletingAThinkingGoal() = runBlocking {
+        repo.ensureUserProfileInitialized(null).getOrThrow()
+        val reading = habit.copy(targetValue = 1)
+        val thinking = reading.copy(id = "thinking", unit = "题/天", title = "复述")
+        repo.restoreSnapshot(repo.loadSnapshotForMigration().copy(habits = listOf(reading, thinking)))
+        val now = System.currentTimeMillis()
+        val (today, tomorrow) = HabitCadence.fromHabit(reading).currentWindowBounds(now)
+        open("older_phone")
+        vm.refreshAutomaticPenalties(now).join()
+        val profile = requireNotNull(repo.observeProfile().first())
+        repo.applyRuleScoreChange(profile, 8, "契约守约打卡：读书", "完成 1 次 · 每天 1 次 · 读一页",
+            LedgerSourceModule.SOCRATIC).getOrThrow()
+        repo.updateHabit(reading.id, mapOf("title" to "每日阅读")).getOrThrow()
+        repo.applyRuleScoreChange(profile, 5, "完成「启悱」闭关结晶：求和", "费曼复述通过，累计专注 +5 分钟",
+            LedgerSourceModule.SOCRATIC).getOrThrow()
+        val before = repo.loadSnapshotForMigration()
+        open("older_phone")
+        vm.refreshAutomaticPenalties(tomorrow).join()
+        assertEquals(before, repo.loadSnapshotForMigration())
+        for (goal in before.habits) assertEquals(today, vm.privacySandbox.habitSettledPeriod(goal.id))
+
+        val dayAfterTomorrow = HabitCadence.fromHabit(reading).currentWindowBounds(tomorrow).second
+        vm.refreshAutomaticPenalties(dayAfterTomorrow).join()
+        assertEquals(setOf("miss_read_${ledgerDay(tomorrow)}", "miss_thinking_${ledgerDay(tomorrow)}"),
+            repo.observeLedger().first().filter { it.id.startsWith("miss_") }.map { it.id }.toSet())
+    }
+
+    @Test
+    fun unavailableLedgerPreservesTheOldWindowWithoutBlockingNewBaselinesOrOverdueDebts() = runBlocking {
+        repo.ensureUserProfileInitialized(null).getOrThrow()
+        val debt = PhysicalDebt(id = "old", dueEpochMs = day(8))
+        repo.restoreSnapshot(repo.loadSnapshotForMigration().copy(
+            habits = listOf(habit, habit.copy(id = "new")), debts = listOf(debt)))
+        val offline = object : QiFeiDataSource by repo {
+            override suspend fun readLedgerWindow(startMs: Long, endMs: Long): Result<List<ScoreLedgerEntry>> =
+                Result.failure(IOException("账本暂时不可读"))
+        }
+        open("offline", offline)
+        vm.privacySandbox.saveHabitSettledPeriods(mapOf(habit.id to day(8)))
+        vm.refreshAutomaticPenalties(day(9)).join()
+        assertEquals(day(8), vm.privacySandbox.habitSettledPeriod(habit.id))
+        assertEquals(day(9), vm.privacySandbox.habitSettledPeriod("new"))
+        assertEquals(listOf(-2), repo.observeLedger().first().map { it.delta })
+        assertEquals(listOf(debt), repo.observeDebts().first())
+        open("offline")
+        vm.refreshAutomaticPenalties(day(9)).join()
+        assertEquals(day(9), vm.privacySandbox.habitSettledPeriod(habit.id))
+        assertEquals(listOf(-5, -2), repo.observeLedger().first().map { it.delta })
+        assertEquals(2, repo.observeDebts().first().size)
     }
 
     @Test

@@ -336,10 +336,12 @@ class QiFeiRepository(
     }
 
     override suspend fun readLedgerWindow(startMs: Long, endMs: Long) = write(OperationType.LIST) { user ->
-        user.collection("scoreLedger")
+        val snapshot = user.collection("scoreLedger")
             .whereGreaterThanOrEqualTo("createdAt", Timestamp(Date(startMs)))
             .whereLessThan("createdAt", Timestamp(Date(endMs)))
-            .get(Source.SERVER).await().toObjects(ScoreLedgerEntry::class.java)
+            .get(Source.SERVER).await()
+        check(!snapshot.metadata.hasPendingWrites()) { "账本仍有未确认的记录。" }
+        snapshot.toObjects(ScoreLedgerEntry::class.java)
     }
 
     // 账本只追加。已撤销的首笔不能占住当天连胜，再次打卡时使用新的日账编号。
