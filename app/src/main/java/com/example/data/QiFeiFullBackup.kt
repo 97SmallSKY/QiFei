@@ -2,6 +2,8 @@ package com.example.data
 
 import android.util.JsonReader
 import android.util.JsonToken
+import com.example.ai.AiInsightHistoryEntry
+import com.example.ai.recentInsights
 import com.example.domain.HabitStatus
 import com.example.notify.HabitReminderConfig
 import com.example.notify.ReminderSettings
@@ -22,13 +24,17 @@ internal data class QiFeiFullBackup(
     val reminders: ReminderSettings,
     val schemaVersion: Int = 1,
     val habitReminders: Map<String, HabitReminderConfig> = emptyMap(),
-    val sleepNotes: Map<String, String> = emptyMap()
+    val sleepNotes: Map<String, String> = emptyMap(),
+    val aiInsightPrompt: String? = null,
+    val aiInsightHistory: List<AiInsightHistoryEntry> = emptyList()
 ) {
     val profile = requireNotNull(data.profile)
 
     fun json(): JSONObject {
         val core = SnapshotJson(profile.userId).encode(data)
         if (sleepNotes.isNotEmpty()) core.put("sleepNotes", JSONObject(sleepNotes))
+        if (aiInsightPrompt != null) core.put("aiInsightPrompt", aiInsightPrompt)
+        if (aiInsightHistory.isNotEmpty()) core.put("aiInsightHistory", JSONArray(aiInsightHistory.map { it.json() }))
         return journal.writeTo(core).put("schemaVersion", schemaVersion)
             .put("habitCheckIns", JSONObject().apply {
                 habitCheckIns.forEach { (id, times) -> put(id, JSONArray(times)) }
@@ -82,13 +88,15 @@ internal data class QiFeiFullBackup(
         val configs = incoming.habitReminders.mapKeys { plan.references.getValue(it.key) } + habitReminders
         // 备注没有修改时间，同日冲突时保留本机已写的内容。
         return copy(data = merged, habitCheckIns = history, journal = JournalSnapshot(memos, goals),
-            habitReminders = configs, sleepNotes = incoming.sleepNotes + sleepNotes)
+            habitReminders = configs, sleepNotes = incoming.sleepNotes + sleepNotes,
+            aiInsightPrompt = aiInsightPrompt ?: incoming.aiInsightPrompt,
+            aiInsightHistory = (aiInsightHistory + incoming.aiInsightHistory).recentInsights())
     }
 }
 
 // JSONObject 的默认读取允许注释、单引号和字段类型转换。备份只接受完整的单个 JSON 对象。
-private fun JsonReader.readValue(depth: Int): Any {
-    require(depth <= 5) // 根对象 → 目标列表 → 目标 → 反思列表 → 反思 → 字段
+private fun JsonReader.readValue(depth: Int, maxDepth: Int = 5): Any {
+    require(depth <= maxDepth)
     return when (peek()) {
         JsonToken.BEGIN_OBJECT -> {
             beginObject()
@@ -96,7 +104,8 @@ private fun JsonReader.readValue(depth: Int): Any {
             while (hasNext()) {
                 val key = nextName()
                 require(!obj.has(key))
-                obj.put(key, readValue(depth + 1))
+                // 只有复盘历史包含多轮回复、建议、操作参数和清单项，保留旧字段的深度限制。
+                obj.put(key, readValue(depth + 1, if (depth == 0 && key == "aiInsightHistory") 10 else maxDepth))
             }
             endObject()
             obj
@@ -104,7 +113,7 @@ private fun JsonReader.readValue(depth: Int): Any {
         JsonToken.BEGIN_ARRAY -> {
             beginArray()
             val list = JSONArray()
-            while (hasNext()) list.put(readValue(depth + 1))
+            while (hasNext()) list.put(readValue(depth + 1, maxDepth))
             endArray()
             list
         }
@@ -171,8 +180,12 @@ internal fun parseBackup(rawJson: String, ownerId: String): QiFeiFullBackup {
             require(note is String && note.isNotBlank() && note.length <= SLEEP_NOTE_LIMIT)
             note
         }
+        val insightHistory = if (root.has("aiInsightHistory"))
+            AiInsightHistoryEntry.readAll(root.getJSONArray("aiInsightHistory")) else emptyList()
+        if (insightHistory.isEmpty()) root.remove("aiInsightHistory")
         val backup = QiFeiFullBackup(data, history, JournalSnapshot.read(root), reminders,
-            habitReminders = configs, sleepNotes = sleepNotes)
+            habitReminders = configs, sleepNotes = sleepNotes,
+            aiInsightPrompt = root.opt("aiInsightPrompt") as? String, aiInsightHistory = insightHistory)
         require(matches(root, backup.json()))
         return backup
     } catch (e: JSONException) {

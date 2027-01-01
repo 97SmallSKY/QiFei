@@ -4,12 +4,23 @@ import com.example.domain.SocraticState
 import org.json.JSONException
 import org.json.JSONObject
 
+internal const val INSIGHT_FIELDS = "diagnosis（综合诊断），highlights、risks、planSteps（亮点、风险、分步计划的字符串数组），" +
+    "suggestions（3～6 条建议的对象数组）。每条有 id、title（最多 16 字）、summary、followUpPrompt（可直接追问的指令）、" +
+    "actionType（ADD_HABIT、ADJUST_HABIT、ADD_GOAL、ADD_MEMO 或 ADVICE_ONLY）和可选对象 actionPayload。" +
+    "习惯使用 habitName（调整时照抄原名）、periodType（DAILY、WEEKLY、MONTHLY、CUSTOM_DAYS）、periodDays、" +
+    "timesPerPeriod、rewardPoints、penaltyPoints（奖扣各 1 到 50 分）、sleepCutoff（仅早睡，HH:mm）。" +
+    "目标使用 goalTitle、goalDescription。便签使用 memoTitle、checklist（清单字符串数组）。只填写要变更的字段。"
+
 internal enum class AiTask(val title: String, val fields: String) {
     HINT("分步提示", "sincere（布尔，是否认真思考）、frustrationDetected（布尔，是否焦躁）、feedback（简评）、hintText（仅当层提示，未通过时留空）"),
     FEYNMAN("复述整理", "clearEnough（布尔）、probeQuestion（追问）、ahaMoment（顿悟）、polishedArticulation（润色）、tomorrowTeaser（明日问题）"),
     INGEST("导入素材", "title（主题）、questionPrompt（问题）、clueL1（反问）、clueL2（类比）、clueL3（留白骨架）、anchorRef（锚点）、hesitationNotes（犹豫处）"),
     RECEIPT("回执核验", "verified（布尔）、extractedAmountYuan（数字，人民币元）、categorySummary（分类）、withinBudget（布尔）、verdictMessage（核验说明）"),
-    REVIEW("微抽查批改", "passed（布尔，是否通过）、feedback（简评）")
+    REVIEW("微抽查批改", "passed（布尔，是否通过）、feedback（简评）"),
+    INSIGHT_ANALYSIS("个人复盘", INSIGHT_FIELDS),
+    ACTION_PLAN("执行计划", INSIGHT_FIELDS);
+
+    val isInsight get() = this == INSIGHT_ANALYSIS || this == ACTION_PLAN
 }
 
 internal object WebAiResponseParser {
@@ -76,9 +87,10 @@ internal object WebAiResponseParser {
             try {
                 JSONObject(text.substring(start.range.first))
             } catch (_: JSONException) {
-                throw IllegalArgumentException("JSON 不完整，请重新复制整段回复。")
+                if (!task.isInsight) throw IllegalArgumentException("JSON 不完整，请重新复制整段回复。")
+                JSONObject().put("diagnosis", text)
             }
-        } else sections(text)
+        } else if (task.isInsight) JSONObject().put("diagnosis", text) else sections(text)
 
         // 网页有时把三个层级都写进一条提示或简评。只取本次申请的层级，不把高阶内容带进提示横幅。
         if (task == AiTask.HINT) {
@@ -99,7 +111,7 @@ internal object WebAiResponseParser {
             }
         }
         // 结构化回复保留原始类型，缺少判断时不能按通过处理。
-        if (start != null) return fields
+        if (start != null && !task.isInsight) return fields
 
         fun decision(key: String): Boolean? {
             if (!fields.has(key) && !fields.has("passed")) return verdict(text.lineSequence().first())
@@ -135,6 +147,7 @@ internal object WebAiResponseParser {
                 fields.put("passed", passed).put("feedback", fields.optString("feedback", text))
             }
             AiTask.RECEIPT -> throw IllegalArgumentException("回执核验需要包含金额和判断的完整 JSON。")
+            AiTask.INSIGHT_ANALYSIS, AiTask.ACTION_PLAN -> AiInsightReply.read(fields, completeSuggestions = true).json()
         }
     }
 }

@@ -28,7 +28,9 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.ai.AiInsightHistoryEntry
 import com.example.ai.AiTask
+import com.example.ai.recentInsights
 import com.example.ai.PendingWebReply
 import com.example.ai.WEB_REPLY_TTL_MS
 import com.example.data.DiagnosticEvent.SLEEP_MISSED
@@ -300,6 +302,46 @@ object EarlySleepBacktrackVerifier {
         windowLabel: String,
         label: (String) -> String = AppLabelResolver.Companion::fallback
     ): EarlySleepAuditReport {
+        val events = samples.filter { it.timeStamp in (windowStartMs - 6 * 3_600_000L) until windowEndMs }
+            .sortedBy { it.timeStamp }
+        fun String.isUserApp() = isNotEmpty() && this !in IGNORED_PACKAGES && this != selfPackage
+
+        // 只上报应用和关机的系统仍按前台退出时间推算。
+        val hasScreenEvents = events.any {
+            it.eventType == UsageEvents.Event.SCREEN_NON_INTERACTIVE ||
+                it.eventType == UsageEvents.Event.KEYGUARD_SHOWN || it.eventType == UsageEvents.Event.KEYGUARD_HIDDEN
+        }
+        // 只在解锁或实际进入应用时结束锁屏。亮屏看时间和重复上报锁屏都不改变起点。
+        val rests = mutableListOf<LongRange>()
+        val briefUnlocks = BooleanArray(events.size)
+        var lockedAt: Long? = null
+        var wakeIndex = 0
+        if (hasScreenEvents) for ((index, event) in events.withIndex()) {
+            val time = event.timeStamp
+            when (event.eventType) {
+                UsageEvents.Event.SCREEN_NON_INTERACTIVE, UsageEvents.Event.KEYGUARD_SHOWN,
+                UsageEvents.Event.DEVICE_SHUTDOWN -> if (lockedAt == null) {
+                    val previous = rests.lastOrNull()
+                    // 已连续休息至少 15 分钟，且 3 分钟内重新锁屏，合并两段并排除短暂用机。
+                    lockedAt = if (previous != null && previous.last - previous.first >= 15 * 60_000L &&
+                        time - previous.last <= 180_000L) {
+                        briefUnlocks.fill(true, wakeIndex, index)
+                        rests.removeAt(rests.lastIndex).first
+                    } else time
+                }
+                UsageEvents.Event.KEYGUARD_HIDDEN, UsageEvents.Event.ACTIVITY_RESUMED -> {
+                    if (event.eventType == UsageEvents.Event.ACTIVITY_RESUMED && !event.packageName.isUserApp()) continue
+                    val from = lockedAt ?: continue
+                    if (time > from) rests.add(from..time)
+                    lockedAt = null
+                    wakeIndex = index
+                }
+            }
+        }
+        lockedAt?.let { rests.add(it..windowEndMs) }
+        val estimatedBedtimeMs = rests.maxWithOrNull(compareBy<LongRange> { it.last > windowStartMs }
+            .thenBy { it.last - it.first })?.first
+
         val preStart = windowStartMs - 90 * 60_000L
         val before = mutableMapOf<String, Long>()
         val after = mutableMapOf<String, Long>()
@@ -340,14 +382,15 @@ object EarlySleepBacktrackVerifier {
             late = 0L
         }
 
-        for ((pkg, type, time, className) in samples.sortedBy { it.timeStamp }) {
-            if (time >= windowEndMs) break
+        for ((index, event) in events.withIndex()) {
+            if (briefUnlocks[index]) continue
+            val (pkg, type, time, className) = event
             val page = pkg to className
             when (type) {
                 UsageEvents.Event.ACTIVITY_RESUMED -> if (page != active) {
                     endPage(time)
                     if (sessionPackage != pkg) finish()
-                    if (pkg.isNotEmpty() && pkg !in IGNORED_PACKAGES && pkg != selfPackage) {
+                    if (pkg.isUserApp()) {
                         sessionPackage = pkg
                         start = time
                         active = page
@@ -381,9 +424,9 @@ object EarlySleepBacktrackVerifier {
         val clock = SimpleDateFormat("HH:mm", Locale.US)
         val cutoff = clock.format(Date(windowStartMs))
         val preLabel = "${clock.format(Date(preStart))}–$cutoff"
-        val last = lastLate ?: lastPre
+        val last = estimatedBedtimeMs ?: lastLate ?: lastPre
         val lastLabel = last?.let { clock.format(Date(it)) }
-        val delay = if (violated) ((requireNotNull(lastLate) - windowStartMs) / 60_000).toInt() else 0
+        val delay = if (violated && last != null) ((last - windowStartMs).coerceAtLeast(0L) / 60_000L).toInt() else 0
         val duration = when {
             delay < 60 -> "$delay 分钟"
             delay % 60 == 0 -> "${delay / 60} 小时"
@@ -440,12 +483,19 @@ open class LocalPrivacySandbox internal constructor(
     private fun settledPeriodKey(id: String) = longPreferencesKey("${prefix}habit_settled_period_$id")
     private val activeSessionKey = stringPreferencesKey("${prefix}last_active_session_id")
     private val pendingWebKey = stringPreferencesKey("${prefix}pending_web_reply")
+    private val insightPromptKey = stringPreferencesKey("${prefix}ai_insight_prompt")
+    private val insightHistoryKey = stringPreferencesKey("${prefix}ai_insight_history")
     private fun focusKey(id: String) = intPreferencesKey("${prefix}session_focus_sec_$id")
 
     fun sessionFocusSeconds(sessionId: String, fallbackSeconds: Int = 0): Flow<Int> =
         preferences.data.map { it[focusKey(sessionId)] ?: fallbackSeconds }.distinctUntilChanged()
 
     suspend fun getSessionFocusSeconds(sessionId: String): Int = sessionFocusSeconds(sessionId).first()
+
+    internal suspend fun sessionFocusSeconds(ids: List<String>): Map<String, Int> {
+        val prefs = preferences.data.first()
+        return ids.mapNotNull { id -> prefs[focusKey(id)]?.let { id to it } }.toMap()
+    }
 
     suspend fun saveSessionFocusSeconds(sessionId: String, seconds: Int) {
         preferences.edit { it[focusKey(sessionId)] = seconds }
@@ -686,6 +736,33 @@ open class LocalPrivacySandbox internal constructor(
         }
     }
 
+    val aiInsightPrompt: Flow<String?> = habitPreferences.map { it[insightPromptKey] }.distinctUntilChanged()
+    val aiInsightHistory = habitPreferences.map { it[insightHistoryKey] }.distinctUntilChanged()
+        .map { AiInsightHistoryEntry.readAll(JSONArray(it ?: "[]")) }
+
+    suspend fun saveAiInsightPrompt(text: String?) {
+        preferences.edit { prefs ->
+            if (text == null) prefs.remove(insightPromptKey) else prefs[insightPromptKey] = text
+        }
+    }
+
+    suspend fun saveAiInsightEntry(entry: AiInsightHistoryEntry) {
+        preferences.edit { prefs ->
+            val list = AiInsightHistoryEntry.readAll(JSONArray(prefs[insightHistoryKey] ?: "[]"))
+            prefs[insightHistoryKey] = JSONArray((listOf(entry) + list).recentInsights().map { it.json() }).toString()
+        }
+    }
+
+    suspend fun deleteAiInsightHistory(id: String) {
+        preferences.edit { prefs ->
+            val list = JSONArray(prefs[insightHistoryKey] ?: "[]")
+            val index = (0 until list.length()).firstOrNull { list.getJSONObject(it).getString("id") == id }
+                ?: return@edit
+            list.remove(index)
+            prefs[insightHistoryKey] = list.toString()
+        }
+    }
+
     fun observeHabitCheckInHistory(habitId: String): Flow<List<Long>> =
         habitPreferences.map { history(it, habitId) }.distinctUntilChanged()
 
@@ -693,7 +770,8 @@ open class LocalPrivacySandbox internal constructor(
         habitPreferences.map { prefs -> ids.associateWith { history(prefs, it) } }.distinctUntilChanged()
 
     internal suspend fun restoreCheckIns(
-        checkIns: Map<String, List<Long>>, mode: BackupRestoreMode, sleepNotes: Map<String, String> = emptyMap()
+        checkIns: Map<String, List<Long>>, mode: BackupRestoreMode, sleepNotes: Map<String, String> = emptyMap(),
+        aiInsightPrompt: String? = null, aiInsightHistory: List<AiInsightHistoryEntry> = emptyList()
     ) {
         preferences.edit { prefs ->
             if (mode == BackupRestoreMode.REPLACE) {
@@ -704,9 +782,13 @@ open class LocalPrivacySandbox internal constructor(
                 prefs.remove(undoKey)
                 prefs.remove(pendingKey)
                 prefs.remove(sleepAuditKey)
+                prefs.remove(insightPromptKey)
+                prefs.remove(insightHistoryKey)
             }
             checkIns.forEach { (id, times) -> saveHistory(prefs, id, times) }
             sleepNotes.forEach { (date, note) -> prefs[stringPreferencesKey(sleepNotePrefix + date)] = note }
+            if (aiInsightPrompt != null) prefs[insightPromptKey] = aiInsightPrompt
+            if (aiInsightHistory.isNotEmpty()) prefs[insightHistoryKey] = JSONArray(aiInsightHistory.map { it.json() }).toString()
         }
     }
 

@@ -122,6 +122,9 @@ import com.example.ui.components.openUsageAccessSettings
 import com.example.ui.components.rememberLifecyclePermissionState
 import com.example.ui.theme.LocalQiFeiColors
 import com.example.viewmodel.DataState
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
@@ -176,7 +179,8 @@ fun ContractsAndPetScreen(
     onGoalsOpened: () -> Unit = {},
     onThink: () -> Unit = {},
     sleepSandbox: com.example.data.LocalPrivacySandbox? = null,
-    reminderOwner: String = "guest_local"
+    reminderOwner: String = "guest_local",
+    onAiInsight: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val qiFeiColors = LocalQiFeiColors.current
@@ -480,7 +484,10 @@ fun ContractsAndPetScreen(
             }
         }
         item(key = "tools") {
-            Text("核验与工具", style = MaterialTheme.typography.titleLarge)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("核验与工具", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                TextButton(onAiInsight) { Text("AI 复盘") }
+            }
             Spacer(Modifier.height(12.dp))
             Surface(shape = MaterialTheme.shapes.large) {
                 Column {
@@ -1103,6 +1110,29 @@ private fun CreatePhysicalDebtDialog(
     )
 }
 
+internal fun compactGraceDuration(remainingMs: Long): String = if (remainingMs >= 3_600_000L) {
+    "${(remainingMs + 1_800_000L) / 3_600_000L}小时"
+} else {
+    "${((remainingMs + 59_999L) / 60_000L).coerceAtLeast(1)}分钟"
+}
+
+internal fun physicalDebtStatus(debt: PhysicalDebt, now: Long): String {
+    val originMs = debt.createdAt?.toDate()?.time ?: (debt.dueEpochMs - 48L * 3_600_000L).takeIf { it > 0L }
+    val dateLabel = originMs?.let {
+        val year = SimpleDateFormat("yyyy", Locale.US)
+        val recent = now - it <= 180L * 86_400_000L || year.format(Date(now)) == year.format(Date(it))
+        val pattern = if (recent) "M/d" else "yyyy/M/d"
+        SimpleDateFormat(pattern, Locale.US).format(Date(it))
+    }
+    val days = debt.overdueDays(now)
+    val status = when {
+        days > 0 -> "已逾期${days}天"
+        debt.dueEpochMs > 0 -> "${compactGraceDuration(debt.dueEpochMs - now)}免息"
+        else -> "未设期限"
+    }
+    return listOfNotNull(dateLabel, status).joinToString(" ")
+}
+
 @Composable
 private fun PhysicalDebtCard(debt: PhysicalDebt, now: Long, onLog: (PhysicalDebt, Int) -> Unit) {
     val colors = LocalQiFeiColors.current
@@ -1112,11 +1142,7 @@ private fun PhysicalDebtCard(debt: PhysicalDebt, now: Long, onLog: (PhysicalDebt
     val required = debt.totalRequired(now)
     val outstanding = required - debt.completedAmount
     val days = debt.overdueDays(now)
-    val window = when {
-        days > 0 -> "已逾期 $days 天"
-        debt.dueEpochMs > 0 -> "48 小时免息 · 剩余 ${remainingTime(debt.dueEpochMs - now)}"
-        else -> "未设还债期限"
-    }
+    val window = physicalDebtStatus(debt, now)
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surface,

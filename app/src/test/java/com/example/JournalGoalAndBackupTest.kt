@@ -7,6 +7,7 @@ import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.core.content.FileProvider
 import androidx.datastore.preferences.core.edit
 import androidx.test.core.app.ApplicationProvider
+import com.example.ai.*
 import com.example.data.*
 import com.example.domain.*
 import com.example.notify.ReminderSettings
@@ -47,6 +48,45 @@ class JournalGoalAndBackupTest {
     private val backup = DataBackupSyncManager(app, repo, journal, sandbox)
     private val memo = QuickMemo("idea", "先做一个小实验", MemoMood.INSIGHT, tags = listOf("学习"), createdAtMs = 1, updatedAtMs = 1)
     private val goal = LongTermGoal("read", "阅读", "理解作者", createdAtMs = 1, updatedAtMs = 1)
+
+    @Test
+    fun insightBackupsKeepGuestAndAccountSeparateMergeNewestTwentyAndRestoreLegacy() = runBlocking {
+        val original = backup.snapshot()
+        val legacy = original.json()
+        assertFalse(legacy.has("aiInsightPrompt"))
+        assertFalse(legacy.has("aiInsightHistory"))
+        assertEquals(original, parseBackup(legacy.toString(), "guest_local"))
+        val card = AiSuggestionCard("memo", "制定清单", "每天一件", "展开说明", AiSuggestionActionType.ADD_MEMO,
+            AiSuggestionPayload(memoTitle = "周计划", checklist = listOf("阅读", "运动")))
+        val turn = AiInsightTurn("综合复盘", AiInsightReply("锻炼较少", suggestions = listOf(card)))
+        fun entry(i: Int) = AiInsightHistoryEntry("id$i", i.toLong(), InsightTimeRange.LAST_7_DAYS,
+            listOf(turn), setOf("memo"))
+        val account = LocalPrivacySandbox(app, "another")
+        account.saveAiInsightPrompt("账号模板")
+        account.saveAiInsightEntry(entry(44))
+        sandbox.saveAiInsightPrompt("本机提示 {{习惯记录}}")
+        for (index in 1..22) sandbox.saveAiInsightEntry(entry(index))
+        val local = backup.snapshot()
+        assertEquals((22 downTo 3).map(::entry), local.aiInsightHistory)
+        assertEquals("本机提示 {{习惯记录}}", local.aiInsightPrompt)
+        assertEquals(local, parseBackup(backup.exportBackupJson(local), "guest_local"))
+        val remote = original.copy(aiInsightPrompt = "远程提示", aiInsightHistory = listOf(entry(23), entry(22)))
+        backup.importBackupJson(remote.json().toString(), BackupRestoreMode.MERGE)
+        assertEquals(local.copy(aiInsightHistory = (23 downTo 4).map(::entry)), backup.snapshot())
+        backup.importBackupJson(remote.json().toString(), BackupRestoreMode.REPLACE)
+        assertEquals(remote, backup.snapshot())
+        val bad = remote.json()
+        bad.getJSONArray("aiInsightHistory").getJSONObject(0).getJSONArray("turns")
+            .getJSONObject(0).getJSONObject("reply").getJSONArray("suggestions")
+            .getJSONObject(0).getJSONObject("actionPayload").put("apiKey", "not-an-allowed-field")
+        assertThrows(IllegalArgumentException::class.java) { parseBackup(bad.toString(), "guest_local") }
+        backup.importBackupJson(legacy.toString(), BackupRestoreMode.MERGE)
+        assertEquals(remote, backup.snapshot())
+        backup.importBackupJson(legacy.toString(), BackupRestoreMode.REPLACE)
+        assertEquals(original, backup.snapshot())
+        assertEquals("账号模板", account.aiInsightPrompt.first())
+        assertEquals(listOf(entry(44)), account.aiInsightHistory.first())
+    }
 
     @Test
     fun optionalSleepNotesMergeByDateAndKeepOldBackupsStrict() = runBlocking {
@@ -316,6 +356,7 @@ class JournalGoalAndBackupTest {
     @Test
     @OptIn(ExperimentalCoroutinesApi::class)
     fun automaticSyncDebouncesChangesKeepsItsScheduleAndStopsWhenDisabled() = runBlocking {
+        val sandbox = LocalPrivacySandbox(app, "sync_observer")
         val requests = CopyOnWriteArrayList<Request>()
         val http = OkHttpClient.Builder().addInterceptor { chain ->
             requests.add(chain.request())
@@ -353,6 +394,21 @@ class JournalGoalAndBackupTest {
                 clock.advanceTimeBy(1000)
                 kotlinx.coroutines.delay(10)
             }
+            assertEquals(3, requests.size)
+            sandbox.saveAiInsightPrompt("新的复盘提示")
+            val promptEnd = clock.currentTime + 60_000
+            while (requests.size < 4 && clock.currentTime < promptEnd) {
+                clock.advanceTimeBy(1000)
+                kotlinx.coroutines.delay(10)
+            }
+            assertEquals(4, requests.size)
+            sandbox.saveAiInsightEntry(AiInsightHistoryEntry("report", 10, InsightTimeRange.ALL,
+                listOf(AiInsightTurn("本周复盘", AiInsightReply("保持节奏")))))
+            val historyEnd = clock.currentTime + 60_000
+            while (requests.size < 5 && clock.currentTime < historyEnd) {
+                clock.advanceTimeBy(1000)
+                kotlinx.coroutines.delay(10)
+            }
             manager.saveSettings(config.copy(autoSyncEnabled = false))
             while (changes.subscriptionCount.value > 0) {
                 clock.runCurrent()
@@ -364,9 +420,11 @@ class JournalGoalAndBackupTest {
             monitor.cancel()
             clock.runCurrent()
             monitor.join()
-            assertEquals(3, requests.size)
+            assertEquals(5, requests.size)
             val payload = Buffer().also(requireNotNull(requests.last().body)::writeTo).readUtf8()
             assertEquals("赶方案", JSONObject(payload).getJSONObject("sleepNotes").getString("2026-12-28"))
+            assertEquals("新的复盘提示", JSONObject(payload).getString("aiInsightPrompt"))
+            assertEquals("report", JSONObject(payload).getJSONArray("aiInsightHistory").getJSONObject(0).getString("id"))
         }
     }
 

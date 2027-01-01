@@ -156,7 +156,7 @@ internal fun AiSettingsPanel(store: AiProviderStore, service: SocraticAiService,
                                     style = MaterialTheme.typography.bodySmall)
                             }
                             if (profile == active) Icon(Icons.Filled.Check, "使用中", tint = MaterialTheme.colorScheme.primary)
-                            if (profile.type != AiProviderType.FIREBASE_DEFAULT) {
+                            if (profile.type != AiProviderType.FIREBASE_DEFAULT && profile.id != AWS_CODEX_PROFILE_ID) {
                                 IconButton({ draft = profile; message = "" }, enabled = !busy) {
                                     Icon(Icons.Filled.Edit, "编辑${profile.name}")
                                 }

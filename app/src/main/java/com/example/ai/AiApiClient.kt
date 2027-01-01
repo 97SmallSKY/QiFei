@@ -28,15 +28,27 @@ import org.json.JSONObject
 
 class AiApiException(message: String) : IOException(message)
 
+// OkHttp 4 的 Request.toString() 会输出请求头。凭据只在发送网络请求时写入请求头。
+private class AiCredential(val header: String, val value: String)
+
+internal fun Request.withAiCredentials(): Request {
+    val auth = requireNotNull(tag(AiCredential::class.java))
+    return newBuilder().header(auth.header, auth.value).build()
+}
+
 class AiApiClient(client: OkHttpClient = qifeiHttpClient) {
     private val http = client.newBuilder()
-        .callTimeout(90, TimeUnit.SECONDS)
+        .callTimeout(120, TimeUnit.SECONDS)
         .connectTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
         .followRedirects(false)
         .followSslRedirects(false)
         .retryOnConnectionFailure(false)
+        .addNetworkInterceptor { chain ->
+            val request = chain.request()
+            chain.proceed(request.withAiCredentials()).newBuilder().request(request).build()
+        }
         .build()
 
     suspend fun generate(
@@ -62,7 +74,7 @@ class AiApiClient(client: OkHttpClient = qifeiHttpClient) {
                     throw AiApiException("OpenAI 兼容接口不支持本机录音格式，请改用文字或切换到内置 AI、Gemini API。")
                 }
                 url.addPathSegments("chat/completions")
-                request.header("Authorization", "Bearer $apiKey")
+                request.tag(AiCredential::class.java, AiCredential("Authorization", "Bearer $apiKey"))
                 val content: Any = if (jpeg == null) prompt else JSONArray()
                     .put(JSONObject().put("type", "text").put("text", prompt))
                     .put(JSONObject().put("type", "image_url")
@@ -75,7 +87,7 @@ class AiApiClient(client: OkHttpClient = qifeiHttpClient) {
             }
             AiProviderType.GEMINI_API -> {
                 url.addPathSegments("v1beta/models").addPathSegment("${profile.model}:generateContent")
-                request.header("x-goog-api-key", apiKey)
+                request.tag(AiCredential::class.java, AiCredential("x-goog-api-key", apiKey))
                 val parts = JSONArray().put(JSONObject().put("text", prompt))
                 fun inlineData(mime: String, data: String) {
                     parts.put(JSONObject().put("inline_data", JSONObject().put("mime_type", mime).put("data", data)))
@@ -126,8 +138,7 @@ class AiApiClient(client: OkHttpClient = qifeiHttpClient) {
                     }
                 }
                 val answer = JSONObject(WebAiResponseParser.stripJsonCodeFences(raw))
-                // 所有任务的返回字段均在第一层。检查解码后的值，避免代理回显的密钥被写入笔记或备份。
-                if (answer.keys().asSequence().any { apiKey in answer.optString(it) }) {
+                if (answer.containsApiKey(apiKey)) {
                     throw AiApiException("服务在回复中泄露了密钥，已丢弃回复。请更换密钥并检查接口。")
                 }
                 AppDiagnosticLogger.info(CUSTOM_AI_END)

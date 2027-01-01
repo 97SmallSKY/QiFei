@@ -1,6 +1,7 @@
 package com.example.ai
 
 import android.content.Context
+import com.example.BuildConfig
 import com.example.data.generateSandboxKey
 import java.io.File
 import java.io.IOException
@@ -19,12 +20,41 @@ import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 
 enum class AiProviderType { FIREBASE_DEFAULT, OPENAI_COMPATIBLE, GEMINI_API, WEB_BRIDGE }
 
 enum class WebAiOpenMode { CUSTOM_TABS, IN_APP_WORKSPACE }
+
+const val AWS_CODEX_PROFILE_ID = "aws-codex"
+
+// 内置凭据不写入引擎配置、状态流和备份。只允许构建时指定的 HTTPS 服务使用。
+internal class AwsCodexConfig(logEndpoint: String, backupUrl: String, token: String) {
+    val apiKey = token.trim()
+    val profile = sequenceOf(logEndpoint, backupUrl).mapNotNull { it.trim().toHttpUrlOrNull() }
+        .firstOrNull { it.isHttps && it.username.isEmpty() && it.password.isEmpty() &&
+            it.query == null && it.fragment == null && apiKey.isNotEmpty() }
+        ?.let { url ->
+            val root = url.toString().trimEnd('/').removeSuffix("/logs").removeSuffix("/sync/backup")
+            AiProfileConfig(AWS_CODEX_PROFILE_ID, "AWS 自建 AI（Codex）", AiProviderType.OPENAI_COMPATIBLE,
+                "$root/ai/v1", "gpt-6.3-astra")
+        }
+}
+
+internal fun defaultInsightProfile(profiles: List<AiProfileConfig>, active: AiProfileConfig): AiProfileConfig {
+    if (profiles.any { it.type != AiProviderType.FIREBASE_DEFAULT && it.id != AWS_CODEX_PROFILE_ID }) return active
+    return profiles.firstOrNull { it.id == AWS_CODEX_PROFILE_ID } ?: active
+}
+
+// 按解码后的字符串检查嵌套建议，避免 JSON 转义掩盖回复中回显的密钥。
+internal fun Any.containsApiKey(key: String): Boolean = when (this) {
+    is String -> key in this
+    is JSONObject -> keys().asSequence().any { key in it || get(it).containsApiKey(key) }
+    is JSONArray -> (0 until length()).any { get(it).containsApiKey(key) }
+    else -> false
+}
 
 // 设置页和思考页只观察公开配置。密钥不进入 Compose 状态流、配置副本或 toString()。
 data class AiProfileConfig(
@@ -119,6 +149,9 @@ fun buildGoogleAccountChooserUrl(targetUrl: String): String {
 class AiProviderStore internal constructor(
     context: Context,
     private val ownerId: String = "guest_local",
+    internal val awsCodex: AwsCodexConfig = AwsCodexConfig(
+        BuildConfig.QIFEI_LOG_ENDPOINT, BuildConfig.QIFEI_SYNC_BACKUP_URL, BuildConfig.QIFEI_LOG_TOKEN
+    ),
     private val encryptionKey: () -> SecretKey = {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         store.getKey(KEY_ALIAS, null) as SecretKey? ?: generateSandboxKey(KEY_ALIAS)
@@ -149,7 +182,8 @@ class AiProviderStore internal constructor(
 
     private val file = File(context.filesDir, "qifei_private_sandbox/ai_keys.enc")
     private val builtin = templates.first()
-    private val list = MutableStateFlow(listOf(builtin))
+    private val builtins = listOfNotNull(builtin, awsCodex.profile)
+    private val list = MutableStateFlow(builtins)
     private val selected = MutableStateFlow(builtin)
     val profiles = list.asStateFlow()
     val active = selected.asStateFlow()
@@ -189,7 +223,7 @@ class AiProviderStore internal constructor(
                     if (write || !loaded) {
                         // 同站点有多个账号时，设置页的站点按钮优先使用最近激活的网页账号。
                         val ids = entries.keys().asSequence().sortedByDescending { entries.getJSONObject(it).optLong("lastWebUse") }
-                        val visible = listOf(builtin) + ids.map { id ->
+                        val visible = builtins + ids.filterNot { it == AWS_CODEX_PROFILE_ID }.map { id ->
                             val item = entries.getJSONObject(id)
                             AiProfileConfig(id, item.getString("name"), AiProviderType.valueOf(item.getString("type")),
                                 item.getString("baseUrl"), item.getString("model"), item.getString("webUrl"),
@@ -236,10 +270,13 @@ class AiProviderStore internal constructor(
 
     // 只检查网页回复中将被使用的字段。剪贴板里的旧密钥不能成为提示、笔记或账本记录。
     internal suspend fun checkWebReply(reply: JSONObject) {
+        require(awsCodex.apiKey.isEmpty() || !reply.containsApiKey(awsCodex.apiKey)) {
+            "内容包含内置凭据，已停止处理。"
+        }
         access { _, entries ->
             for (id in entries.keys()) {
                 val key = entries.getJSONObject(id).optString("apiKey")
-                require(key.isEmpty() || reply.keys().asSequence().none { key in reply.optString(it) }) {
+                require(key.isEmpty() || !reply.containsApiKey(key)) {
                     "回复中包含已保存的 API 密钥，请重新复制网页 AI 的回复。"
                 }
             }
@@ -247,6 +284,7 @@ class AiProviderStore internal constructor(
     }
 
     suspend fun save(profile: AiProfileConfig, apiKey: String = "") {
+        require(profile.id != AWS_CODEX_PROFILE_ID) { "内置引擎不能修改。" }
         val config = profile.validated()
         if (config.type == AiProviderType.FIREBASE_DEFAULT) return restoreDefault()
         access<Unit>(write = true) { _, entries ->
@@ -267,7 +305,7 @@ class AiProviderStore internal constructor(
 
     suspend fun activate(id: String) {
         access<Unit>(write = true) { account, entries ->
-            require(id == builtin.id || entries.has(id)) { "请先保存引擎配置。" }
+            require(builtins.any { it.id == id } || entries.has(id)) { "请先保存引擎配置。" }
             val profile = entries.optJSONObject(id)
             if (profile?.getString("type") == AiProviderType.WEB_BRIDGE.name) {
                 profile.put("lastWebUse", System.currentTimeMillis())
@@ -277,7 +315,7 @@ class AiProviderStore internal constructor(
     }
 
     suspend fun delete(id: String) {
-        require(id != builtin.id) { "内置引擎不能删除。" }
+        require(id != builtin.id && id != AWS_CODEX_PROFILE_ID) { "内置引擎不能删除。" }
         access<Unit>(write = true) { account, entries ->
             entries.remove(id)
             if (account.optString("active") == id) account.remove("active")

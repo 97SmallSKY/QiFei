@@ -42,7 +42,7 @@ import org.robolectric.Shadows.shadowOf
 class AiProvidersAndWebBridgeTest {
     private val app = ApplicationProvider.getApplicationContext<Application>()
     private val aes = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
-    private val store = AiProviderStore(app) { aes }
+    private val store = AiProviderStore(app, awsCodex = AwsCodexConfig("", "", "")) { aes }
     private val openAi = AiProviderStore.templates.first { it.type == AiProviderType.OPENAI_COMPATIBLE }
     private val gemini = AiProviderStore.templates.first { it.type == AiProviderType.GEMINI_API }
     private val web = AiProviderStore.templates.first { it.type == AiProviderType.WEB_BRIDGE }
@@ -60,6 +60,80 @@ class AiProvidersAndWebBridgeTest {
             .body(json.toResponseBody()).build()
     }.build())
     private val service = SocraticAiService(store, client)
+
+    @Test
+    fun awsIsReadOnlyAndDefaultForInsightOnlyUntilAnotherEngineIsConfigured() = runBlocking {
+        val url = "https://ai.example.invalid/qifei-logs"
+        val aws = AwsCodexConfig("$url/logs/", "", "  $credential  ")
+        val preset = requireNotNull(aws.profile)
+        assertEquals("$url/ai/v1", preset.baseUrl)
+        assertEquals("aws-codex", preset.id)
+        assertEquals("AWS 自建 AI（Codex）", preset.name)
+        assertEquals("gpt-6.3-astra", preset.model)
+        assertEquals(preset, AwsCodexConfig("", "$url/sync/backup", credential).profile)
+        assertNull(AwsCodexConfig("", "", credential).profile)
+        assertNull(AwsCodexConfig("$url/logs", "", " ").profile)
+        assertFalse(credential in aws.toString() || credential in preset.toString())
+        val providers = AiProviderStore(app, awsCodex = aws) { aes }
+        providers.load()
+        assertEquals(AiProviderType.FIREBASE_DEFAULT, providers.active.value.type)
+        assertEquals(preset, defaultInsightProfile(providers.profiles.value, providers.active.value))
+        assertThrows(IllegalArgumentException::class.java) {
+            runBlocking { providers.save(preset.copy(baseUrl = "https://elsewhere.invalid"), "test-key") }
+        }
+        assertThrows(IllegalArgumentException::class.java) { runBlocking { providers.delete(preset.id) } }
+        providers.activate(preset.id)
+        val ai = SocraticAiService(providers, client)
+        assertTrue(ai.testActiveProviderConnection().first)
+        val request = requests.single()
+        assertEquals("$url/ai/v1/chat/completions", request.url.toString())
+        assertTrue(request.withAiCredentials().header("Authorization") == "Bearer $credential")
+        assertFalse(credential in request.toString())
+        assertFalse(ai.testConnection(preset.copy(baseUrl = "https://elsewhere.invalid"), "").first)
+        assertEquals(1, requests.size)
+        providers.save(web)
+        providers.activate(web.id)
+        assertEquals(web.id, defaultInsightProfile(providers.profiles.value, providers.active.value).id)
+        providers.restoreDefault()
+        assertEquals(AiProviderType.FIREBASE_DEFAULT,
+            defaultInsightProfile(providers.profiles.value, providers.active.value).type)
+    }
+
+    @Test
+    fun insightUsesAwsByDefaultAndOverridesDoNotChangeTheActiveProviderOrLeakCredentials() = runBlocking {
+        val aws = AwsCodexConfig("", "https://example.invalid/qifei-logs/sync/backup", " $credential ")
+        val providers = AiProviderStore(app, awsCodex = aws) { aes }
+        val ai = SocraticAiService(providers, client)
+        reply = """```json
+            {"diagnosis":"按计划运动","suggestions":[{"title":"定下周计划","followUpPrompt":"安排三次运动"}]}
+            ```"""
+        val result = ai.runPersonalInsight("分析运动", AiTask.INSIGHT_ANALYSIS)
+        assertEquals("按计划运动", result.diagnosis)
+        assertEquals("安排三次运动", result.suggestions.first().followUpPrompt)
+        val request = requests.single()
+        assertEquals("https://example.invalid/qifei-logs/ai/v1/chat/completions", request.url.toString())
+        val buffer = Buffer()
+        requireNotNull(request.body).writeTo(buffer)
+        val body = JSONObject(buffer.readUtf8())
+        assertEquals("gpt-6.3-astra", body.getString("model"))
+        assertTrue("分析运动" in body.toString() && "actionPayload" in body.toString())
+        assertFalse(credential in body.toString() || credential in request.toString() || credential in result.toString())
+        assertTrue(request.withAiCredentials().header("Authorization") == "Bearer $credential")
+        providers.save(gemini, "demo-gemini-key")
+        providers.activate(gemini.id)
+        ai.runPersonalInsight("制定运动计划", AiTask.ACTION_PLAN, aws.profile)
+        assertEquals(request.url, requests.last().url)
+        assertEquals(gemini.id, providers.active.value.id)
+        ai.runPersonalInsight("制定运动计划", AiTask.ACTION_PLAN)
+        assertTrue(requests.last().withAiCredentials().header("x-goog-api-key") == "demo-gemini-key")
+        reply = """{"diagnosis":"答复","suggestions":[{"title":"清单",
+            "actionPayload":{"checklist":["\u0066ixture-credential-only"]}}]}"""
+        val failure = assertThrows(AiApiException::class.java) {
+            runBlocking { ai.runPersonalInsight("请给清单", AiTask.ACTION_PLAN, aws.profile) }
+        }
+        assertFalse(credential in failure.toString())
+        assertFalse(credential in AppDiagnosticLogger.get(app).exportText())
+    }
 
     @Test
     fun thinkingSwitchOpensSettingsForBuiltinAndRemembersMenuChoice() = runComposeUiTest {
@@ -364,7 +438,7 @@ class AiProvidersAndWebBridgeTest {
         val result = ai.testActiveProviderConnection()
         assertTrue(result.first && "毫秒" in result.second)
         val request = requests.single()
-        assertEquals("Bearer $credential", request.header("Authorization"))
+        assertEquals("Bearer $credential", request.withAiCredentials().header("Authorization"))
         val payload = JSONObject(Buffer().also { requireNotNull(request.body).writeTo(it) }.readUtf8())
         assertEquals("gpt-5.3-codex", payload.getString("model"))
         assertEquals("json_object", payload.getJSONObject("response_format").getString("type"))
@@ -378,7 +452,7 @@ class AiProvidersAndWebBridgeTest {
             MentorStyle.STRICT_MASTER, byteArrayOf(1, 2)).clearEnough)
         val direct = requests.last()
         assertNull(direct.url.query)
-        assertEquals("gemini-$credential", direct.header("x-goog-api-key"))
+        assertEquals("gemini-$credential", direct.withAiCredentials().header("x-goog-api-key"))
         assertTrue("audio" in Buffer().also { requireNotNull(direct.body).writeTo(it) }.readUtf8())
         reply = """{"title":"实验","questionPrompt":"哪一项改变了？","clueL1":"温度？","clueL2":"观察冰块","clueL3":"对照 ___"}"""
         val picture = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
@@ -455,7 +529,7 @@ class AiProvidersAndWebBridgeTest {
         waitUntil(timeoutMillis = 5000) { onAllNodesWithText("连接成功", substring = true).fetchSemanticsNodes().isNotEmpty() }
         assertEquals(AiProviderType.FIREBASE_DEFAULT, store.active.value.type)
         assertEquals(1, store.profiles.value.size)
-        assertEquals("Bearer $credential", requests.single().header("Authorization"))
+        assertEquals("Bearer $credential", requests.single().withAiCredentials().header("Authorization"))
         onNodeWithText("选择类型或套用预设").performScrollTo().performClick()
         onNodeWithText(web.name).performScrollTo().performClick()
         onNodeWithTag("ai_key").assertDoesNotExist()

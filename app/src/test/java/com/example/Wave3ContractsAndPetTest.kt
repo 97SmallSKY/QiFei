@@ -45,6 +45,7 @@ import com.example.domain.ScoreLedgerEntry
 import com.example.domain.ThemeState
 import com.example.domain.UserProfile
 import com.example.ui.screens.ContractsAndPetScreen
+import com.example.ui.screens.physicalDebtStatus
 import com.example.ui.theme.QiFeiTheme
 import com.example.viewmodel.DataState
 import com.example.viewmodel.QiFeiViewModel
@@ -382,6 +383,7 @@ class Wave3ContractsAndPetTest {
         reviews: List<DelayedReviewItem> = emptyList(),
         debts: List<PhysicalDebt> = emptyList(),
         sleepReport: EarlySleepAuditReport? = null,
+        onAiInsight: () -> Unit = {},
         onSubmit: (DelayedReviewItem, String, Boolean) -> Unit = { _, _, _ -> }
     ) {
         val vm = viewModel.value
@@ -389,6 +391,7 @@ class Wave3ContractsAndPetTest {
         QiFeiTheme(profile.resolvedThemeState()) {
             ContractsAndPetScreen(
                 profile = profile, habits = habits, ledger = ledger, reviews = reviews, debts = debts,
+                onAiInsight = onAiInsight,
                 lastSleepAudit = sleepReport, lastReceiptAudit = null,
                 goalClock = sleepReport?.windowEndMs ?: System.currentTimeMillis(),
                 calibrationDialog = feedback.calibrationDialog, aiBusy = false,
@@ -601,6 +604,31 @@ class Wave3ContractsAndPetTest {
     }
 
     @Test
+    fun exerciseToolsOfferAnInsightEntry() = runComposeUiTest {
+        var opened = false
+        setContent { Contracts(onAiInsight = { opened = true }) }
+        onNodeWithTag("contracts_list").performScrollToKey("tools")
+        onNodeWithText("AI 复盘").performScrollTo().performClick()
+        assertTrue(opened)
+    }
+
+    @Test
+    fun compactExerciseDeadlineUsesOriginDateAndOmitsYearForRecentRecords() {
+        fun at(year: Int, month: Int, day: Int, hour: Int = 0) =
+            Calendar.getInstance().apply { clear(); set(year, month - 1, day, hour, 0) }.timeInMillis
+        val now = at(2027, 1, 1, 6)
+        assertEquals("12/30 已逾期1天", physicalDebtStatus(PhysicalDebt(dueEpochMs = at(2027, 1, 1)), now))
+        val grace = PhysicalDebt(dueEpochMs = at(2027, 1, 2, 12))
+        assertEquals("12/31 30小时免息", physicalDebtStatus(grace, now))
+        val created = com.google.firebase.Timestamp(Date(at(2027, 1, 1)))
+        val short = grace.copy(createdAt = created, dueEpochMs = now + 44 * 60_000 + 1)
+        assertEquals("1/1 45分钟免息", physicalDebtStatus(short, now))
+        assertEquals("1/1 未设期限", physicalDebtStatus(short.copy(dueEpochMs = 0), at(2027, 12, 31)))
+        assertEquals("2027/1/1 未设期限", physicalDebtStatus(short.copy(dueEpochMs = 0), at(2028, 1, 2)))
+        assertEquals("未设期限", physicalDebtStatus(PhysicalDebt(), now))
+    }
+
+    @Test
     fun plankStopwatchExcludesPausedTimeAndSavesOnlyMeasuredSeconds() = runBlocking {
         val vm = readyViewModel()
         vm.createPhysicalDebt(ExerciseType.PLANK_SECONDS, 60)
@@ -611,7 +639,7 @@ class Wave3ContractsAndPetTest {
             onNodeWithTag("contracts_list").performScrollToKey("tools")
             onNodeWithTag("tool_EXERCISE").performClick()
             onNodeWithTag("tool_list").performScrollToKey("debt_${plank.id}")
-            onNodeWithText("48 小时免息 · 剩余", substring = true).assertExists()
+            onNodeWithText("48小时免息", substring = true).assertExists()
             onNodeWithText("开始计时").performClick()
             onNodeWithText("暂停计时").assertExists()
             ShadowSystemClock.advanceBy(Duration.ofSeconds(7))
@@ -644,7 +672,7 @@ class Wave3ContractsAndPetTest {
             list.performScrollToKey("tools")
             onNodeWithTag("tool_EXERCISE").performClick()
             onNodeWithTag("tool_list").performScrollToKey("debt_late")
-            onNodeWithText("已逾期 3 天").assertExists()
+            onNodeWithText("已逾期3天", substring = true).assertExists()
             onNodeWithText("原债 21 次 · 有效复利 +30% · 追加 7 次").assertExists()
             onNodeWithText("5 / 28 次").assertExists()
             onNodeWithTag("tool_list").performScrollToKey("debt_pool")

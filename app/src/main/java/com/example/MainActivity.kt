@@ -113,6 +113,7 @@ import com.example.ui.components.GoogleSignInPromptDialog
 import com.example.ui.components.MockeryDanmakuOverlay
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.ContractsAndPetScreen
+import com.example.ui.screens.AiInsightPlanDialog
 import com.example.ui.screens.CrystalArchiveScreen
 import com.example.ui.screens.HabitTool
 import com.example.ui.screens.MultimodalVaultScreen
@@ -411,6 +412,7 @@ private fun QiFeiAuthenticatedShell(
     val activeAi by vm.aiStore.active.collectAsStateWithLifecycle()
     val bridgeRequest by vm.aiService.webBridge.request.collectAsStateWithLifecycle()
     var showAiSettings by rememberSaveable { mutableStateOf(false) }
+    var showAiInsight by rememberSaveable { mutableStateOf(false) }
     val profileState by vm.profileState.collectAsStateWithLifecycle()
     val habitsState by vm.habitsState.collectAsStateWithLifecycle()
     val ledgerState by vm.ledgerState.collectAsStateWithLifecycle()
@@ -679,6 +681,7 @@ private fun QiFeiAuthenticatedShell(
                                     when (page) {
                                         0 -> TodayDashboardScreen(
                                             profile, sessions, habits, cards, reviews, debts, completed, now, isGuestMode,
+                                            onAiInsight = { showAiInsight = true },
                                             journal = vm.journal,
                                             habitHistory = times,
                                             ledger = (vm.fullLedger.collectAsStateWithLifecycle().value as? DataState.Success)?.data ?: ledger,
@@ -772,6 +775,7 @@ private fun QiFeiAuthenticatedShell(
                                         )
 
                                         2 -> ContractsAndPetScreen(
+                                            onAiInsight = { showAiInsight = true },
                                             onThink = { practice() },
                                             journal = vm.journal,
                                             goalClock = now, requestedGoals = openGoals, onGoalsOpened = { openGoals = false },
@@ -847,6 +851,7 @@ private fun QiFeiAuthenticatedShell(
             }
         }
         if (showAiSettings) AiSettingsPanel(vm.aiStore, vm.aiService) { showAiSettings = false }
+        if (showAiInsight) AiInsightPlanDialog(vm) { showAiInsight = false }
         bridgeRequest?.let { WebAiBridgeSheet(it) }
     }
 }

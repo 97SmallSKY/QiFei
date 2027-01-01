@@ -139,7 +139,8 @@ class AiProviderStoreTest {
     @Test
     fun editsSwitchesAndDeletionPersistWithoutOverwritingOtherAccounts() = runBlocking {
         store.load()
-        assertEquals(listOf(builtin), store.profiles.value)
+        val builtins = listOfNotNull(builtin, store.awsCodex.profile)
+        assertEquals(builtins, store.profiles.value)
         assertEquals(builtin, store.active.value)
         assertFalse(file.exists())
         assertEquals(9, AiProviderStore.templates.map { it.id }.distinct().size)
@@ -156,14 +157,14 @@ class AiProviderStoreTest {
 
         val account = AiProviderStore(app, "reader") { key }
         account.load()
-        assertEquals(listOf(builtin), account.profiles.value)
+        assertEquals(builtins, account.profiles.value)
         assertThrows(IllegalArgumentException::class.java) { runBlocking { account.resolveApiKey(api, "") } }
         account.save(api, "account-specific-token")
         account.activate(api.id)
 
         val reopened = AiProviderStore(app) { key }
         reopened.load()
-        assertEquals(listOf(builtin, edited, gemini), reopened.profiles.value)
+        assertEquals(builtins + listOf(edited, gemini), reopened.profiles.value)
         assertEquals(gemini, reopened.active.value)
         assertEquals(otherSecret, reopened.resolveApiKey(gemini, ""))
         reopened.delete(gemini.id)

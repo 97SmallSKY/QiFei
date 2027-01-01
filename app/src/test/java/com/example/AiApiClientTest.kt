@@ -7,6 +7,7 @@ import com.example.ai.AiApiClient
 import com.example.ai.AiApiException
 import com.example.ai.AiProfileConfig
 import com.example.ai.AiProviderType
+import com.example.ai.withAiCredentials
 import com.example.data.AppDiagnosticLogger
 import java.io.IOException
 import java.net.SocketTimeoutException
@@ -60,14 +61,15 @@ class AiApiClientTest {
     fun chatCompletionsUsesTheConfiguredPathModelAndJsonForTextAndVision() = runBlocking {
         var calls = 0
         val client = AiApiClient(OkHttpClient.Builder().addInterceptor { chain ->
-            assertEquals(TimeUnit.SECONDS.toNanos(90), chain.call().timeout().timeoutNanos())
+            assertEquals(TimeUnit.SECONDS.toNanos(120), chain.call().timeout().timeoutNanos())
             assertEquals(30_000, chain.connectTimeoutMillis())
             assertEquals(30_000, chain.writeTimeoutMillis())
-            assertEquals(90_000, chain.readTimeoutMillis())
+            assertEquals(120_000, chain.readTimeoutMillis())
             val request = chain.request()
             assertEquals("https://chat.example.invalid/v1/chat/completions", request.url.toString())
-            assertEquals("Bearer $credential", request.header("Authorization"))
-            assertNull(request.header("x-goog-api-key"))
+            assertFalse(credential in request.toString())
+            assertEquals("Bearer $credential", request.withAiCredentials().header("Authorization"))
+            assertNull(request.withAiCredentials().header("x-goog-api-key"))
             val payload = request.payload()
             assertEquals(openAi.model, payload.getString("model"))
             assertEquals("json_object", payload.getJSONObject("response_format").getString("type"))
@@ -106,8 +108,9 @@ class AiApiClientTest {
             val request = chain.request()
             assertEquals("https://proxy.example.invalid/google/v1beta/models/gemini-2.5-flash:generateContent",
                 request.url.toString())
-            assertEquals(credential, request.header("x-goog-api-key"))
-            assertNull(request.header("Authorization"))
+            assertFalse(credential in request.toString())
+            assertEquals(credential, request.withAiCredentials().header("x-goog-api-key"))
+            assertNull(request.withAiCredentials().header("Authorization"))
             val payload = request.payload()
             assertEquals("application/json", payload.getJSONObject("generationConfig").getString("responseMimeType"))
             assertEquals(instruction, payload.getJSONObject("systemInstruction").getJSONArray("parts")

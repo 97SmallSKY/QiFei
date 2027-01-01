@@ -6,10 +6,23 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.ai.AiApiException
+import com.example.ai.AiInsightHistoryEntry
+import com.example.ai.AiInsightTurn
+import com.example.ai.AiInsightUiState
 import com.example.ai.AiProfileConfig
 import com.example.ai.AiProviderStore
 import com.example.ai.AiProviderType
+import com.example.ai.AiSuggestionActionType
+import com.example.ai.AiSuggestionCard
 import com.example.ai.AiTask
+import com.example.ai.DEFAULT_INSIGHT_PROMPT
+import com.example.ai.InsightPlaceholder
+import com.example.ai.InsightSection
+import com.example.ai.InsightTimeRange
+import com.example.ai.buildInsightSections
+import com.example.ai.expandMessage
+import com.example.ai.proposedHabit
 import com.example.ai.PendingWebReply
 import com.example.ai.WebAiResponseParser
 import com.example.ai.WebReplyJournal
@@ -20,6 +33,7 @@ import com.example.data.DailySleepInsight
 import com.example.data.EarlySleepAuditReport
 import com.example.data.EarlySleepBacktrackVerifier
 import com.example.data.GradedReview
+import com.example.data.GuestDataSnapshot
 import com.example.data.HabitCheckIn
 import com.example.data.HabitWriteJournal
 import com.example.data.IngestedClueResult
@@ -28,6 +42,9 @@ import com.example.data.DataBackupSyncManager
 import com.example.data.JournalAndGoalStore
 import com.example.data.LocalGuestQiFeiRepository
 import com.example.data.LocalPrivacySandbox
+import com.example.data.LongTermGoal
+import com.example.data.MemoMood
+import com.example.data.QuickMemo
 import com.example.data.NewReview
 import com.example.data.OverdueDebtPenalty
 import com.example.data.QiFeiDataSource
@@ -86,8 +103,10 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -99,6 +118,9 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
@@ -173,6 +195,12 @@ class QiFeiViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyMap())
     val sleepNotes: StateFlow<Map<String, String>> = privacySandbox.observeSleepNotes()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyMap())
+    val aiInsightPrompt: StateFlow<String?> = privacySandbox.aiInsightPrompt.map { it ?: DEFAULT_INSIGHT_PROMPT }
+        .stateIn(viewModelScope, SharingStarted.Lazily, null)
+    val aiInsightHistory = privacySandbox.aiInsightHistory.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+    private val _aiInsightState = MutableStateFlow(AiInsightUiState())
+    val aiInsightState = _aiInsightState.asStateFlow()
+    private var promptSave: Job? = null
     val habitActions = privacySandbox.habitActions.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     private val pendingHistory = MutableStateFlow<Map<String, List<Long>>>(emptyMap())
     val pendingHabitOps = pendingHistory.asStateFlow()
@@ -318,6 +346,162 @@ class QiFeiViewModel(
                 pendingWrites.remove(key)
             }
         }
+    }
+
+    // 只在打开复盘页时订阅全部记录。预览和发送使用同一份展开数据。
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    internal fun insightSections(range: InsightTimeRange): Flow<Map<InsightPlaceholder, InsightSection>> {
+        val records = combine(repository.observeProfile(), repository.observeHabits(), repository.observeLedger(null),
+            repository.observeSessions(), repository.observeCards()) { profile, habits, ledger, sessions, cards ->
+            GuestDataSnapshot(profile, habits, ledger, sessions, cards)
+        }.combine(repository.observeDebts()) { data, debts -> data.copy(debts = debts) }
+            .combine(repository.observeReviews()) { data, reviews -> data.copy(reviews = reviews) }
+        return records.flatMapLatest { data ->
+            val focus = privacySandbox.sessionFocusSeconds(data.sessions.map { it.id })
+            combine(privacySandbox.observeHabitCheckInHistory(data.habits.map { it.id }),
+                privacySandbox.observeSleepInsights(), privacySandbox.observeSleepNotes(), journal.records
+            ) { checkIns, reports, notes, entries ->
+                buildInsightSections(range, data, checkIns, reports, notes, entries, focus)
+            }
+        }.onStart { journal.load() }.flowOn(Dispatchers.IO)
+    }
+
+    fun saveAiInsightPrompt(text: String): Job {
+        // 读取加密配置需要切换线程，快速输入时只让最新一次编辑继续保存。
+        promptSave?.cancel()
+        return viewModelScope.launch {
+            try {
+                aiStore.checkWebReply(JSONObject().put("prompt", text))
+                privacySandbox.saveAiInsightPrompt(text.takeUnless { it == DEFAULT_INSIGHT_PROMPT })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: IllegalArgumentException) {
+                _aiInsightState.update { it.copy(error = "提示词中含有已保存的密钥，请移除后再试。") }
+            } catch (_: IllegalStateException) {
+                _aiInsightState.update { it.copy(error = "无法读取 AI 配置，提示词未保存。") }
+            } catch (_: IOException) {
+                _aiInsightState.update { it.copy(error = "提示词未能保存，请检查本机存储。") }
+            }
+        }.also { promptSave = it }
+    }
+
+    fun resetAiInsightPrompt() = saveAiInsightPrompt(DEFAULT_INSIGHT_PROMPT)
+
+    private fun runInsightOperation(label: String? = null, action: suspend () -> Unit) = viewModelScope.launch {
+        if (aiInsightState.value.loading) return@launch
+        _aiInsightState.update { it.copy(loading = true, pendingLabel = label, error = null, notice = null) }
+        val error = try {
+            action()
+            null
+        } catch (_: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            "请求超时，请稍后重试。"
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: FirebaseAIException) {
+            "内置引擎暂时不可用，请切换引擎或稍后重试。"
+        } catch (_: FirebaseFirestoreException) {
+            "云端数据读写失败，请检查网络和账号。"
+        } catch (failure: AiApiException) {
+            failure.message
+        } catch (_: IOException) {
+            "记录读写失败，请检查网络和本机存储。"
+        } catch (failure: IllegalArgumentException) {
+            failure.message
+        } catch (_: IllegalStateException) {
+            "操作未完成，请核对引擎设置和记录。"
+        } finally {
+            _aiInsightState.update { it.copy(loading = false, pendingLabel = null) }
+        }
+        if (error != null) _aiInsightState.update { it.copy(error = error) }
+    }
+
+    internal fun sendAiInsightMessage(
+        displayLabel: String, rawPromptTemplate: String, range: InsightTimeRange = InsightTimeRange.LAST_30_DAYS,
+        task: AiTask = AiTask.INSIGHT_ANALYSIS, profileIdOverride: String? = null,
+        sections: Map<InsightPlaceholder, InsightSection>? = null
+    ) = runInsightOperation(task.title) {
+        require(rawPromptTemplate.isNotBlank()) { "请输入复盘问题或点击建议。" }
+        aiStore.load()
+        val profile = profileIdOverride?.let { id ->
+            requireNotNull(aiStore.profiles.value.find { it.id == id }) { "请选择可用的 AI 引擎。" }
+        }
+        val state = aiInsightState.value
+        val prompt = state.expandMessage(rawPromptTemplate, range, sections ?: insightSections(range).first())
+        aiStore.checkWebReply(JSONObject().put("prompt", prompt.text).put("label", displayLabel))
+        val result = aiService.runPersonalInsight(prompt.text, task, profile)
+        aiStore.checkWebReply(result.json())
+        val previous = state.entry ?: AiInsightHistoryEntry(UUID.randomUUID().toString(),
+            System.currentTimeMillis(), range, emptyList())
+        // 模型经常每轮从 1 开始编号，避免下一轮的不同建议被错误标上“已应用”。
+        val usedIds = previous.turns.flatMap { it.reply.suggestions }.mapTo(mutableSetOf()) { it.id }
+        val reply = result.copy(suggestions = result.suggestions.map { card ->
+            if (card.id in usedIds) card.copy(id = UUID.randomUUID().toString()) else card
+        })
+        val turn = AiInsightTurn(displayLabel.take(80), reply, range)
+        val entry = previous.copy(range = range, turns = previous.turns + turn)
+        privacySandbox.saveAiInsightEntry(entry)
+        _aiInsightState.update { it.copy(entry = entry, notice = prompt.compressionNote.ifEmpty { null }) }
+    }
+
+    fun loadAiInsightHistory(entry: AiInsightHistoryEntry?) {
+        if (!aiInsightState.value.loading) _aiInsightState.value = AiInsightUiState(entry)
+    }
+
+    fun deleteAiInsightHistory(id: String) = runInsightOperation {
+        privacySandbox.deleteAiInsightHistory(id)
+        _aiInsightState.update { it.copy(entry = it.entry?.takeUnless { entry -> entry.id == id }) }
+    }
+
+    fun saveAiInsightReport(turn: AiInsightTurn) = runInsightOperation {
+        val now = System.currentTimeMillis()
+        journal.saveMemo(QuickMemo(UUID.randomUUID().toString(), turn.reply.report(), MemoMood.INSIGHT,
+            createdAtMs = now, updatedAtMs = now, title = turn.displayLabel))
+        _aiInsightState.update { it.copy(notice = "报告已存为便签") }
+    }
+
+    fun applyAiSuggestion(card: AiSuggestionCard) = runInsightOperation {
+        val state = aiInsightState.value
+        val entry = state.entry ?: return@runInsightOperation
+        if (card !in state.suggestions || card.id in entry.appliedSuggestionIds) return@runInsightOperation
+        val payload = card.actionPayload ?: return@runInsightOperation
+        val now = System.currentTimeMillis()
+        var message = "已应用「${card.title}」"
+        when (card.actionType) {
+            AiSuggestionActionType.ADD_GOAL -> journal.saveGoal(LongTermGoal(UUID.randomUUID().toString(),
+                payload.goalTitle, payload.goalDescription, createdAtMs = now, updatedAtMs = now))
+            AiSuggestionActionType.ADD_MEMO -> journal.saveMemo(QuickMemo(UUID.randomUUID().toString(),
+                payload.checklist.joinToString("\n") { "- [ ] $it" }, MemoMood.IMPORTANT,
+                createdAtMs = now, updatedAtMs = now, title = payload.memoTitle))
+            AiSuggestionActionType.ADD_HABIT, AiSuggestionActionType.ADJUST_HABIT -> habitStatusMutex.withLock {
+                val habits = repository.observeHabits().first()
+                val rule = card.proposedHabit(habits)
+                if (card.actionType == AiSuggestionActionType.ADD_HABIT) {
+                    val id = repository.createHabit(rule).getOrThrow()
+                    if (rule.resolvedStatus() == HabitStatus.ACTIVE) {
+                        startHabitPeriod(rule.copy(id = id, createdAt = Timestamp.now()))
+                    } else message = "活跃习惯已满，「${rule.title}」已加入备选列表"
+                } else {
+                    val original = habits.single { it.id == rule.id }
+                    val fields = buildMap<String, Any> {
+                        if (rule.rewardPoints != original.rewardPoints) put("rewardPoints", rule.rewardPoints)
+                        if (rule.penaltyPoints != original.penaltyPoints) put("penaltyPoints", rule.penaltyPoints)
+                        if (rule.sleepCutoffHour != original.sleepCutoffHour) put("sleepCutoffHour", rule.sleepCutoffHour)
+                        if (rule.sleepCutoffMinute != original.sleepCutoffMinute) put("sleepCutoffMinute", rule.sleepCutoffMinute)
+                        if (rule.targetValue != original.targetValue) put("targetValue", rule.targetValue)
+                        if (rule.unit != original.unit) put("unit", rule.unit)
+                    }
+                    require(fields.isNotEmpty()) { "原习惯已经符合建议，无需调整。" }
+                    repository.updateHabit(rule.id, fields).getOrThrow()
+                    if (rule.resolvedStatus() == HabitStatus.ACTIVE &&
+                        HabitCadence.fromHabit(rule) != HabitCadence.fromHabit(original)) startHabitPeriod(rule)
+                }
+            }
+            AiSuggestionActionType.ADVICE_ONLY -> return@runInsightOperation
+        }
+        val saved = entry.copy(appliedSuggestionIds = entry.appliedSuggestionIds + card.id)
+        _aiInsightState.update { it.copy(entry = saved, notice = message) }
+        privacySandbox.saveAiInsightEntry(saved)
     }
 
     private fun launchAi(
@@ -1293,12 +1477,15 @@ class QiFeiViewModel(
             try {
                 val report = sleepReportMutex.withLock {
                     val date = habitDateKey(Date(nowMs))
-                    if (privacySandbox.lastSleepAuditDate.first() == date &&
-                        privacySandbox.sleepInsight(date).first() != null) return@launch
+                    val existing = if (privacySandbox.lastSleepAuditDate.first() == date)
+                        privacySandbox.sleepInsight(date).first() else null
+                    if (existing?.lastActiveTimeLabel != null && !existing.briefSummary.startsWith("昨晚 ")) return@launch
                     val audit = EarlySleepBacktrackVerifier.auditLastNightSleep(appContext,
                         habit.sleepCutoffHour, habit.sleepCutoffMinute, maxAllowedMinutes = habit.sleepLimitMinutes,
                         nowMs = nowMs)
                     privacySandbox.saveSleepInsight(audit.insight ?: return@launch)
+                    // 当天已结算，只补展示报告，不再进入打卡、记分或建债流程。
+                    if (existing != null) return@launch
                     audit
                 }
                 settleHabit(habit, !report.violated, report, nowMs, automatic = true)

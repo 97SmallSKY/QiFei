@@ -138,6 +138,77 @@ class Wave1SecurityAndLogicTest {
     )
 
     @Test
+    fun longestOvernightLockSurvivesClockGlanceThreeMinuteUnlockAndEarlyMorningUse() {
+        val cutoff = Calendar.getInstance().apply { clear(); set(2026, 11, 31, 23, 30) }.timeInMillis
+        val lock = cutoff + 25 * 60_000L
+        val wake = cutoff + 90 * 60_000L
+        val end = cutoff + 7 * 3_600_000L
+        fun night(unlockedMs: Long) = EarlySleepBacktrackVerifier.computeSleepAuditFromSamples(
+            listOf(
+                UsageEventSample("", Event.SCREEN_NON_INTERACTIVE, cutoff - 6 * 3_600_000L),
+                UsageEventSample("", Event.KEYGUARD_HIDDEN, cutoff - 60_000L),
+                UsageEventSample("app.chat", Event.ACTIVITY_RESUMED, cutoff),
+                UsageEventSample("", Event.SCREEN_NON_INTERACTIVE, lock),
+                UsageEventSample("", Event.KEYGUARD_SHOWN, lock + 2_000),
+                UsageEventSample("", Event.SCREEN_INTERACTIVE, lock + 300_000),
+                UsageEventSample("com.android.systemui", Event.ACTIVITY_RESUMED, lock + 301_000),
+                UsageEventSample("", Event.SCREEN_NON_INTERACTIVE, lock + 302_000),
+                UsageEventSample("", Event.KEYGUARD_HIDDEN, wake),
+                UsageEventSample("app.chat", Event.ACTIVITY_RESUMED, wake + 1_000),
+                UsageEventSample("", Event.KEYGUARD_SHOWN, wake + unlockedMs),
+                UsageEventSample("app.news", Event.ACTIVITY_RESUMED, end - 20 * 60_000L)
+            ), cutoff, end, context.packageName, 3, "23:30 – 06:30"
+        )
+        val report = night(180_000L)
+        assertEquals(lock, report.lastActiveEpochMs)
+        assertEquals("23:55", report.lastActiveTimeLabel)
+        assertTrue(report.violated)
+        assertEquals(25, report.delayMinutes)
+        assertEquals(wake + 180_001, night(180_001L).lastActiveEpochMs)
+    }
+
+    @Test
+    fun shortLockBeforeSleepDoesNotAbsorbActualBedtimeAndAppsAloneStillUseLastExit() {
+        val initial = bedtime - 30 * 60_000L
+        val report = audit(
+            UsageEventSample("", Event.KEYGUARD_SHOWN, initial),
+            UsageEventSample("app.chat", Event.ACTIVITY_RESUMED, initial + 14 * 60_000L),
+            UsageEventSample("", Event.DEVICE_SHUTDOWN, initial + 15 * 60_000L)
+        )
+        assertEquals(initial + 15 * 60_000L, report.lastActiveEpochMs)
+        val fallback = audit(
+            UsageEventSample("app.chat", Event.ACTIVITY_RESUMED, bedtime),
+            UsageEventSample("app.chat", Event.ACTIVITY_PAUSED, bedtime + 600_000L),
+            UsageEventSample("", Event.DEVICE_SHUTDOWN, bedtime + 1_200_000L)
+        )
+        assertEquals(bedtime + 600_000L, fallback.lastActiveEpochMs)
+        assertEquals(10, fallback.delayMinutes)
+    }
+
+    @Test
+    fun shortNightVisitDoesNotUseTheDailyAllowanceAndEarlyWakeCannotMakeDelayNegative() {
+        val lock = bedtime - 5 * 60_000L
+        val wake = lock + 15 * 60_000L
+        val events = listOf(
+            UsageEventSample("", Event.KEYGUARD_SHOWN, lock),
+            UsageEventSample("app.chat", Event.ACTIVITY_RESUMED, wake),
+            UsageEventSample("", Event.SCREEN_NON_INTERACTIVE, wake + 180_000L)
+        )
+        val short = EarlySleepBacktrackVerifier.computeSleepAuditFromSamples(
+            events, bedtime, morning, context.packageName, 1, "23:30 – 06:30"
+        )
+        assertEquals(lock, short.lastActiveEpochMs)
+        assertEquals(0L, short.totalActiveSeconds)
+        assertFalse(short.violated)
+        val early = audit(*events.toTypedArray(),
+            UsageEventSample("app.chat", Event.ACTIVITY_RESUMED, morning - 20 * 60_000L))
+        assertEquals(lock, early.lastActiveEpochMs)
+        assertEquals(1200L, early.totalActiveSeconds)
+        assertTrue(early.violated)
+        assertEquals(0, early.delayMinutes)
+    }
+
+    @Test
     fun repeatedShortWeChatPagesCountAsOneSessionOnBothSidesOfCutoff() {
         val events = buildList {
             for (index in -2 until 10) {
@@ -219,7 +290,7 @@ class Wave1SecurityAndLogicTest {
             UsageEventSample("com.tencent.mm", Event.ACTIVITY_RESUMED, last - 30_000),
             UsageEventSample("com.tencent.mm", Event.ACTIVITY_PAUSED, last),
             UsageEventSample("com.tencent.mm", Event.ACTIVITY_RESUMED, cutoff + 300_000),
-            UsageEventSample("", Event.SCREEN_NON_INTERACTIVE, cutoff + 310_000)
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_PAUSED, cutoff + 310_000)
         )
         assertFalse(onTime.violated)
         assertEquals(last, onTime.lastActiveEpochMs)
@@ -265,6 +336,41 @@ class Wave1SecurityAndLogicTest {
         assertEquals("预计入睡 00:42 · 晚睡 1 小时 12 分钟。熄灯后使用了抖音（28分钟）；" +
             "睡前 22:00–23:30 主要使用了哔哩哔哩（38分钟）、微信（19分钟）", report.insightSummary)
         assertEquals(report.insightSummary, report.summary)
+    }
+
+    @Test
+    fun settledLegacySleepCacheRefreshesOnlyTheReportAndLeavesNewFormatAlone() = runBlocking {
+        shadowOf(context.getSystemService(AppOpsManager::class.java)).setMode(
+            AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName, AppOpsManager.MODE_ALLOWED)
+        repository.ensureUserProfileInitialized("游客").getOrThrow()
+        val vm = viewModel.value
+        val local = vm.privacySandbox
+        val morning = Calendar.getInstance().apply { clear(); set(2027, 0, 1, 7, 0) }.timeInMillis
+        val lock = morning - 425 * 60_000L
+        val date = "2027-01-01"
+        val legacy = requireNotNull(EarlySleepBacktrackVerifier.auditLastNightSleep(context, nowMs = morning).insight)
+        local.setLastSleepAuditDate(date)
+        local.saveSleepNote(date, "跨年")
+        recordUsage(lock - 15 * 60_000L, lock - 60_000L)
+        shadowOf(context.getSystemService(UsageStatsManager::class.java)).addEvent(EventBuilder.buildEvent()
+            .setPackage("android").setTimeStamp(lock).setEventType(Event.SCREEN_NON_INTERACTIVE).build())
+        vm.profileState.first { it is DataState.Success && it.data != null }
+        val before = repository.loadSnapshotForMigration()
+        for (old in listOf(legacy, legacy.copy(lastActiveTimeLabel = "23:54", briefSummary = "昨晚 23:54"))) {
+            local.saveSleepInsight(old)
+            vm.refreshSleepInsight(morning).join()
+            val fresh = requireNotNull(local.sleepInsight(date).first())
+            assertEquals("23:55", fresh.lastActiveTimeLabel)
+            assertTrue(fresh.briefSummary.startsWith("预计入睡"))
+            assertEquals(before, repository.loadSnapshotForMigration())
+            assertEquals("跨年", local.observeSleepNotes().first()[date])
+            assertNull(vm.feedback.value.bannerMessage)
+            assertNull(vm.feedback.value.errorMessage)
+        }
+        val cached = requireNotNull(local.sleepInsight(date).first()).copy(capturedAtMs = 42)
+        local.saveSleepInsight(cached)
+        vm.refreshSleepInsight(morning).join()
+        assertEquals(cached, local.sleepInsight(date).first())
     }
 
     @Test
@@ -603,9 +709,12 @@ class Wave1SecurityAndLogicTest {
         val session = repository.observeSessions().first().single()
         val vm = viewModel.value
         vm.saveSessionDraft(session, "先验证最小的两个例子", "递推的起点")
+        // 保存方法异步返回。游客仓库写完文件才发布新会话，等到通知再切换阶段和重开仓库。
+        withTimeout(5000) { repository.observeSessions().first { it.single().draftText.isNotEmpty() } }
         repository.updateSession(session.id, mapOf("state" to SocraticState.FEYNMAN_POLISH.name)).getOrThrow()
         val polishing = repository.observeSessions().first().single()
         vm.saveFeynmanDraft(polishing, "每次多出一层，所以用上一层的结果推算")
+        withTimeout(5000) { repository.observeSessions().first { it.single().feynmanDraft.isNotEmpty() } }
         val saved = repository.loadSnapshotForMigration().sessions.single()
         assertEquals("先验证最小的两个例子", saved.draftText)
         assertEquals("递推的起点", saved.stuckPoint)

@@ -68,7 +68,8 @@ internal fun TodayDashboardScreen(
     sleepInsights: Map<String, DailySleepInsight> = emptyMap(),
     sleepNotes: Map<String, String> = emptyMap(),
     onSaveSleepNote: (String, String) -> Unit = { _, _ -> },
-    onStartFromTeaser: (String, String) -> Unit = { _, _ -> }
+    onStartFromTeaser: (String, String) -> Unit = { _, _ -> },
+    onAiInsight: () -> Unit = {}
 ) {
     var writing by rememberSaveable { mutableStateOf(false) }
     if (writing && journal != null) MemoSheet(journal) { writing = false }
@@ -123,12 +124,7 @@ internal fun TodayDashboardScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("今日", style = type.headlineLarge)
-                    Text(SimpleDateFormat("M月d日 · E", Locale.CHINA).format(Date(now)),
-                        style = type.bodyMedium, color = colors.onSurfaceVariant)
-                }
-                if (journal != null) TextButton({ writing = true }) { Text("记一笔") }
+                Text("今日", Modifier.weight(1f), style = type.headlineLarge)
                 Box {
                     Image(painterResource(if (low) R.drawable.img_pet_moling_moldy_1797652144536
                         else R.drawable.img_pet_moling_happy_1797652145493),
@@ -143,6 +139,16 @@ internal fun TodayDashboardScreen(
                     Spacer(Modifier.width(6.dp))
                     Text(if (isGuest) "云同步" else "已登录")
                 }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(SimpleDateFormat("M月d日 · E", Locale.CHINA).format(Date(now)),
+                    Modifier.weight(1f), style = type.bodyMedium, color = colors.onSurfaceVariant)
+                TextButton(onAiInsight) {
+                    Icon(Icons.Filled.AutoAwesome, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("AI 复盘")
+                }
+                if (journal != null) TextButton({ writing = true }) { Text("记一笔") }
             }
         }
         item { WeekFootprintStrip(today, days) { selectedDate = it } }

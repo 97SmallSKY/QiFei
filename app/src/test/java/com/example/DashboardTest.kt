@@ -76,11 +76,14 @@ class DashboardTest {
                     UserProfile(), listOf(SocraticSession(id = "quit", state = "COMPLETED", unripeFruit = true)),
                     habits, cards, emptyList(), emptyList(), completed, now, true,
                     onSync = { action = "sync" }, onThink = { action = "start" },
+                    onAiInsight = { action = "insight" },
                     onSuccess = { completed += it.id }, onSleep = { action = it.id },
                     onSlip = {}, onCalibrate = {}, onLaunchReforge = {}, onOpenReview = {}, onExercise = {}
                 )
             }
         }
+        onNodeWithText("AI 复盘").performClick()
+        assertEquals("insight", action)
         onNodeWithTag("today_sync").performClick()
         assertEquals("sync", action)
         onNodeWithText("今日待办已完成 0/3").assertExists()
