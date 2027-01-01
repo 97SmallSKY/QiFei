@@ -188,12 +188,13 @@ fun ContractsAndPetScreen(
         }
         java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(end.time)
     }
-    val insight = remember(sleepSandbox, insightDate) { sleepSandbox?.sleepInsight(insightDate) }
-        ?.collectAsStateWithLifecycle(initialValue = null)?.value
-    val summary = insight?.briefSummary ?: lastSleepAudit?.takeIf {
+    val audit = lastSleepAudit?.takeIf {
         it.insight == null || it.insight.dateKey == insightDate
-    }?.summary
-    val missed = insight?.violated ?: (lastSleepAudit?.violated == true)
+    }
+    val insight = remember(sleepSandbox, insightDate) { sleepSandbox?.sleepInsight(insightDate) }
+        ?.collectAsStateWithLifecycle(initialValue = null)?.value ?: audit?.insight
+    val summary = insight?.briefSummary ?: audit?.summary
+    val missed = insight?.violated ?: (audit?.violated == true)
 
     var goals by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(requestedGoals, requestedTool, requestedReviewId, calibrationDialog) {
@@ -545,6 +546,27 @@ fun ContractsAndPetScreen(
                                         )
                                     }
                                 }
+                                if (summary != null) {
+                                    Surface(
+                                        color = if (missed) qiFeiColors.sealContainer else qiFeiColors.jadeContainer,
+                                        shape = MaterialTheme.shapes.small,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Text(
+                                                text = insight?.sleepTimeTitle(inCalendar = false) ?: summary.displayText(),
+                                                style = MaterialTheme.typography.titleMedium,
+                                                color = if (missed) qiFeiColors.sealAccent else qiFeiColors.jadePositive
+                                            )
+                                            if (insight != null) SleepAppUsage(insight)
+                                        }
+                                    }
+                                }
+                                insight?.let {
+                                    Text("${it.dateKey} · 熄灯后有效使用 ${it.lateActiveSeconds / 60} 分 ${it.lateActiveSeconds % 60} 秒",
+                                        style = MaterialTheme.typography.labelMedium)
+                                    Text("按手机使用记录估算放下手机的时间，无法判断实际入睡时间。", style = MaterialTheme.typography.bodySmall)
+                                }
                                 Text(
                                     text = if (sleepHabit != null) {
                                         val cutoff = "%02d:%02d".format(sleepHabit.sleepCutoffHour, sleepHabit.sleepCutoffMinute)
@@ -553,25 +575,6 @@ fun ContractsAndPetScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                if (summary != null) {
-                                    Surface(
-                                        color = if (missed) qiFeiColors.sealContainer else qiFeiColors.jadeContainer,
-                                        shape = MaterialTheme.shapes.small,
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Text(
-                                            text = summary.displayText(),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = if (missed) qiFeiColors.sealAccent else qiFeiColors.jadePositive,
-                                            modifier = Modifier.padding(10.dp)
-                                        )
-                                    }
-                                }
-                                insight?.let {
-                                    Text("${it.dateKey} · 熄灯后有效使用 ${it.lateActiveSeconds / 60} 分 ${it.lateActiveSeconds % 60} 秒",
-                                        style = MaterialTheme.typography.labelMedium)
-                                    Text("按手机使用记录估算放下手机的时间，无法判断实际入睡时间。", style = MaterialTheme.typography.bodySmall)
-                                }
                                 if (!hasUsagePerm) {
                                     OutlinedButton(
                                         onClick = { showUsageGuideDialog = true },

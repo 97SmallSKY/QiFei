@@ -99,7 +99,8 @@ internal class DataBackupSyncManager(
         }
         val history = sandbox.observeHabitCheckInHistory(data.habits.map { it.id }).first()
         return QiFeiFullBackup(data, history, journal.load(), reminders.settings.first(),
-            habitReminders = reminders.configs(owner).first().filterKeys { it in history })
+            habitReminders = reminders.configs(owner).first().filterKeys { it in history },
+            sleepNotes = sandbox.observeSleepNotes().first())
     }
 
     fun exportBackupJson(snapshot: QiFeiFullBackup): String = snapshot.json().toString(2)
@@ -117,7 +118,7 @@ internal class DataBackupSyncManager(
             is QiFeiRepository -> repository.restoreSnapshot(before.data, target.data, target.profile)
         }
         journal.update { target.journal }
-        sandbox.restoreCheckIns(target.habitCheckIns, mode)
+        sandbox.restoreCheckIns(target.habitCheckIns, mode, target.sleepNotes)
         reminders.save(target.reminders)
         reminders.replaceConfigs(owner, target.habitReminders)
         ReminderScheduler(app).updateReminders(owner, target.data.habits, emptySet(), target.data.reviews,
@@ -193,7 +194,8 @@ internal class DataBackupSyncManager(
                 if (!config.autoSyncEnabled || config.endpoint.isBlank()) return@collectLatest
                 coroutineScope {
                     launch {
-                        merge(changes.drop(1), journal.records.drop(1), reminders.settings.drop(1), reminders.configs(owner).drop(1))
+                        merge(changes.drop(1), journal.records.drop(1), sandbox.observeSleepNotes().drop(1),
+                            reminders.settings.drop(1), reminders.configs(owner).drop(1))
                             .debounce(15_000L).collect { syncNowToServer() }
                     }
                     while (true) {

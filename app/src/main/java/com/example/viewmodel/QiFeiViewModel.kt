@@ -171,6 +171,8 @@ class QiFeiViewModel(
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
     val sleepInsights: StateFlow<Map<String, DailySleepInsight>> = privacySandbox.observeSleepInsights()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyMap())
+    val sleepNotes: StateFlow<Map<String, String>> = privacySandbox.observeSleepNotes()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyMap())
     val habitActions = privacySandbox.habitActions.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     private val pendingHistory = MutableStateFlow<Map<String, List<Long>>>(emptyMap())
     val pendingHabitOps = pendingHistory.asStateFlow()
@@ -1267,6 +1269,16 @@ class QiFeiViewModel(
             remaining -= points
         }
         if (next.isNotEmpty()) privacySandbox.saveHabitSettledPeriods(next)
+    }
+
+    fun saveSleepNote(dateKey: String, note: String) {
+        viewModelScope.launch {
+            try {
+                privacySandbox.saveSleepNote(dateKey, note)
+            } catch (_: IOException) {
+                postError("入睡备注未能保存，请检查设备存储。")
+            }
+        }
     }
 
     fun refreshSleepInsight(nowMs: Long = System.currentTimeMillis()) =

@@ -66,6 +66,8 @@ internal fun TodayDashboardScreen(
     habitHistory: Map<String, List<Long>> = emptyMap(),
     ledger: List<ScoreLedgerEntry> = emptyList(),
     sleepInsights: Map<String, DailySleepInsight> = emptyMap(),
+    sleepNotes: Map<String, String> = emptyMap(),
+    onSaveSleepNote: (String, String) -> Unit = { _, _ -> },
     onStartFromTeaser: (String, String) -> Unit = { _, _ -> }
 ) {
     var writing by rememberSaveable { mutableStateOf(false) }
@@ -80,7 +82,7 @@ internal fun TodayDashboardScreen(
     var selectedDate by rememberSaveable { mutableStateOf<String?>(null) }
     selectedDate?.let { selected ->
         FootprintCalendarDialog(today, selected, days, journal, { selectedDate = it },
-            onStartFromTeaser, onLaunchReforge) { selectedDate = null }
+            onStartFromTeaser, onLaunchReforge, sleepNotes, onSaveSleepNote) { selectedDate = null }
     }
     val overdue = goals.count { it.needsReflection(now) }
     val midnight = Calendar.getInstance().apply {

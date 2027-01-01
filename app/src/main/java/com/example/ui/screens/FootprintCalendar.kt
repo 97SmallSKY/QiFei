@@ -23,6 +23,7 @@ import com.example.data.DailySleepInsight
 import com.example.data.JournalAndGoalStore
 import com.example.data.MemoChecklist
 import com.example.data.QuickMemo
+import com.example.data.SLEEP_NOTE_LIMIT
 import com.example.domain.CrystallizationCard
 import com.example.domain.HabitRule
 import com.example.domain.ScoreLedgerEntry
@@ -142,11 +143,32 @@ internal fun WeekFootprintStrip(today: String, days: Map<String, CalendarDaySumm
     }
 }
 
+internal fun DailySleepInsight.sleepTimeTitle(inCalendar: Boolean): String {
+    val estimate = lastActiveTimeLabel?.let { "预计入睡 $it" } ?: "目标前已放下手机"
+    val status = when {
+        violated -> "晚睡 ${delayMinutes / 60} 小时 ${delayMinutes % 60} 分钟"
+        inCalendar -> "按时入睡"
+        else -> "按时达标"
+    }
+    return if (inCalendar) "$estimate · $status" else "$estimate（$status）"
+}
+
+@Composable
+internal fun SleepAppUsage(sleep: DailySleepInsight) {
+    val color = MaterialTheme.colorScheme.onSurfaceVariant
+    val style = MaterialTheme.typography.bodySmall
+    if (sleep.lateApps.isNotEmpty()) Text("熄灯后 · " + sleep.lateApps.take(3).joinToString(" · ") { it.description },
+        style = style, color = color)
+    if (sleep.preSleepApps.isNotEmpty()) Text("睡前 1.5 小时 · ${sleep.preSleepWindowLabel}\n" +
+        sleep.preSleepApps.take(3).joinToString(" · ") { it.description }, style = style, color = color)
+}
+
 @Composable
 internal fun FootprintCalendarDialog(
     today: String, selected: String, days: Map<String, CalendarDaySummary>, journal: JournalAndGoalStore?,
     select: (String) -> Unit, onStartFromTeaser: (String, String) -> Unit,
-    onLaunchReforge: (CrystallizationCard) -> Unit, dismiss: () -> Unit
+    onLaunchReforge: (CrystallizationCard) -> Unit, sleepNotes: Map<String, String>,
+    onSaveSleepNote: (String, String) -> Unit, dismiss: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
     val ink = LocalQiFeiColors.current
@@ -158,6 +180,9 @@ internal fun FootprintCalendarDialog(
     val count = first.getActualMaximum(Calendar.DAY_OF_MONTH)
     val stats = remember(days, month) { CalendarFootprintEngine.monthStats(days, month) }
     val day = days[selected]
+    val sleep = day?.sleepInsight
+    val note = sleepNotes[selected].orEmpty()
+    var noteDraft by rememberSaveable(selected) { mutableStateOf<String?>(null) }
     var reading by rememberSaveable { mutableStateOf<String?>(null) }
     var editing by rememberSaveable { mutableStateOf<String?>(null) }
     fun moveMonth(amount: Int) {
@@ -220,30 +245,39 @@ internal fun FootprintCalendarDialog(
                         color = if (delta < 0) colors.error else colors.primary, style = type.labelLarge)
                 }
             }
-            if (day == null) {
-                Text("这一天没有留下记录", Modifier.align(Alignment.CenterHorizontally).padding(vertical = 36.dp),
-                    color = colors.onSurfaceVariant)
-            } else {
-                day.sleepInsight?.let { sleep ->
-                    Surface(shape = RoundedCornerShape(16.dp), color = colors.surfaceContainerLow) {
-                        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (sleep != null || selected <= today) {
+                Surface(
+                    onClick = { noteDraft = note },
+                    modifier = Modifier.fillMaxWidth().testTag(if (sleep != null) "sleep_insight_card" else "sleep_note_entry"),
+                    shape = RoundedCornerShape(16.dp), color = colors.surfaceContainerLow
+                ) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (sleep != null) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                val late = sleep.delayMinutes
-                                val status = if (sleep.violated) "晚睡 ${late / 60} 小时 ${late % 60} 分钟" +
-                                    sleep.lastActiveTimeLabel?.let { " · 最晚 $it" }.orEmpty() else "按时入睡"
-                                Text(status, Modifier.weight(1f), style = type.titleSmall,
+                                Text(sleep.sleepTimeTitle(inCalendar = true), Modifier.weight(1f), style = type.titleMedium,
                                     color = if (sleep.violated) colors.error else colors.primary)
                                 Text("目标 ${sleep.cutoffLabel}", style = type.labelMedium, color = colors.onSurfaceVariant)
                             }
+                            SleepAppUsage(sleep)
                             Text(sleep.briefSummary, style = type.bodyMedium)
-                            if (sleep.preSleepApps.isNotEmpty()) Text("睡前 1.5 小时 · ${sleep.preSleepWindowLabel}\n" +
-                                sleep.preSleepApps.take(3).joinToString(" · ") { it.description },
-                                style = type.bodySmall, color = colors.onSurfaceVariant)
-                            if (sleep.lateApps.isNotEmpty()) Text("熄灯后 · " + sleep.lateApps.take(3).joinToString(" · ") { it.description },
-                                style = type.bodySmall, color = colors.onSurfaceVariant)
+                            HorizontalDivider(color = ink.borderSubtle)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.Edit, null, Modifier.size(18.dp), tint = colors.primary)
+                            Text(when {
+                                note.isNotEmpty() -> "熬夜/入睡备注：$note"
+                                sleep != null -> "点击添加备注，记录昨晚熬夜干了什么…"
+                                else -> "点击添加昨晚入睡/熬夜备注"
+                            }, style = type.bodyMedium, color = if (note.isEmpty()) colors.primary else colors.onSurface)
                         }
                     }
                 }
+            }
+            if (day == null && note.isEmpty()) {
+                Text("这一天没有留下记录", Modifier.align(Alignment.CenterHorizontally).padding(vertical = 36.dp),
+                    color = colors.onSurfaceVariant)
+            }
+            if (day != null) {
                 if (day.completedHabits.isNotEmpty() || day.missedItems.isNotEmpty()) {
                     Text("习惯与行动", style = type.titleMedium)
                     day.completedHabits.forEach {
@@ -281,6 +315,29 @@ internal fun FootprintCalendarDialog(
             }
             Spacer(Modifier.height(20.dp))
         }
+    }
+    noteDraft?.let { draft ->
+        AlertDialog(
+            onDismissRequest = { noteDraft = null },
+            title = { Text("入睡/熬夜备注") },
+            text = {
+                OutlinedTextField(
+                    value = draft, onValueChange = { noteDraft = it.take(SLEEP_NOTE_LIMIT) },
+                    modifier = Modifier.fillMaxWidth().testTag("sleep_note_input"),
+                    label = { Text(selected) },
+                    placeholder = { Text("例如：赶方案、刷视频、看球赛…") },
+                    supportingText = { Text("${draft.length} / $SLEEP_NOTE_LIMIT") },
+                    minLines = 3, maxLines = 6
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onSaveSleepNote(selected, draft)
+                    noteDraft = null
+                }) { Text("保存") }
+            },
+            dismissButton = { TextButton(onClick = { noteDraft = null }) { Text("取消") } }
+        )
     }
     if (journal != null && editing != null) day?.memos?.find { it.id == editing }?.let {
         MemoEditorDialog(journal, it) { editing = null }

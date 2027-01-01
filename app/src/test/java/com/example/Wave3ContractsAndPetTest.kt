@@ -14,6 +14,7 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -23,6 +24,9 @@ import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.AppUsageSummary
+import com.example.data.DailySleepInsight
+import com.example.data.EarlySleepAuditReport
 import com.example.data.LocalGuestQiFeiRepository
 import com.example.data.LocalPrivacySandbox
 import com.example.domain.CalibrationAction
@@ -64,6 +68,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.shadows.ShadowSystemClock
 import java.text.SimpleDateFormat
 import java.time.Duration
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -376,6 +381,7 @@ class Wave3ContractsAndPetTest {
         ledger: List<ScoreLedgerEntry> = emptyList(),
         reviews: List<DelayedReviewItem> = emptyList(),
         debts: List<PhysicalDebt> = emptyList(),
+        sleepReport: EarlySleepAuditReport? = null,
         onSubmit: (DelayedReviewItem, String, Boolean) -> Unit = { _, _, _ -> }
     ) {
         val vm = viewModel.value
@@ -383,7 +389,8 @@ class Wave3ContractsAndPetTest {
         QiFeiTheme(profile.resolvedThemeState()) {
             ContractsAndPetScreen(
                 profile = profile, habits = habits, ledger = ledger, reviews = reviews, debts = debts,
-                lastSleepAudit = null, lastReceiptAudit = null,
+                lastSleepAudit = sleepReport, lastReceiptAudit = null,
+                goalClock = sleepReport?.windowEndMs ?: System.currentTimeMillis(),
                 calibrationDialog = feedback.calibrationDialog, aiBusy = false,
                 onRunEarlySleepAudit = vm::runEarlySleepBacktrack,
                 onRecordHabitSuccess = vm::recordHabitSuccess,
@@ -400,6 +407,28 @@ class Wave3ContractsAndPetTest {
                 onApplyShiftBaseline = vm::applyCalibrationShiftBaseline, onDismissCalibration = vm::dismissCalibrationDialog
             )
         }
+    }
+
+    @Test
+    fun sleepAuditShowsTheEstimatedTimeBeforeTheLateAndPreSleepApps() = runComposeUiTest {
+        val morning = Calendar.getInstance().apply { clear(); set(2026, 11, 28, 6, 30) }.timeInMillis
+        var sleep by mutableStateOf(DailySleepInsight("2026-12-28", "23:30", "00:45", 75, true, 1200,
+            listOf(AppUsageSummary("video", "抖音", 20, 0)), "22:00–23:30",
+            listOf(AppUsageSummary("chat", "微信", 35, 0)), "旧版摘要", morning))
+        setContent {
+            Contracts(sleepReport = EarlySleepAuditReport(true, "23:30 – 06:30", sleep.lateActiveSeconds,
+                0, null, sleep.violated, sleep.briefSummary, morning, insight = sleep))
+        }
+        onNodeWithTag("contracts_list").performScrollToKey("tools")
+        onNodeWithTag("tool_SLEEP").performClick()
+        val positions = listOf("预计入睡 00:45（晚睡 1 小时 15 分钟）", "熄灯后 · 抖音（20分钟）",
+            "睡前 1.5 小时 · 22:00–23:30\n微信（35分钟）").map {
+            onNodeWithText(it, useUnmergedTree = true).getUnclippedBoundsInRoot().top
+        }
+        assertTrue(positions.zipWithNext().all { (first, second) -> first < second })
+        sleep = sleep.copy(violated = false, lastActiveTimeLabel = "22:50", delayMinutes = 0,
+            lateActiveSeconds = 0, lateApps = emptyList())
+        onNodeWithText("预计入睡 22:50（按时达标）").assertExists()
     }
 
     @Test

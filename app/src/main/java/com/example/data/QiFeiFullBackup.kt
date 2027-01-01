@@ -6,6 +6,9 @@ import com.example.domain.HabitStatus
 import com.example.notify.HabitReminderConfig
 import com.example.notify.ReminderSettings
 import java.io.IOException
+import java.text.ParsePosition
+import java.text.SimpleDateFormat
+import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -18,12 +21,14 @@ internal data class QiFeiFullBackup(
     val journal: JournalSnapshot,
     val reminders: ReminderSettings,
     val schemaVersion: Int = 1,
-    val habitReminders: Map<String, HabitReminderConfig> = emptyMap()
+    val habitReminders: Map<String, HabitReminderConfig> = emptyMap(),
+    val sleepNotes: Map<String, String> = emptyMap()
 ) {
     val profile = requireNotNull(data.profile)
 
     fun json(): JSONObject {
         val core = SnapshotJson(profile.userId).encode(data)
+        if (sleepNotes.isNotEmpty()) core.put("sleepNotes", JSONObject(sleepNotes))
         return journal.writeTo(core).put("schemaVersion", schemaVersion)
             .put("habitCheckIns", JSONObject().apply {
                 habitCheckIns.forEach { (id, times) -> put(id, JSONArray(times)) }
@@ -75,7 +80,9 @@ internal data class QiFeiFullBackup(
             versions.maxBy { it.updatedAtMs }.copy(reflections = versions.flatMap { it.reflections }.distinctBy { it.id })
         }
         val configs = incoming.habitReminders.mapKeys { plan.references.getValue(it.key) } + habitReminders
-        return copy(data = merged, habitCheckIns = history, journal = JournalSnapshot(memos, goals), habitReminders = configs)
+        // 备注没有修改时间，同日冲突时保留本机已写的内容。
+        return copy(data = merged, habitCheckIns = history, journal = JournalSnapshot(memos, goals),
+            habitReminders = configs, sleepNotes = incoming.sleepNotes + sleepNotes)
     }
 }
 
@@ -155,7 +162,17 @@ internal fun parseBackup(rawJson: String, ownerId: String): QiFeiFullBackup {
             require(id in history)
             HabitReminderConfig.read(configJson.getJSONObject(id))
         }
-        val backup = QiFeiFullBackup(data, history, JournalSnapshot.read(root), reminders, habitReminders = configs)
+        val notes = if (root.has("sleepNotes")) root.getJSONObject("sleepNotes") else JSONObject()
+        if (notes.length() == 0) root.remove("sleepNotes")
+        val date = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { isLenient = false }
+        val sleepNotes = notes.keys().asSequence().associateWith { key ->
+            require(date.parse(key, ParsePosition(0))?.let { date.format(it) } == key)
+            val note = notes.get(key)
+            require(note is String && note.isNotBlank() && note.length <= SLEEP_NOTE_LIMIT)
+            note
+        }
+        val backup = QiFeiFullBackup(data, history, JournalSnapshot.read(root), reminders,
+            habitReminders = configs, sleepNotes = sleepNotes)
         require(matches(root, backup.json()))
         return backup
     } catch (e: JSONException) {

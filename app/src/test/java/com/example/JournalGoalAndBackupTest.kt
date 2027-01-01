@@ -49,6 +49,60 @@ class JournalGoalAndBackupTest {
     private val goal = LongTermGoal("read", "阅读", "理解作者", createdAtMs = 1, updatedAtMs = 1)
 
     @Test
+    fun optionalSleepNotesMergeByDateAndKeepOldBackupsStrict() = runBlocking {
+        val old = backup.snapshot().json()
+        assertFalse(old.has("sleepNotes"))
+        val original = parseBackup(old.toString(), "guest_local")
+        val local = parseBackup(original.json().put("sleepNotes", JSONObject()
+            .put("2026-12-27", "复盘").put("2026-12-28", "本机改过")).toString(), "guest_local")
+        val server = original.json().put("serverSyncedAt", "2026-12-31T06:45:00Z")
+            .put("sleepNotes", JSONObject().put("2026-12-28", "旧备注").put("2026-12-29", "看球赛"))
+        val remote = parseBackup(server.toString(), "guest_local")
+        val combined = local.restoredWith(remote, BackupRestoreMode.MERGE).json().getJSONObject("sleepNotes")
+        assertEquals(3, combined.length())
+        assertEquals("复盘", combined.getString("2026-12-27"))
+        assertEquals("本机改过", combined.getString("2026-12-28"))
+        assertEquals("看球赛", combined.getString("2026-12-29"))
+        assertEquals(remote, local.restoredWith(remote, BackupRestoreMode.REPLACE))
+        assertEquals(local, local.restoredWith(original, BackupRestoreMode.MERGE))
+        assertEquals(original, local.restoredWith(original, BackupRestoreMode.REPLACE))
+        assertEquals(original, parseBackup(old.put("sleepNotes", JSONObject()).toString(), "guest_local"))
+        for (invalid in listOf("文本", JSONObject.NULL, JSONObject().put("2026-12-28", 123),
+            JSONObject().put("2026-12-28", "长".repeat(201)), JSONObject().put("2026-02-30", "无效日期"),
+            JSONObject().put("unknown", "无效字段"))) {
+            val raw = server.put("sleepNotes", invalid).toString()
+            assertThrows(IllegalArgumentException::class.java) { parseBackup(raw, "guest_local") }
+        }
+    }
+
+    @Test
+    fun restoredSleepNotesPersistWithoutChangingSessionsHabitsOrJournals() = runBlocking {
+        repo.createSession(SocraticSession(promptTitle = "已写的标题", draftText = "已有草稿",
+            stuckPoint = "卡点", hintL1 = "已得提示", state = "HINT_L1")).getOrThrow()
+        val habit = repo.observeHabits().first().first()
+        repo.updateHabit(habit.id, mapOf("rewardPoints" to 11, "penaltyPoints" to 17)).getOrThrow()
+        sandbox.appendHabitCheckIn(habit.id, 12345L)
+        journal.saveMemo(memo)
+        journal.saveGoal(goal)
+        val before = backup.snapshot()
+        val local = before.copy(sleepNotes = mapOf("2026-12-27" to "本机旧日", "2026-12-28" to "本机编辑"))
+        val remote = before.copy(sleepNotes = mapOf("2026-12-28" to "远端内容", "2026-12-29" to "看球赛"))
+        val raw = remote.json().put("serverSyncedAt", "2026-12-31T06:45:00Z").toString()
+        backup.importBackupJson(local.json().toString(), BackupRestoreMode.REPLACE)
+        val reopened = DataBackupSyncManager(app, repo, journal, LocalPrivacySandbox(app))
+        assertEquals(local, reopened.snapshot())
+        reopened.importBackupJson(raw, BackupRestoreMode.MERGE)
+        val merged = local.copy(sleepNotes = local.sleepNotes + ("2026-12-29" to "看球赛"))
+        assertEquals(merged, backup.snapshot())
+        reopened.importBackupJson(before.json().toString(), BackupRestoreMode.MERGE)
+        assertEquals(merged, backup.snapshot())
+        reopened.importBackupJson(raw, BackupRestoreMode.REPLACE)
+        assertEquals(remote, backup.snapshot())
+        reopened.importBackupJson(before.json().toString(), BackupRestoreMode.REPLACE)
+        assertEquals(before, backup.snapshot())
+    }
+
+    @Test
     fun optionalHabitRemindersRoundTripAndOldBackupsStayStrict() = runBlocking {
         val before = backup.snapshot()
         val id = before.data.habits.first().id
@@ -292,17 +346,27 @@ class JournalGoalAndBackupTest {
             clock.advanceTimeBy(880_000)
             clock.runCurrent()
             while (requests.size < 2) kotlinx.coroutines.delay(10)
+            // 只改入睡备注。推进不到下一个 15 分钟定时点，核对这次上传由备注变更触发。
+            sandbox.saveSleepNote("2026-12-28", "赶方案")
+            val end = clock.currentTime + 60_000
+            while (requests.size < 3 && clock.currentTime < end) {
+                clock.advanceTimeBy(1000)
+                kotlinx.coroutines.delay(10)
+            }
             manager.saveSettings(config.copy(autoSyncEnabled = false))
             while (changes.subscriptionCount.value > 0) {
                 clock.runCurrent()
                 kotlinx.coroutines.delay(10)
             }
             changes.value = 2
+            sandbox.saveSleepNote("2026-12-28", "已关闭同步")
             clock.advanceTimeBy(1_000_000)
-            assertEquals(2, requests.size)
             monitor.cancel()
             clock.runCurrent()
             monitor.join()
+            assertEquals(3, requests.size)
+            val payload = Buffer().also(requireNotNull(requests.last().body)::writeTo).readUtf8()
+            assertEquals("赶方案", JSONObject(payload).getJSONObject("sleepNotes").getString("2026-12-28"))
         }
     }
 

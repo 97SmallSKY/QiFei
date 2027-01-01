@@ -209,6 +209,39 @@ class Wave1SecurityAndLogicTest {
     }
 
     @Test
+    fun onTimeSleepUsesTheLastSustainedVisitBeforeCutoffAndIgnoresBriefWakeups() {
+        val cutoff = Calendar.getInstance().apply { clear(); set(2026, 11, 27, 23, 30) }.timeInMillis
+        fun report(vararg events: UsageEventSample) = EarlySleepBacktrackVerifier.computeSleepAuditFromSamples(
+            events.toList(), cutoff, cutoff + 7 * 3600_000L, context.packageName, 3, "23:30 – 06:30"
+        )
+        val last = cutoff - 40 * 60_000L
+        val onTime = report(
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_RESUMED, last - 30_000),
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_PAUSED, last),
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_RESUMED, cutoff + 300_000),
+            UsageEventSample("", Event.SCREEN_NON_INTERACTIVE, cutoff + 310_000)
+        )
+        assertFalse(onTime.violated)
+        assertEquals(last, onTime.lastActiveEpochMs)
+        assertEquals("22:50", onTime.lastActiveTimeLabel)
+        assertEquals(0, onTime.delayMinutes)
+        assertEquals("预计入睡 22:50 · 按时达标。睡前 22:00–23:30 主要使用了微信（30秒）", onTime.insightSummary)
+        assertEquals(onTime.insightSummary, onTime.summary)
+
+        val withinAllowance = report(
+            UsageEventSample("com.tencent.mm", Event.ACTIVITY_RESUMED, cutoff),
+            UsageEventSample("", Event.SCREEN_NON_INTERACTIVE, cutoff + 120_000)
+        )
+        assertEquals("预计入睡 23:32 · 按时达标。睡前无持续使用记录", withinAllowance.summary)
+        assertEquals(0, withinAllowance.delayMinutes)
+
+        val quiet = report()
+        assertNull(quiet.lastActiveEpochMs)
+        assertNull(quiet.lastActiveTimeLabel)
+        assertEquals("按时达标（23:30 前无持续使用手机）", quiet.summary)
+    }
+
+    @Test
     fun preSleepAndLateAppsAreClippedNamedAndSummarizedAcrossMidnight() {
         val cutoff = Calendar.getInstance().apply { clear(); set(2026, 11, 27, 23, 30) }.timeInMillis
         val samples = mutableListOf<UsageEventSample>()
@@ -229,10 +262,9 @@ class Wave1SecurityAndLogicTest {
         assertEquals(1680L, report.totalActiveSeconds)
         assertEquals(72, report.delayMinutes)
         assertEquals("00:42", report.lastActiveTimeLabel)
-        assertTrue(report.summary.contains("1 小时 12 分钟"))
-        assertTrue(report.summary.contains("微信"))
-        assertTrue(report.summary.contains("抖音"))
-        assertTrue(report.summary.contains("00:42"))
+        assertEquals("预计入睡 00:42 · 晚睡 1 小时 12 分钟。熄灯后使用了抖音（28分钟）；" +
+            "睡前 22:00–23:30 主要使用了哔哩哔哩（38分钟）、微信（19分钟）", report.insightSummary)
+        assertEquals(report.insightSummary, report.summary)
     }
 
     @Test

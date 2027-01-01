@@ -683,6 +683,8 @@ private fun QiFeiAuthenticatedShell(
                                             habitHistory = times,
                                             ledger = (vm.fullLedger.collectAsStateWithLifecycle().value as? DataState.Success)?.data ?: ledger,
                                             sleepInsights = vm.sleepInsights.collectAsStateWithLifecycle().value,
+                                            sleepNotes = vm.sleepNotes.collectAsStateWithLifecycle().value,
+                                            onSaveSleepNote = vm::saveSleepNote,
                                             onStartFromTeaser = { domain, teaser ->
                                                 vm.startSocraticSession(domain, teaser, DifficultyTrack.REGULAR)
                                                 practice()

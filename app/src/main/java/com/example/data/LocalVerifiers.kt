@@ -86,6 +86,7 @@ import org.json.JSONObject
 private val Context.qifeiPrefs by preferencesDataStore(name = "qifei_local_prefs")
 private val KEY_DRIP_MUTED = booleanPreferencesKey("damp_drip_sound_muted")
 private val KEY_GUEST_MODE_ENABLED = booleanPreferencesKey("guest_mode_enabled")
+internal const val SLEEP_NOTE_LIMIT = 200
 
 class AppLabelResolver(private val context: Context) {
     @Suppress("DEPRECATION")
@@ -303,7 +304,8 @@ object EarlySleepBacktrackVerifier {
         val before = mutableMapOf<String, Long>()
         val after = mutableMapOf<String, Long>()
         var briefWakeups = 0
-        var last: Long? = null
+        var lastPre: Long? = null
+        var lastLate: Long? = null
         // Android 公开接口只提供页面类名。同类页面连续打开时，先把停止事件配给已暂停的页面。
         val paused = mutableMapOf<Pair<String, String?>, Int>()
         var active: Pair<String, String?>? = null
@@ -319,6 +321,8 @@ object EarlySleepBacktrackVerifier {
             if (active == null) return
             active = null
             pre += (minOf(time, windowStartMs) - maxOf(start, preStart)).coerceAtLeast(0L)
+            // 同一应用在熄灯后短暂恢复时，不能把睡前结束时间推迟到熄灯之后。
+            if (start < windowStartMs && pre >= 30_000) lastPre = minOf(time, windowStartMs)
             late += (time - maxOf(start, windowStartMs)).coerceAtLeast(0L)
             sessionEnd = time
         }
@@ -329,7 +333,7 @@ object EarlySleepBacktrackVerifier {
             if (late in 1..29_999L) briefWakeups++
             if (late >= 30_000) {
                 after[pkg] = (after[pkg] ?: 0L) + late
-                last = sessionEnd
+                lastLate = sessionEnd
             }
             sessionPackage = null
             pre = 0L
@@ -377,21 +381,21 @@ object EarlySleepBacktrackVerifier {
         val clock = SimpleDateFormat("HH:mm", Locale.US)
         val cutoff = clock.format(Date(windowStartMs))
         val preLabel = "${clock.format(Date(preStart))}–$cutoff"
+        val last = lastLate ?: lastPre
         val lastLabel = last?.let { clock.format(Date(it)) }
-        val delay = if (violated) ((requireNotNull(last) - windowStartMs) / 60_000).toInt() else 0
+        val delay = if (violated) ((requireNotNull(lastLate) - windowStartMs) / 60_000).toInt() else 0
         val duration = when {
             delay < 60 -> "$delay 分钟"
             delay % 60 == 0 -> "${delay / 60} 小时"
             else -> "${delay / 60} 小时 ${delay % 60} 分钟"
         }
-        val summary = buildString {
-            append("昨晚 $preLabel ")
-            if (preApps.isEmpty()) append("没有记录到持续使用的应用")
-            else append("主要使用了" + preApps.joinToString("、") { it.description })
-            append("。$cutoff 后")
-            if (lateApps.isEmpty()) append("没有持续使用手机")
-            else append("使用了" + lateApps.joinToString("、") { it.description } + "，最后用到 $lastLabel")
-            append(if (violated) "，晚睡 $duration。" else "，按时达标。")
+        val preUsage = if (preApps.isEmpty()) null else "睡前 $preLabel 主要使用了" +
+            preApps.joinToString("、") { it.description }
+        val summary = when {
+            violated -> "预计入睡 $lastLabel · 晚睡 $duration。熄灯后使用了" +
+                lateApps.joinToString("、") { it.description } + preUsage?.let { "；$it" }.orEmpty()
+            lastLabel != null -> "预计入睡 $lastLabel · 按时达标。" + (preUsage ?: "睡前无持续使用记录")
+            else -> "按时达标（$cutoff 前无持续使用手机）"
         }
         val insight = DailySleepInsight(SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(windowEndMs)),
             cutoff, lastLabel, delay, violated, total / 1000, lateApps, preLabel, preApps, summary, System.currentTimeMillis())
@@ -621,6 +625,24 @@ open class LocalPrivacySandbox internal constructor(
         preferences.edit { it[insightKey(insight.dateKey)] = insight.json().toString() }
     }
 
+    private val sleepNotePrefix = "${prefix}sleep_note_"
+
+    fun observeSleepNotes(): Flow<Map<String, String>> = habitPreferences.map { prefs ->
+        buildMap {
+            for ((key, note) in prefs.asMap()) {
+                if (key.name.startsWith(sleepNotePrefix) && note is String) put(key.name.removePrefix(sleepNotePrefix), note)
+            }
+        }
+    }.distinctUntilChanged()
+
+    suspend fun saveSleepNote(dateKey: String, note: String) {
+        val key = stringPreferencesKey(sleepNotePrefix + dateKey)
+        val text = note.trim().take(SLEEP_NOTE_LIMIT)
+        preferences.edit { prefs ->
+            if (text.isEmpty()) prefs.remove(key) else prefs[key] = text
+        }
+    }
+
     val lastSleepAuditDate: Flow<String?> = preferences.data.map { it[sleepAuditKey] }
 
     suspend fun setLastSleepAuditDate(date: String) {
@@ -670,17 +692,21 @@ open class LocalPrivacySandbox internal constructor(
     fun observeHabitCheckInHistory(ids: List<String>): Flow<Map<String, List<Long>>> =
         habitPreferences.map { prefs -> ids.associateWith { history(prefs, it) } }.distinctUntilChanged()
 
-    internal suspend fun restoreCheckIns(checkIns: Map<String, List<Long>>, mode: BackupRestoreMode) {
+    internal suspend fun restoreCheckIns(
+        checkIns: Map<String, List<Long>>, mode: BackupRestoreMode, sleepNotes: Map<String, String> = emptyMap()
+    ) {
         preferences.edit { prefs ->
             if (mode == BackupRestoreMode.REPLACE) {
                 prefs.asMap().keys.filter {
-                    it.name.startsWith("${prefix}habit_checkins_") || it.name.startsWith("${prefix}habit_success_date_")
+                    it.name.startsWith("${prefix}habit_checkins_") || it.name.startsWith("${prefix}habit_success_date_") ||
+                        it.name.startsWith(sleepNotePrefix)
                 }.forEach { prefs.remove(it) }
                 prefs.remove(undoKey)
                 prefs.remove(pendingKey)
                 prefs.remove(sleepAuditKey)
             }
             checkIns.forEach { (id, times) -> saveHistory(prefs, id, times) }
+            sleepNotes.forEach { (date, note) -> prefs[stringPreferencesKey(sleepNotePrefix + date)] = note }
         }
     }
 

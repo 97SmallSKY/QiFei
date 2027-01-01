@@ -1,18 +1,22 @@
 package com.example
 
 import android.app.Application
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.datastore.preferences.core.*
+import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.*
 import com.example.domain.*
 import com.example.ui.screens.*
 import com.example.ui.theme.QiFeiTheme
+import com.example.viewmodel.QiFeiViewModel
 import com.google.firebase.Timestamp
 import java.io.File
 import java.util.Calendar
 import java.util.Date
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -88,6 +92,35 @@ class FootprintCalendarAndNotesTest {
         LocalPrivacySandbox(app, null, prefs).saveSleepInsight(insight.copy(dateKey = "2026-12-26"))
         sandbox.saveSleepInsight(next)
         assertEquals(mapOf(insight.dateKey to insight, next.dateKey to next), sandbox.observeSleepInsights().first())
+    }
+
+    @Test
+    fun sleepNotesSurviveFreshAuditsAndOnlyAffectTheSelectedDateAndAccount() = runBlocking {
+        val prefs = PreferenceDataStoreFactory.create { File(app.filesDir, "sleep_notes.preferences_pb") }
+        val local = LocalPrivacySandbox(app, "reader", prefs)
+        val guest = LocalPrivacySandbox(app, null, prefs)
+        val other = LocalPrivacySandbox(app, "another", prefs)
+        val date = insight.dateKey
+        local.saveSleepInsight(insight)
+        local.saveSleepNote(date, "  赶方案  ")
+        local.saveSleepNote("2026-12-27", "字".repeat(201))
+        guest.saveSleepNote(date, "游客备注")
+        other.saveSleepNote(date, "另一个账号")
+        val updated = insight.copy(lastActiveTimeLabel = "00:46", delayMinutes = 76)
+        local.saveSleepInsight(updated)
+
+        val reopened = LocalPrivacySandbox(app, "reader", prefs)
+        assertEquals(mapOf(date to "赶方案", "2026-12-27" to "字".repeat(200)), reopened.observeSleepNotes().first())
+        assertEquals(updated, reopened.sleepInsight(date).first())
+        reopened.saveSleepNote(date, "加班到零点")
+        assertEquals("加班到零点", local.observeSleepNotes().first()[date])
+        reopened.saveSleepNote(date, "  \n ")
+        assertEquals(setOf("2026-12-27"), local.observeSleepNotes().first().keys)
+        assertEquals(updated, local.sleepInsight(date).first())
+        local.restoreCheckIns(emptyMap(), BackupRestoreMode.REPLACE, mapOf(date to "恢复的备注"))
+        assertEquals(mapOf(date to "恢复的备注"), reopened.observeSleepNotes().first())
+        assertEquals(mapOf(date to "游客备注"), guest.observeSleepNotes().first())
+        assertEquals(mapOf(date to "另一个账号"), other.observeSleepNotes().first())
     }
 
     @Test
@@ -200,6 +233,11 @@ class FootprintCalendarAndNotesTest {
         onNodeWithText("足迹日历").assertExists()
         onNodeWithText("12月28日 · 周一").assertExists()
         onNodeWithText("本月行动 1 天 · 思考 1 题 · 便签 1 条").assertExists()
+        val positions = listOf("预计入睡 00:45 · 晚睡 1 小时 15 分钟", "熄灯后 · 抖音（20分钟）",
+            "睡前 1.5 小时 · 22:00–23:30\n微信（35分钟）", insight.briefSummary).map {
+            onNodeWithText(it, useUnmergedTree = true).getUnclippedBoundsInRoot().top
+        }
+        assertTrue(positions.zipWithNext().all { (first, second) -> first < second })
         onNodeWithText(insight.briefSummary).performScrollTo().assertIsDisplayed()
         onNodeWithText("微信（35分钟）", substring = true).assertExists()
         onNodeWithText("抖音（20分钟）", substring = true).assertExists()
@@ -247,6 +285,104 @@ class FootprintCalendarAndNotesTest {
     }
 
     @Test
+    fun sleepEditorOpensOnReportsAndPastEmptyDaysButNotFutureDates() = runComposeUiTest {
+        setContent {
+            QiFeiTheme {
+                TodayDashboardScreen(null, emptyList(), emptyList(), emptyList(), emptyList(), emptyList(),
+                    emptySet(), morning + 86_400_000, true, {}, {}, {}, {}, {}, {}, {}, {}, {},
+                    sleepInsights = mapOf(insight.dateKey to insight))
+            }
+        }
+        onNodeWithTag("week_2026-12-28").performClick()
+        onNodeWithText("点击添加备注，记录昨晚熬夜干了什么…").assertExists()
+        onNodeWithTag("sleep_insight_card").performScrollTo().performClick()
+        onNodeWithText("例如：赶方案、刷视频、看球赛…").assertExists()
+        onNodeWithTag("sleep_note_input").performTextReplacement("字".repeat(201))
+        onNodeWithTag("sleep_note_input").assertTextContains("字".repeat(200))
+        onNodeWithText("取消").performClick()
+        onNodeWithTag("sleep_note_input").assertDoesNotExist()
+        onNodeWithTag("calendar_2026-12-27").performScrollTo().performClick()
+        onNodeWithTag("sleep_insight_card").assertDoesNotExist()
+        onNodeWithText("点击添加昨晚入睡/熬夜备注").assertExists()
+        onNodeWithTag("sleep_note_entry").performScrollTo().performClick()
+        onNodeWithTag("sleep_note_input").assertTextContains("")
+        onNodeWithText("取消").performClick()
+        onNodeWithText("回今天").performScrollTo().performClick()
+        onNodeWithTag("sleep_note_entry").assertHasClickAction()
+        onNodeWithTag("calendar_2026-12-30").performScrollTo().performClick()
+        onNodeWithTag("sleep_note_entry").assertDoesNotExist()
+        onNodeWithTag("sleep_insight_card").assertDoesNotExist()
+    }
+
+    @Test
+    fun calendarSavesEditsAndDeletesSleepNotesWithoutLosingThemOnAnotherAudit() = runComposeUiTest {
+        val local = LocalPrivacySandbox(app, "calendar")
+        runBlocking { local.saveSleepInsight(insight) }
+        val vm = QiFeiViewModel(app, null, LocalGuestQiFeiRepository(app), privacySandbox = local)
+        try {
+            setContent {
+                QiFeiTheme {
+                    TodayDashboardScreen(null, emptyList(), emptyList(), emptyList(), emptyList(), emptyList(),
+                        emptySet(), morning, true, {}, {}, {}, {}, {}, {}, {}, {}, {},
+                        sleepInsights = vm.sleepInsights.collectAsState().value,
+                        sleepNotes = vm.sleepNotes.collectAsState().value, onSaveSleepNote = vm::saveSleepNote)
+                }
+            }
+            onNodeWithTag("today_open_calendar").performClick()
+            waitUntil(timeoutMillis = 5000) { onAllNodesWithTag("sleep_insight_card").fetchSemanticsNodes().isNotEmpty() }
+            onNodeWithTag("sleep_insight_card").performScrollTo().performClick()
+            onNodeWithTag("sleep_note_input").performTextReplacement("  赶方案  ")
+            onNodeWithText("保存").performClick()
+            waitUntil(timeoutMillis = 5000) { onAllNodesWithText("熬夜/入睡备注：赶方案").fetchSemanticsNodes().isNotEmpty() }
+            runBlocking { local.saveSleepInsight(insight.copy(lastActiveTimeLabel = "00:47", delayMinutes = 77)) }
+            waitUntil(timeoutMillis = 5000) { onAllNodesWithText("预计入睡 00:47 · 晚睡 1 小时 17 分钟").fetchSemanticsNodes().isNotEmpty() }
+            onNodeWithTag("sleep_insight_card").performScrollTo().performClick()
+            onNodeWithTag("sleep_note_input").assertTextContains("赶方案").performTextReplacement("看球赛")
+            onNodeWithText("保存").performClick()
+            waitUntil(timeoutMillis = 5000) { onAllNodesWithText("熬夜/入睡备注：看球赛").fetchSemanticsNodes().isNotEmpty() }
+            onNodeWithTag("calendar_2026-12-27").performScrollTo().performClick()
+            onNodeWithTag("sleep_note_entry").performScrollTo().performClick()
+            onNodeWithTag("sleep_note_input").performTextReplacement("散步")
+            onNodeWithText("保存").performClick()
+            waitUntil(timeoutMillis = 5000) { onAllNodesWithText("熬夜/入睡备注：散步").fetchSemanticsNodes().isNotEmpty() }
+            onNodeWithText("这一天没有留下记录").assertDoesNotExist()
+            val reopened = LocalPrivacySandbox(app, "calendar")
+            assertEquals(mapOf("2026-12-27" to "散步", insight.dateKey to "看球赛"),
+                runBlocking { reopened.observeSleepNotes().first() })
+            onNodeWithText("回今天").performScrollTo().performClick()
+            onNodeWithTag("sleep_insight_card").performScrollTo().performClick()
+            onNodeWithTag("sleep_note_input").assertTextContains("看球赛").performTextClearance()
+            onNodeWithText("保存").performClick()
+            waitUntil(timeoutMillis = 5000) {
+                onAllNodesWithText("点击添加备注，记录昨晚熬夜干了什么…").fetchSemanticsNodes().isNotEmpty()
+            }
+            assertEquals(mapOf("2026-12-27" to "散步"), runBlocking { reopened.observeSleepNotes().first() })
+        } finally {
+            vm.viewModelScope.cancel()
+        }
+    }
+
+    @Test
+    fun calendarShowsAnEstimateOnlyWhenSustainedPhoneUseWasRecorded() = runComposeUiTest {
+        val onTime = insight.copy(violated = false, lastActiveTimeLabel = "22:50", delayMinutes = 0,
+            lateApps = emptyList(), lateActiveSeconds = 0)
+        val quiet = onTime.copy(dateKey = "2026-12-27", lastActiveTimeLabel = null, preSleepApps = emptyList(),
+            briefSummary = "按时达标（23:30 前无持续使用手机）")
+        setContent {
+            QiFeiTheme {
+                TodayDashboardScreen(null, emptyList(), emptyList(), emptyList(), emptyList(), emptyList(),
+                    emptySet(), morning, true, {}, {}, {}, {}, {}, {}, {}, {}, {},
+                    sleepInsights = mapOf(onTime.dateKey to onTime, quiet.dateKey to quiet))
+            }
+        }
+        onNodeWithTag("today_open_calendar").performClick()
+        onNodeWithText("预计入睡 22:50 · 按时入睡").assertExists()
+        onNodeWithTag("calendar_2026-12-27").performClick()
+        onNodeWithText("目标前已放下手机 · 按时入睡").assertExists()
+        onNodeWithText("预计入睡", substring = true).assertDoesNotExist()
+    }
+
+    @Test
     fun todayButtonAndPreviewLeadToMorningWithScore() = runComposeUiTest {
         val habit = HabitRule(id = "sleep", moduleType = HabitModuleType.EARLY_SLEEP.name, title = "按时入睡")
         val score = ScoreLedgerEntry(id = "late", delta = -5, reason = "早睡回溯违约：按时入睡",
@@ -260,7 +396,7 @@ class FootprintCalendarAndNotesTest {
         }
         onNodeWithTag("today_open_calendar").performClick()
         onNodeWithText("-5 分").assertExists()
-        onNodeWithText("晚睡 1 小时 15 分钟 · 最晚 00:45").assertExists()
+        onNodeWithText("预计入睡 00:45 · 晚睡 1 小时 15 分钟").assertExists()
         onNodeWithContentDescription("关闭").performClick()
         onNodeWithTag("today_list").performScrollToNode(hasText(insight.briefSummary))
         onNodeWithText(insight.briefSummary).performClick()
