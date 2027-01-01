@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.qifei.mrxvkt"
     minSdk = 24
     targetSdk = 37
-    versionCode = 7
-    versionName = "1.7.0"
+    versionCode = 8
+    versionName = "1.7.1"
     val appBuildTimeMs = providers.gradleProperty("qifeiBuildTimeMs").orNull?.toLongOrNull()
       ?: System.getenv("QIFEI_BUILD_TIME_MS")?.toLongOrNull()
       ?: System.currentTimeMillis()
